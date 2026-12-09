@@ -1,0 +1,662 @@
+# AtlasKit
+
+Windows 11 AI removal, telemetry removal and Ancels-style performance tweaks in one
+dependency-free Win32 executable. Every change is journalled, and the journal is the
+product: if AtlasKit cannot put something back, it says so before it runs.
+
+Built with MinGW-w64 and nothing else. No MSVC, no CMake, no external libraries, no
+bundled third-party binaries. The release ships twice out of one staging step: a portable
+zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
+`-setup.exe` that installs the same staged tree. Neither bundles a runtime.
+
+```
+build\AtlasKit-1.16.0-x64.exe        # 64-bit
+build\AtlasKit-1.16.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit.exe                   # stable alias for the 64-bit build
+build\AtlasKit32.exe                 # stable alias for the 32-bit build
+build\dist\AtlasKit-1.16.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.16.0-setup.exe # Inno Setup installer for the same staged tree
+```
+
+## Changelog
+
+### 1.16.0
+
+- **`Windows.old` extract, ACL repair, and in-place restore (+ Soldier Mode).** New native
+  module `src/winold.cpp` lets you recover apps, AppData, offline registry keys (`SOFTWARE` /
+  `SYSTEM` / `NTUSER.DAT`), Start Menu & Desktop shortcuts, custom `PATH`/environment diffs,
+  third-party OEM drivers (`pnputil`), and third-party services from `C:\Windows.old` without
+  reinstalling:
+  - `--winold-scan`: read-only inventory of `C:\Windows.old`, flagging ACL-blocked folders and
+    strictly excluding Windows OS binaries, inbox drivers, and OS registry hives.
+  - `--winold-fix-acl`: repairs stale SID / TrustedInstaller ACLs recursively inside
+    `C:\Windows.old` (never following junctions/reparse points).
+  - `--winold-extract <dir>`: exports selected apps, AppData, shortcuts, OEM driver packages,
+    and normalized UTF-16LE `.reg` files to `<dir>` without modifying the live OS.
+  - `--winold-restore` (default conflict policy `skip`; supports `backup` / `overwrite` and
+    `--dry-run`) and one-click **Soldier Mode** (`--soldier` / GUI button): repairs ACLs and
+    migrates all non-OS apps, settings, registry, shortcuts, `PATH`/env, OEM drivers, and
+    third-party services with automatic `.atlaskit-bak-*` conflict backups and full `--undo`
+    journalling. OEM drivers and third-party services are enabled by default.
+- **Native ElevateTweaks features built into AtlasKit (`src/elevate_feat.cpp`).**
+  - `--hwscan`: CPU, RAM, GPU(s) & VRAM, SSD/NVMe vs HDD detection, chassis/battery, OS build,
+    and HAGS/GameMode/VBS/HVCI/UCPD status.
+  - `--score`: 0-100 Optimization Score across Performance, Gaming, Network, Privacy/AI, and
+    System (also shown in the GUI Status report and Tools dialog).
+  - `--recommend`: hardware-aware tweak recommendations (NVIDIA/AMD/SSD/RAM/UCPD aware).
+  - `--preset starter|gaming|privacy|debloat`: one-click curated + hardware-matched presets
+    (arbitrated so `curatedLost=0`), also loadable straight into the GUI checklist.
+  - `--clear-standby` (and main-window **Clear Standby RAM** button): instant native
+    `NtSetSystemInformation(MemoryPurgeStandbyList)` RAM purge.
+  - `--history` and `--extract-profiles <dir>`: inspect all active/undone journals and dump
+    all 15 embedded `.conf` profiles to disk.
+- **WRP, WFP, and Windows Firewall disable options (`profiles\wrp-wfp.conf`, `profiles\security-off.conf`).**
+  - `--disable-wrp` (`[group wrp]`): stops/disables `TrustedInstaller` (Windows Modules Installer),
+    sets `SFCDisable=0xFFFFFF9D`, `SFCScan=0`, `SFCQuota=0`, `SFCShowProgress=0` under Winlogon and
+    WFP policy keys, and deletes `\Microsoft\Windows\Servicing\StartComponentCleanup`.
+  - `--disable-wfp` (`[group wfp]` + `firewall.svc.bfe`): turns off WFP `netevents`, disables
+    `mpsdrv` (`mpsdrv.sys`), `IKEEXT`, `PolicyAgent`, `SharedAccess`, and `BFE` (Base Filtering
+    Engine), while intentionally leaving boot-start `WFPLWFS` untouched so Windows boots and TCP/IP
+    stays intact.
+  - `--disable-firewall` (`[group firewall]`): runs `netsh advfirewall set allprofiles state off`,
+    disables `mpssvc` and `BFE`, and sets `EnableFirewall=0` in both Group Policy and direct
+    `SharedAccess\Parameters\FirewallPolicy` profile keys (`DomainProfile`, `StandardProfile`,
+    `PublicProfile`).
+  - All security-lowering actions are `tier=red`, `default=off`, `boot=safe`, and journalled for
+    `--undo`.
+- **Native Direct I/O Optimizer (`src/directio.cpp`, integrated from `DirectIOOptimizer`).**
+  - Covers all 13 Windows Direct I/O optimizations: NTFS stack (`disablelastaccess`,
+    `disable8dot3`, `disablecompression`, NVMe/SSD TRIM `disabledeletenotify`), background
+    services (`SysMain`, `WSearch`), minifilters & VSS snapshots (per-drive scratch VSS
+    clear + 401MB cap, `VSS` service, Defender Real-Time `WdFilter`), kernel memory & GPU
+    scheduling (`HwSchMode=2`, `DisablePagingExecutive=1`, native LSA `SeLockMemoryPrivilege`),
+    direct network I/O (SMB throttling off + Large MTU, NIC RSS), and `fltmc filters` audit.
+  - CLI: `--directio-status [--json]`, `--directio-audit`, `--directio-recommended`,
+    `--directio-max`, `--directio-apply` (with granular `--dio-*`, `--scratch-drive D:`,
+    `--skip <name>`, `--no-audit`, `--dry-run`), and `--directio-restore`.
+  - GUI: dedicated **Direct I/O Optimizer...** modal dialog inside **Tools & Presets...** with
+    live status badges on all 13 items, 1-Click Optimize, Apply Selected, Restore Defaults,
+    Recommended/Maximum/Clear presets, Dry-Run preview, fixed-drive checklist for scratch drives,
+    `fltmc filters` audit, and live output log.
+- **GUI**: added **Windows.old...**, **Tools & Presets...**, and **Clear Standby RAM** buttons,
+  exposing the full CLI option surface in the GUI:
+  - **Windows.old dialog**: Source path + **Browse...** picker, **User** profile override, live
+    **Filter** box, **All / Missing / None** checklist toggles, **Conflict** policy dropdown
+    (`Skip` / `Backup` / `Overwrite`), all 7 category checkboxes (OEM Drivers and 3rd-party
+    Services ticked by default), progress bar, **Fix ACLs**, **Extract to Folder...**,
+    **Preview (Dry Run)**, **Restore Selected**, and one-click **Soldier Mode (All)**.
+  - **Tools & Presets dialog**: live Hardware Scan + Optimization Score + Recommendations viewer,
+    4 presets (`Starter`, `Gaming/FPS`, `Privacy/AI`, `Debloat`) with optional **Apply preset
+    immediately**, **Remove UCPD.sys**, **Disable WRP**, **Disable WFP**, **Disable Firewall**,
+    **Disable WRP + WFP + FW**, **Diagnose System**, **Snapshot Verify**, **Cleanup Dead
+    Records**, **Daily Drift Check** schedule enable/disable, **System Restore Policy**
+    disable/enable, persisted advanced cleanup options (`--keep-service-files`,
+    `--no-reboot-delete`), **Change History** dropdown with **Undo Selected** for any past
+    journal, **Direct I/O Optimizer...**, **Extract Embedded Profiles...**, and **Clear Standby
+    RAM**.
+- **Suite: 162 checks** covering every new `Windows.old`, Direct I/O Optimizer, WRP/WFP/Firewall,
+  ElevateTweaks native feature, and GUI option.
+
+### 1.15.0
+
+- **`ucpd` group (remove `UCPD.sys`).** `profiles\ucpd.conf` adds Windows 11 User Choice
+  Protection Driver removal: deletes `\Microsoft\Windows\AppxDeploymentClient\UCPD velocity`,
+  disables the `UCPD` FSFilter service (`Start=4`, reversible via `--undo`, verified with
+  `verify=svc:disabled`), and removes `%WINDIR%\System32\drivers\UCPD.sys` (`tier=red`).
+  `act_misc.cpp` allow-lists only that exact non-boot-critical driver path (every other driver
+  under `\Windows\System32\drivers` remains refused), and `execFileAction` now falls back to
+  `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)` when a target binary is locked in memory,
+  journalling `delboot` so `--undo` can cancel the queued delete before rebooting.
+- **Complete Elevate Tweaks 1.1.39 implementation.** `build\make-elevate-conf.ps1` now extracts
+  directly from `ElevateTweaks.exe` and converts the entire embedded catalog into
+  `profiles\elevate.conf` (200 groups, 1527 actions, all `default=off`, security-lowering and
+  destructive groups classified `tier=red`):
+  - All 4 `TweakLibrary` markdown files (188 sections): every `(default)` registry value write
+    (29), `FILE`/`DIR` delete (explicitly allow-listed), `KILL` process (with wildcard matching
+    for `msteams*`), `SERVICE` disable/stop/start/delete, `SCHTASK` disable/delete/deleteFolder,
+    `APPX` remove, and all `PS`/`CMD`/`RUN` commands properly escaped for `powershell.exe` or
+    wrapped in `cmd.exe /d /c`.
+  - `ElevateTweaks.pow` recreated natively via `powercfg` (no external `.pow` binary).
+  - `NVIDIA Regs.bat` and `AMD Regs.bat` (`elev.gpu.*`) detecting the live NVIDIA/AMD display
+    adapter subkey dynamically, plus static AMD registry and service actions.
+  - All built-in C# tweaks (`elev.core.*`: performance, network, memory including
+    `ClearStandbyMemory` via `NtSetSystemInformation`, Nagle per-interface, Ultimate Performance
+    power plan, gaming, visual, privacy, security, boot, and debloat).
+  - Under `--apply-all` and the GUI "Run everything", `arbitrate.cpp` keeps `curatedLost=0`.
+- **Suite: 135 checks**: covers the `ucpd` group, confirms other drivers under `System32\drivers`
+  stay refused as boot-critical, and verifies the complete Elevate 1.1.39 catalog (`elev.gpu.*`,
+  `elev.core.*`, `elev.power-plan`, and `(default)` writes).
+
+### 1.14.4
+
+- **The GUI's "Run everything" uses the same one-writer rule as `--apply-all`.** The button
+  applied the whole manifest in file order, so the collisions that damaged `--apply-all`
+  (`Win32PrioritySeparation` 38 -> 36, `HwSchMode` 2 -> 1, `WaitToKillServiceTimeout` 4000 ->
+  2000) were one click away. The rule now lives in `src/arbitrate.cpp` and both surfaces call it:
+  the button logs every `CONFLICT ... held back` line and the confirm box says how many actions
+  were held back before anything is applied. `--ui-plan` prints exactly what the button would
+  apply - same selection function, same gates - and changes nothing, so the suite can assert it.
+- **The GUI honours the `boot=risky` gate.** Every GUI button applied a `boot=risky` action even
+  when `reagentc /info` reports Windows RE unavailable; the CLI has refused that since 1.14.0.
+  The GUI now asks once per session and holds those actions back, which is also what makes the
+  arbitration plan honest: a writer the pass skips must not win a target from one that runs.
+- **Suite: 132 checks**: `--ui-plan` must keep a curated value over an `elev.*` twin, select the
+  curated action, report `curatedLost=0` for the shipped manifest, account for every usable
+  action (`selected + held + red = total`), and leave the registry untouched; a source check
+  then proves the button really applies `plan.actions` through `guiRunGates`, so reverting
+  `doRunAll` to its own selection fails the suite instead of passing it.
+
+### 1.14.3
+
+- **`--apply-all` applies one writer per target.** A default-off `elev.*`/`dr.*` import can no
+  longer overwrite a curated value (`Win32PrioritySeparation` 38, `HwSchMode` 2,
+  `MitigationOptions`, `WaitToKillServiceTimeout` 4000, EventLog automatic, `DisableAntiSpyware`)
+  or delete a key a curated action writes into. Registry spellings are compared in canonical
+  form (`HKCR`/`HKLM\SOFTWARE\Classes`, `ControlSet001`/`CurrentControlSet`, `HKEY_*`), and
+  every loser is reported as a `CONFLICT ... held back` line. An explicit `--group` run is
+  unchanged.
+- **Key deletions finish on protected subtrees.** The Defender Remover failures on this machine
+  came from children of the target keys (`wscsvc\Security`, `SecurityHealthService\Security`, the
+  CLSID `InprocServer32` copies) whose DACL gave Administrators `ReadKey` only. The ACL fallback
+  owned just the top key, so `RegDeleteTreeW` kept failing. It now walks the subtree, takes
+  ownership of every key and retries; if the key is still there afterwards the action fails with
+  the reason instead of reporting success.
+- **Appx removal tells the truth and no longer crashes.** Names from
+  `AppxAllUserStore\Applications` are no longer passed to `PackageManager.RemovePackageAsync` -
+  only the package repository feeds it, because a store-only name crashed inside Windows. Such a
+  package now reports that it needs DISM instead of `not installed`, and a failed DISM session
+  calls `DismShutdown` before returning; leaving it initialized crashed `DismApi.dll` at exit.
+- **Suite: 126 checks** (was 107): a scratch key tree whose child grants the current user
+  `ReadKey` only must still be removed by a `type=delete` action, and each arbitration branch
+  has its own case - whole-key delete vs a verified value, create-key vs a value writer, a red
+  verified twin vs a runnable writer (with and without the opt-in), and a service record vs a
+  delete of its `Services` key.
+
+### 1.14.2
+
+- **`--verbose`, and progress where there was none.** `--verbose` adds a line per action
+  (applied/failed, how long it took, its `verify=`), a console progress bar and a total timing;
+  `--cleanup --verbose` reports its own `cleanup progress n/total` lines as it walks the disabled
+  services. The bar counts the actions that will actually run, so a pass with skipped actions
+  still ends full. When stdout is redirected the bar becomes one `progress n/total (p%)` line per
+  10% band, so a scheduled task or CI log stays readable. The GUI has a real progress bar above
+  the status line, driven by Apply checked / Run everything / Run red tier / Cleanup disabled and
+  cleared when Undo or Status report starts, and a `Verbose log` checkbox (saved as the `verbose`
+  preference) that puts each action's target and duration in the log.
+- **Defender Remover 13 catalog.** `profiles\defender-remover.conf` adds 337 actions recovered
+  from the payload that tool carries inside its own launcher: 326 from its .reg files (117 key
+  removals, 209 value writes - including the 44 PolicyManager entries whose value is literally
+  named `value`, the `(default)` write and a REG_QWORD) plus 11 file/process/appx steps: four
+  program folders, three SmartScreen binaries, two process kills, and the Security app's
+  deprovision and uninstall. Every one `tier=red`, `default=off`, quoting its source line in
+  `why=`. The launcher's file table is base64, so `build\unpack-defender-remover.ps1` reproduces
+  the tree under `build\defender-remover\` and `build\make-defender-remover-conf.ps1` converts it.
+  The tool's reboot and its post-reboot verify task are deliberately left out: AtlasKit never
+  reboots. A key removal is journaled but not restorable, and a removed folder comes back empty,
+  so `--undo` reports both as irreversible. The original runs these steps as SYSTEM through
+  `PowerRun.exe`; AtlasKit runs them as the elevated user and only takes ownership when access is
+  denied, so Defender's self-protection can still refuse a folder. The deletion guard resolves the
+  path, requires a real separator boundary after each allowed root, and removes a junction as a
+  link instead of walking into it - so a link in `%TEMP%` cannot redirect a delete outside the list.
+  An action that names a junction is gated like any other path and then removes only the link;
+  `--undo` reports that as irreversible instead of creating a plain folder where the link was.
+  Profile paths may use `%PROGRAMFILES64%` for the real 64-bit Program Files tree; `%PROGRAMFILES%`
+  is the 32-bit view in the 32-bit build, so the two 64-bit folder steps use the former.
+- **Key removals actually ran.** `deleteTree` opened the key with `DELETE` alone, which made
+  every `kind=regkey` action fail with `ERROR_ACCESS_DENIED` (0x5) - the `dr.*` catalogue is 117
+  of them and `elev.*` another 161. It now opens with read/write/enumerate rights as well and
+  removes the emptied key too (`RegDeleteTreeW` left it behind). `isUndoable()` no longer calls a
+  key removal reversible, and `preview` reads `type=delete` as well as `data=delete`.
+
+- **Icon.** `res/atlas-kit.png` is the artwork, `build\make-icon.ps1` turns it into the seven-size
+  `res\atlas-kit.ico` (16/24/32/48/64/128/256), `res\atlas-kit.rc` carries it as icon group 1,
+  `ui_main.cpp` loads that same group for the window class (title bar and taskbar), and the
+  installer uses it through `SetupIconFile`.
+- **Elevate Tweaks catalog.** `profiles\elevate.conf` carries the tweak library of Elevate Tweaks
+  1.1.39, recovered from the text that app keeps in its own executable: 172 groups, 1169 actions.
+  Each action quotes its recovered op line in `why=`. Every one is `tier=amber` and `default=off`.
+  Left out on purpose: writes to a key's `(default)` value, the FILE-delete and KILL ops (no
+  action kind), and 130 commands that need `cmd.exe`'s parser (pipes, `&&`, `for /f`, `%VAR%`),
+  which `execRun()` would hand to `CreateProcessW` verbatim. `build\make-elevate-conf.ps1`
+  regenerates the file from `build\elevate-extract.md`.
+- **`--cleanup-records`.** The dead-record repair now runs as the tail of `--cleanup` *and* on its
+  own, so a record Windows wrote back after its binary was deleted can be cleared without
+  deleting every disabled service again. `--dry-run` lists what it would remove.
+
+- **A confirmed cleanup crashed the GUI.** `Engine` held its logger as `const LogFn&`, and the
+  GUI builds that callback inline (`Engine e(LogFn{uiLog})`), so the reference dangled as soon
+  as the statement ended. The cleanup path was the visible one: it passes the logger by value
+  into `removeDisabledServices`, which copied a `std::function` out of freed memory and raised
+  the `0xc0000005` "Exception Processing Message" dialog right after OK. It died before the
+  first `DeleteService`, which is why every disabled service was still installed afterwards.
+  `Engine` now stores `LogFn` by value, so the GUI and CLI cannot diverge on this again.
+- **A service Windows re-registers is dealt with.** Removing `WSearch` deletes
+  `SearchIndexer.exe`, and Windows then puts the service record back pointing at the file it no
+  longer has: a Disabled service that can never start, plus a boot-time failure waiting to
+  happen. Cleanup now finishes with one repair pass over every Disabled service whose binary is
+  missing, removes those records (journaled as `svcdel` like any other, so `--undo` still
+  re-creates them) and says so plainly when one refuses to stay gone. Core services and
+  protected binaries are still never touched. `--cleanup` marks such records `[binary gone]` in
+  its listing instead of leaving the line unlabelled.
+- **The UI strings are plain ASCII again.** `src/ui_main.cpp`, `src/atlas.h` and this README
+  carried multiply-encoded text, so every em dash reached the window as mojibake. Each affected
+  string now uses a plain `-`, `...` or `"`; no other text changed.
+- **Suite: 108 checks.** The GUI checks were also made reliable: the harness polled
+  `Process.MainWindowHandle`, which can return one of the app's `tooltips_class32` popups
+  (top-level, visible, and created before the frame), so it now keeps polling until it has the
+  real `AtlasKitMain` window.
+
+### 1.14.1
+
+- **The Windows-owned binaries switch is now finished.** The checkbox existed and was wired to
+  `CLEANUP_FILES_ALL`, but it was missing from the font pass, so its label rendered in the
+  system font, and neither its tooltip nor the confirm dialog said what it costs. Both now
+  state plainly that undo re-creates the service but cannot restore a deleted file, and that
+  `vssvc.exe`, `msdtc.exe` and the servicing stack live in that set. Three functional checks
+  cover it: the switch exists, it sits inside the client area, and it agrees with the saved
+  `ownedFiles` preference.
+### 1.14.0
+
+- **Inno Setup installer.** `AtlasKit-<ver>-setup.exe` is built from the same staged tree as
+  the portable zip by `build\make-inno.ps1`, so the two deliverables carry identical bytes.
+  It installs to `%ProgramFiles%\AtlasKit`, adds a Start Menu entry and an optional desktop
+  icon, registers an uninstaller, and leaves `%ProgramData%\AtlasKit` alone unless the purge
+  task is ticked. No service, no driver, no scheduled task, no Windows setting changed.
+- **The manifest is now compiled in.** `build.ps1` merges `profiles/*.conf` into
+  `res/manifest.all.conf` and links it as `RCDATA`, so a fresh exe reports 232 groups and 1770
+  actions with no `profiles\` directory next to it. Previously the shipped exe carried a
+  28-group manifest and only reached 264 by side-loading profiles.
+- **`shell-policy` group** (8 actions, all `default=off`): PowerShell execution policy for
+  5.1 and 7 in both hives, and the Attachment Manager open-file warnings - zone tagging,
+  the Unblock button, the default risk level, and the low-risk extension list. The
+  PowerShell actions are `tier=amber`; the open-file actions are `tier=red`, because
+  `LowRiskFileTypes` naming the dangerous extensions is exactly as consequential as it looks.
+- **Test harness fixes.** `functest.ps1` no longer deletes the whole undo journal, no longer
+  removes the shipped `build\profiles` directory, and backs up the hosts file *before*
+  stripping a leftover block instead of after. `LatestJournal` now orders by write time to
+  match the engine, so two runs in the same second no longer make `--undo` replay the wrong
+  one. Suite: 101 checks.
+## The safety model
+
+| Concept | Meaning |
+|---|---|
+| `tier=green` | Safe, no measurable downside for a normal machine. |
+| `tier=amber` | Works, but you may not want it (idle power, RAM use, a feature you lose). |
+| `tier=red` | Lowers security or can break something. Refused unless you opt in with `--include-red`, the GUI switch, or the saved `includeRed=on` preference. |
+| `boot=safe` | Cannot affect booting. |
+| `boot=risky` | Touches boot configuration. Needs a working WinRE, and the journal cannot revert it. |
+| `boot=never` | Refused always, even with every opt-in flag. |
+
+On top of that:
+
+- A journal is written **before** the first mutation, so `--undo` can restore a value's
+  previous state (including "this value did not exist"). A journal that was replayed is
+  renamed to `undo-<stamp>.tsv`, so a second `--undo` steps back to the run before it
+  instead of replaying the same one, and runs started inside the same second are ordered by
+  write time rather than by name (`<stamp>-2.tsv` sorts *before* `<stamp>.tsv`).
+- A System Restore point is created unless `restorePoint=off` or `--no-restore-point`.
+- Two classes need a second, separate decision - BitLocker-class red actions and anything
+  that changes the boot store (`bcd.*`) - via `--yes`, or a Yes/No dialog in the GUI, because
+  a lost recovery key and a wrong boot entry are both unrecoverable.
+- **Actions that cannot be undone are still allowed** (some tweaks only exist as a command),
+  but they are marked in the preview, in the confirm dialog, in the log and in the summary:
+  `! NOT undoable - this is logged and cannot be put back by --undo`, and undo itself
+  reports `not reverted: the command '...' has no stored previous state`.
+
+## Command line
+
+```
+AtlasKit.exe --list                       every action with tier, boot class, default state
+AtlasKit.exe --report                     counts by tier, admin state, which checks pass
+AtlasKit.exe --snapshot [--group G]       re-run every verify= check, print only mismatches
+AtlasKit.exe --diagnose                   read-only: what is broken and costing this machine time
+AtlasKit.exe --drift-check on|off|HH:MM  daily scheduled task that runs --snapshot into a log
+AtlasKit.exe --dry-run [--all|--group G,...] before/after for each action, changes nothing
+AtlasKit.exe --apply   [--all|--group G,...] apply, journal always, restore point unless skipped
+AtlasKit.exe --apply-all                  everything at once: every action in every group
+AtlasKit.exe --ui-plan                    what the GUI's "Run everything" would apply (read-only)
+AtlasKit.exe --verbose                    with --apply: per-action detail and a progress bar
+AtlasKit.exe --undo [journal.tsv]         revert a journal (defaults to the newest real run)
+AtlasKit.exe --cleanup [--dry-run]        delete services that are already Disabled
+AtlasKit.exe --cleanup-records [--dry-run]  only the records whose binary is already gone
+AtlasKit.exe --selftest                   prove apply -> verify -> journal -> undo in HKCU
+```
+
+Modifiers: `--include-red` (`--expert` is the old spelling), `--verbose`, `--yes|-y`,
+`--ti|--trustedinstaller`,
+`--keep-service-files`, `--delete-system-files`, `--no-restore-point`, `--restore-point`,
+`--no-reboot-delete`,
+`--disable-restore`, `--enable-restore`, `--version|-v`, `--ui-probe`, `--help|-h`.
+
+`--group` takes a group id **or** a single action id, and naming one includes its
+`default=off` actions - asking for a group is intent enough.
+
+`--apply-all` includes the imported `elev.*` (Elevate) and `dr.*` (Defender Remover)
+actions, but only **one action may write a given target**. Registry paths are compared in
+canonical form first: `HKCR\X` is `HKLM\SOFTWARE\Classes\X`, `ControlSet001` is
+`CurrentControlSet`, and `HKEY_*` is the short hive, so two spellings of one key cannot both
+run. When an import and a curated
+action set the same value - or an import deletes a whole key that a curated action writes
+into - the action with a `verify=` wins, then the `default=on` one, then any curated action
+over an `elev.*`/`dr.*` import, then the one declared first. A writer the pass will skip anyway
+(red without the opt-in, BCD/BitLocker without `--yes`, `boot=risky` without WinRE) ranks below
+one that will run. A curated `boot=never` action is
+the exception: it is a policy refusal, so it keeps its target even though it never runs -
+nothing else may delete a driver key the manifest refuses to touch. Import against import is
+settled the same way. A service record counts as its `Services\<name>` key, so an import cannot
+delete a service that a curated action configures; a `regkey` action covers the values below
+it only when its `type=delete`; and a package uninstall is not the same target as a
+deprovision. The loser is reported as `CONFLICT <id> held back: <target> is written by
+<winner>` instead of being applied. Without that rule the later manifest entry silently
+replaced what the earlier one had just set (Win32PrioritySeparation 38 -> 36, HwSchMode
+2 -> 1, WaitToKillServiceTimeout 4000 -> 2000, EventLog automatic -> manual, and the
+Defender key deletion took DisableAntiSpyware with it).
+
+The GUI's **Run everything** button applies the same rule through the same function, so one click
+cannot do what the flags now prevent. Its confirm box names how many actions were held back and
+which ones will be skipped (`boot=never`, and `boot=risky` without Windows RE), and the log
+prints the same `CONFLICT` lines. `--ui-plan` prints that plan - the button's own selection, the
+same gates, nothing touched - and exits 3 if a curated action would lose a target to an import:
+a state the shipped manifest cannot reach, which is the invariant the suite checks.
+
+An unknown flag is an **error** (`unknown flag: --status  (--help lists every flag; nothing
+was done)`, exit 2). It used to fall through to the apply path and run the default set.
+`--status` is accepted as an alias of `--report`.
+
+`--snapshot` is quiet when the machine matches the manifest and exits 3 when it does not,
+so it works as a check in a script. `--ui-probe` creates the real GUI, dumps every tooltip
+text and exits: that is how the test suite proves the tips are wired.
+
+### Drift check
+
+`--drift-check on` registers one task, `AtlasKitDriftCheck`, that runs `--snapshot` once a
+day (`--drift-check 07:30` picks the time) through a small wrapper written to
+`%ProgramData%\AtlasKit\drift-check.cmd`, appending to
+`%ProgramData%\AtlasKit\drift.log`:
+
+```
+==== Tue 11/17/2026 17:49:23.91 ====
+[W] MISMATCH telemetry.hosts.telemetry    [amber/safe] not blocked
+    want hosts:vortex.data.microsoft.com
+[I] snapshot: 119 check(s) hold, 1 mismatch, 47 without a check
+exit=3
+DRIFT: a verify= check no longer holds - see the MISMATCH lines above
+```
+
+`exit=0` means the machine still matches the manifest. The task runs as the invoking user,
+not SYSTEM, so HKCU checks see the real user hive. `--drift-check off` deletes both the task
+and the wrapper.
+
+The current directory is deliberately **not** a profile source: a task runs with the working
+directory set to System32, and Windows ships its own `DiskSnapshot.conf` there. Profiles are
+read from `<exe dir>\profiles` and `%ProgramData%\AtlasKit\profiles` only.
+
+## GUI
+
+`AtlasKit.exe` with no arguments opens the window: group filter, filter box, the action list
+(tick what you want), a log pane, and buttons for **Preview**, **Apply checked**,
+**Run everything**, **Cleanup disabled**, **Undo last run**, **Status report** and
+**Run red tier (37)** - that last one applies only the `tier=red` actions, asks for the opt-in
+first when it is off, and still goes through the BitLocker and boot-configuration confirms. Checkboxes: restore
+point, TrustedInstaller, run red-tier actions too, plus two cleanup switches: force-close apps
+holding a binary, and **Also delete Windows-owned binaries**. The tier column is coloured (red/amber/
+green), so the red ones are visible without filtering, and hovering a row raises a tip with
+its id, title, `why=` reason, the concrete target (key `value:`, `service:` plus the start
+type it becomes, package names, file path), the `verify=` check, and `tier=`/`boot=`/`undo=`.
+The group pane is only ~190 px wide, so hovering a group there raises a tip with its full
+title, description and `N action(s), M red`.
+
+Both hints are shown by one tracking tooltip that the window raises itself. The listview's
+own infotip (`LVN_GETINFOTIP`) was tried first and turned out to fire only intermittently,
+so it is not relied on; the text lives in the app and the tip expires after four seconds
+and on any click, key or scroll.
+
+TrustedInstaller (`--ti`, or the GUI checkbox) is borrowed only for the mutation phase -
+the journal and the restore point are created with the ordinary administrator token. On
+machines where the token cannot be duplicated (hardened builds, some services) AtlasKit
+says so and falls back to taking ownership of the key/file instead; every fallback is logged.
+HKCU writes always use your own token.
+
+## Install and uninstall
+
+AtlasKit is portable: unzip and run `AtlasKit.exe`. The exe carries the manifest, and profiles
+next to it are read at runtime, so nothing has to be installed at all. Two convenient routes
+exist for people who want one.
+
+**The installer.** `AtlasKit-<ver>-setup.exe` is a normal Inno Setup installer: admin
+prompt, `%ProgramFiles%\AtlasKit`, Start Menu entry, optional desktop icon, and an entry in
+Add/Remove Programs that removes exactly what it added. It installs the same staged tree the
+zip carries, including `profiles\`, so the two can never drift apart. Two things it does
+*not* do: it changes no Windows setting (every tweak is still an explicit action inside the
+app), and it does not delete `%ProgramData%\AtlasKit` on uninstall unless you tick that
+task, because that directory holds the journal `--undo` reads.
+
+**The portable zip.** Unzip anywhere and run `AtlasKit.exe`; `install.cmd` only exists to
+make the copy-to-Program-Files route convenient.
+
+```
+install.cmd                      # asks for admin, copies to %ProgramFiles%\AtlasKit
+install.cmd -Desktop             # ... plus a shortcut on the public desktop
+install.cmd -NoShortcut          # ... portable copy, no Start Menu entry
+uninstall.cmd                    # removes the program, shortcuts and Add/Remove entry
+uninstall.cmd -Purge             # ... and %ProgramData%\AtlasKit (journals, settings)
+```
+
+What `install` writes, all of it visible and reversible from Add/Remove Programs:
+
+| Item | Where |
+|---|---|
+| `AtlasKit.exe`, `AtlasKit32.exe`, `README.md`, the two `.cmd` files and the installer script | `%ProgramFiles%\AtlasKit` |
+| `profiles\*.conf` (kept next to the exe, so they override the embedded manifest) | `%ProgramFiles%\AtlasKit\profiles` |
+| Start Menu shortcut (and desktop, with `-Desktop`) | `%ProgramData%\Microsoft\Windows\Start Menu\Programs` |
+| Add/Remove Programs entry, `NoModify`/`NoRepair` set, size counted | `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AtlasKit` |
+
+It writes no service, no driver, no scheduled task, and it **changes no setting**: the
+`AtlasKitDriftCheck` task is still yours to add with `--drift-check on`. Uninstall keeps
+`%ProgramData%\AtlasKit` because the journal is what `--undo` reads, and it does not revert
+anything the tool applied - that is `AtlasKit --undo <journal.tsv>`, run before the journal
+goes. The installer needs an Administrator token (Program Files + HKLM); a running `AtlasKit.exe`
+blocks the copy, and the script says so instead of half-copying.
+
+No code signing, so SmartScreen warns on the first run of the unzipped exe either way.
+
+## Profiles
+
+The manifest is plain text, compiled into the exe (`res/manifest.all.conf`) and also read
+from `build\profiles\*.conf` at runtime when present, so a profile can be tested without a
+rebuild. Format: `[group id]` and `[action id]` headers, then one `key=value` per line
+(`kind`, `group`, `title`, `why`, `tier`, `boot`, `default`, and the kind's own fields).
+`Kind`s: `reg`, `regkey`, `svc`, `task`, `appx`, `appxprov`, `file`, `dir`, `power`, `proc`,
+`run`, `feature`, `restore`, `ifeo`, `hosts`. `verify=` supports `read:<value>`,
+`svc:<state>` and `hosts:<domain>`.
+
+Current inventory: **247 groups, 2121 actions** - 95 green / 1388 amber / 638 red, 3 refused.
+
+| Group | What it covers |
+|---|---|
+| `ai-copilot`, `ai-recall`, `ai-apps`, `ai-search`, `ai-ifeo` | AI features, Copilot, Recall, Click to Do, hard blocks via Debugger=systray.exe |
+| `telemetry-policy`, `telemetry-services`, `telemetry-tasks`, `telemetry-etw`, `telemetry-hosts`, `telemetry-log` | Telemetry per `TELEMETRY_LOGGING_AUDIT.md`, including a managed hosts block for 31 domains |
+| `anc-kernel`, `anc-latency`, `anc-network`, `anc-input`, `anc-gpu-nv`, `anc-privacy` | The reversible half of Ancels Performance Batch |
+| `anc-insecure` | The security-lowering half of Ancels, red and off by default |
+| `anc-ntfs` | fsutil / Disable-MMAgent / hibernation: allowed, warned as not undoable |
+| `bcd` | Boot store: `testsigning` (test mode), `nointegritychecks`, ELAM off, hypervisor launch type, TSC sync - plus the way back for each. `boot=safe`, needs `--yes` |
+| `ie` | Internet Explorer: Enhanced Security Configuration off (admin/user/per-user) and the Internet- and Intranet-zone prompts for ActiveX, scripting, downloads, iframes, protected mode, logon |
+| `webthreat` | Windows 11 Web Threat Defense (`webthreatdefsvc`, `webthreatdefusersvc`), its WTDS policy components (password reuse, malicious site, threat-window capture) and Windows/Edge SmartScreen reputation checks |
+| `firewall` | Windows Defender Firewall off: profile policies, `mpssvc`, optionally `BFE`, and one `netsh` command so the change applies without a reboot |
+| `shell-policy` | PowerShell execution policy for 5.1 and 7, and the Attachment Manager open-file warnings (zone tagging, Unblock button, risk level, low-risk extension list) |
+| `defender`, `system`, `bitlocker` | Defender policy, System Restore, BitLocker |
+| `perf-host` | Measured on this machine, not copied from a guide: dead services, virtualisation helpers, leftover boot entries, scheduler and I/O tunables. See below |
+| `dr.*` (18 groups) | Defender Remover 13's own steps: registry imports, service key removals, shell associations, the four program folders and three SmartScreen binaries it deletes, its two process kills and the Security app removal - all red and off by default |
+| `ucpd` | Windows 11 User Choice Protection Driver (`UCPD.sys`) removal: deletes `\Microsoft\Windows\AppxDeploymentClient\UCPD velocity`, disables `UCPD` service (`verify=svc:disabled`), and removes `%WINDIR%\System32\drivers\UCPD.sys` (queued for reboot if currently loaded) |
+| `elev.*` (200 groups) | Complete Elevate Tweaks 1.1.39 catalog extracted directly from `ElevateTweaks.exe`: 1527 off-by-default actions covering all 4 TweakLibrary markdown files (including `(default)` writes, `FILE`/`DIR`/`KILL`, `CMD`/`RUN`/`PS`), native `powercfg` recreation of `ElevateTweaks.pow`, `NVIDIA Regs.bat` / `AMD Regs.bat` (`elev.gpu.*`), and all built-in C# tweaks (`elev.core.*`). Regenerate with `build\make-elevate-conf.ps1` |
+| `perf-shell` | The interactive path on a 2015 iGPU: composition switches, the Explorer folder cache, the IPv6 preference, and the Event Log service put back |
+
+Two Ancels bugs are deliberately not reproduced: `/seplatformtick` (a typo that silently
+fails - AtlasKit uses `useplatformtick`) and Nagle written to the `Interfaces` parent key
+instead of each adapter GUID.
+
+Two notes on the new groups. `bcd` items are `boot=safe` in the strict sense - none of them
+touches a boot manager entry, a device path or a driver, so none can stop Windows from
+starting - but they are still tier=red and gated, because on a BitLocker volume any boot
+store change makes the next boot ask for the recovery key. `testsigning` additionally needs
+Secure Boot off. Every `bcd` action has a companion "way back" action (`bcd.testsigning.off`,
+`bcd.nointegritychecks.off`, `bcd.hypervisor.auto`), because `--undo` cannot restore a boot
+store. `ie` items are ordinary HKCU registry data, so `--undo` puts the previous value back.
+
+### The `perf-host` group
+
+It is not a generic tweak list. Each entry came out of measuring this box - a 2012-era
+4-core i7 with 32 GB of RAM, 1-2 GB free at idle and 230 resident processes - and then
+checking what was actually still running:
+
+| Finding | Action |
+|---|---|
+| `IpOverUsbSvc` (Windows Phone transport) running at every boot | `perf.host.ipoverusb`, disabled |
+| `TrkWks` link tracking, `InventorySvc` app inventory always on | `perf.host.trkwks`, `perf.host.inventory` |
+| Four VMware helpers auto-start for a VM that is not running | `perf.host.vmware-*`, manual, **off by default** |
+| `Everything`, `NVWMI`, Intel graphics UI service resident | `perf.host.everything`, `perf.host.nvwmi`, `perf.host.igfx`, manual, **off by default** |
+| Push notifications, SMB server, autoplay polling | `perf.host.wpn`, `perf.host.lanmanserver`, `perf.host.shellhw`, **off by default** |
+| MMCSS reserves 20% of the CPU; Windows throttles packets during audio | `perf.host.mmcss`, `perf.host.netthrottle` |
+| 20 s service shutdown wait | `perf.host.shutdown` |
+| `WinDefend`, `MDCoreSvc`, `sppsvc` are Automatic but their binaries are **gone**, so every boot logs a 7000 failure and waits out the start timeout | `perf.boot.windefend`, `perf.boot.mdcore`, `perf.boot.sppsvc`, **off by default** |
+
+### The `perf-shell` group
+
+The interactive path, measured rather than assumed: an Intel HD 4000 (2015 driver) composites
+everything while a Quadro K1000M idles behind Optimus.
+
+| Finding | Action |
+|---|---|
+| **`EventLog` was Manual and stopped** - the reason `Get-WinEvent` returned "RPC server is unavailable" and why this machine had no boot history | `perf.host.eventlog`: back to Automatic and running |
+| Transparency on, full window contents while dragging, UI animations still in the mask (`90 12 07 80 10`) | `perf.shell.transparency`, `perf.shell.dragfull`, `perf.shell.uianim` (`90 12 03 80 10`) |
+| 335 `Bags` + 130 `BagMRU` keys of remembered folder types | `perf.shell.foldertypes`, `perf.shell.bagmru`, **off by default**, partly undoable |
+| Wi-Fi has only ULA addresses (`fdf8:...`) and no global IPv6, yet every dual-stack name costs an AAAA attempt | `perf.net.ipv4pref` (`DisabledComponents=0x20`, needs a restart) |
+
+Because the Event Log was actually running, `--diagnose` could then read the System log and
+find what nothing was watching: three services whose binaries no longer exist, one driver
+refusing to load, 38 DCOM servers that never registered, and a boot record that had never
+been written at all.
+
+### The `webthreat` and `firewall` groups
+
+These two are removal requests, not tweaks. Both lower security, so every action is
+`tier=red` and `default=off`, and neither touches a boot-start service or a driver.
+
+| Decision | Why it is that way |
+|---|---|
+| `Start` written as registry data, not via `sc config` | On Windows 11 22H2 and later the `webthreatdefsvc` / `webthreatdefusersvc` service keys are protected, so `ChangeServiceConfigW` returns `Access is denied`. The value is written under `HKLM\SYSTEM\CurrentControlSet\Services\<name>` instead, which is what `--ti` and the ACL ownership fallback exist for - and because it is ordinary registry data, `--undo` can put the previous start type back |
+| `firewall.state.off` runs first | `netsh advfirewall` needs `mpssvc` alive to accept the command, so the one action that applies without a reboot goes before the two that disable the services. It is the only non-undoable action in either group and is marked as such in the preview |
+| `BFE` is a separate action | It is the filter engine `mpssvc` sits on and a dependency of IPsec, the Store, WinRM and some VPN clients. "Turn the firewall off" usually means `mpssvc`; breaking those needs a second, deliberate tick |
+| No `WebThreatDefSvc` file deletion | Deleting `%SystemRoot%\System32\WebThreatDefSvc` needs ownership of the folder and buys nothing once `Start=4` holds; `--cleanup` already offers to remove the binaries of services it disabled |
+| Edge's own `SmartScreenEnabled` policy is not owned | An organisation policy may already set it, and two actions must never own one value (see `Win32PrioritySeparation` above). The legacy `PhishingFilter\EnabledV9` value is what this manifest writes |
+| The groups show up as red in the GUI | `--list` marks both, so `--group firewall` from a script still needs `--include-red`; naming the group is not consent to the red tier |
+
+Expected `--snapshot` result after applying the firewall group: `firewall.svc.mpssvc` and
+`firewall.svc.bfe` verify as `svc:disabled`, the three policy values read `0`, and
+`firewall.state.off` stays without a `verify=` line because a command has no readable state.
+
+### Diagnosing what is slow
+
+`--diagnose` is read-only and answers the question with evidence instead of a tweak list:
+
+```
+[I] diagnose: 262 processes, 32666 MB RAM, 3588 MB free, build 26300
+[I] diagnose: autostart services 50, running now 44
+[W] diagnose: 3 autostart service(s) point at a file that no longer exists - each costs a
+              failed start at every boot
+              MDCoreSvc   -> C:\Program Files\Windows Defender\MpDefenderCoreService.exe
+              sppsvc      -> C:\Windows\system32\sppsvc.exe
+              WinDefend   -> C:\Program Files\Windows Defender\MsMpEng.exe
+[W] diagnose: 5 service(s) failed to start recently (System log)
+              sppsvc      The system cannot find the file specified.
+              cphs        No more data is available.
+[W] diagnose: driver FancyCcV failed to load (0xC0000428) - signature rejected
+[W] diagnose: 38 DCOM server(s) did not register in the recent log - that is the usual cause
+              of a slow Explorer start or logon
+[I] diagnose: no boot-duration events (the Diagnostics-Performance log is empty...)
+[I] diagnose: manifest checks 126 hold, 0 mismatch, 99 without a check
+[I] diagnose: 10 finding(s)
+```
+
+It never writes, journals or changes anything, so it is safe in a scheduled task or while
+the machine is being used. The driver line is the one that cannot be fixed by a tweak: PrimoCache's
+`FancyCcV` fails with `0xC0000428` (`STATUS_INVALID_IMAGE_HASH`), so the disk cache it was
+installed for has never been active and the driver retries at every boot.
+
+Two things it deliberately does **not** do:
+
+- **`DoSvc` cannot be reconfigured at all.** Both `ChangeServiceConfigW` and `sc config`
+  return `Access is denied` on a protected delayed-auto service, so the group sets the
+  Delivery Optimization *policy* (`DODownloadMode=0`, HTTP only, no peer seeding) instead of
+  pretending to change the service.
+- **It does not touch `Win32PrioritySeparation`.** The Ancels group already owns that value
+  (`anc.kernel.prioritysep`, 38), and two actions must never own one registry value - a
+  duplicate with a different number is how a snapshot ends up permanently mismatched.
+
+Because the box was measured rather than assumed, the numbers are worth repeating: 56
+auto-start services were running before the default subset and 52 after, with the same
+process count and a clean snapshot.
+
+## Build and test
+
+```
+powershell -ExecutionPolicy Bypass -File build\build.ps1 [-Release] [-Arch x64|x86|both]
+build\functest.ps1
+powershell -ExecutionPolicy Bypass -File build\make-inno.ps1 [-NoBuild] [-Arch x64|x86|both] [-SkipTest]
+```
+
+`build.ps1` reads the version from `src/atlas.h` (the only place it lives), writes
+`res/version_gen.h` for windres, compiles `profiles/*.conf` into `res/manifest.all.conf`
+and links that into the exe as `RCDATA`, then emits the versioned filenames plus the stable
+aliases. A release build is `-Release`: `-O2 -s`, static libgcc/libstdc++, ASLR with
+high-entropy VA on x64.
+
+`make-inno.ps1` is the packaging step. It builds (unless `-NoBuild`), stages
+`build\dist\AtlasKit-<ver>\`, zips it to `build\dist\AtlasKit-<ver>.zip`, compiles
+`installer\AtlasKit.iss` with Inno Setup's `ISCC.exe` into
+`build\dist\AtlasKit-<ver>-setup.exe`, writes `AtlasKit-<ver>.sha256` covering both, and
+then runs `functest.ps1` as the release gate: an artifact whose suite fails is not a
+release. It refuses to package when the `Version` in `installer\AtlasKit.Install.ps1` and
+`AK_VERSION` in `src\atlas.h` disagree. `ISCC.exe` is looked for in the two Program Files
+locations and `%LOCALAPPDATA%\Programs`; it is the only build dependency outside
+w64devkit, and it is needed only for the `-setup.exe`.
+
+`functest.ps1` is the functional suite: 101 checks over the CLI surface, release identity,
+registry/service/task/IFEO apply-verify-undo, `boot=never` refusal, the red and BitLocker
+opt-ins (CLI and GUI), tooltips via `--ui-probe`, the hosts block, TrustedInstaller, dry-run
+immutability, command-only warnings, --snapshot, multi-group selection, journal ordering and
+retirement, --diagnose, the verify= kinds, the cleanup listing and its `[binary gone]`
+records, and 32-bit parity. It backs up and restores the
+hosts file and `settings.conf`, uses throwaway service/task/registry artefacts, and exits
+non-zero on any failure. It only deletes journals and profile scratch files it created
+itself; pre-existing journals are snapshotted and left alone. Trace:
+`build\functest.trace.txt`.
+
+## Files it touches
+
+- Journal: `C:\ProgramData\AtlasKit\journal\<stamp>.tsv` (TSV: `kind, a, b, c, d`)
+- Settings: `C:\ProgramData\AtlasKit\settings.conf` (`restorePoint`, `trustedInstaller`, `includeRed`,
+  `forceClose`, `ownedFiles`, `verbose`)
+- Hosts: `%WINDIR%\System32\drivers\etc\hosts` - a managed block between markers, journalled
+  per line, so undo removes exactly what was added and prunes the markers when the last
+  entry goes.
+
+## Known limits
+
+- `boot=risky` actions are skipped when WinRE is not available (`--report` says so).
+- Task and Appx removals cannot be recreated by undo; they are logged as irreversible. A
+  deleted folder comes back empty on undo, never with its files.
+- Actions whose tool is missing fail loudly instead of pretending to work: `manage-bde`
+  (BitLocker feature not installed), `Disable-MMAgent` (no MMAgent service on stripped
+  images), DISM provisioning calls, and services that do not exist on the build.
+- Keys that are owned by TrustedInstaller (the WindowsRuntime activation keys, parts of the
+  Defender tree) are reached by the ownership fallback: open with `WRITE_OWNER` only, take
+  ownership, reopen with `WRITE_DAC`, append an Administrators ACE. That works even when the
+  TrustedInstaller token cannot be duplicated - the two-step open is the part that matters.
+- A service Windows re-registers after its binary was removed (the Search service does this)
+  is a record that can never start. `--cleanup` marks it `[binary gone]` and removes it, either
+  in the same pass when it comes straight back or at the start of the next one; `--undo` can
+  re-create the record but not the file, which only `sfc /scannow` or the owning feature can.
+- Defender service start-type changes are not attempted: Tamper Protection reverts them.
+- TrustedInstaller impersonation fails on hardened builds; the ACL ownership fallback is used.
+- No code signing, so SmartScreen may warn on first run.

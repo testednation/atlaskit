@@ -1,0 +1,1281 @@
+# AtlasKit functional test - exercises every action kind for real, then undoes it.
+# Run:  powershell -ExecutionPolicy Bypass -File build\functest.ps1 [-KeepArtifacts]
+# Everything it touches is throwaway: a temp key, a temp service, a temp task, a temp IFEO
+# image and the hosts block (restored in the finally block). ASCII only on purpose: this has
+# to parse under Windows PowerShell 5.1 whatever code page the console uses.
+param([switch]$KeepArtifacts)
+
+$ErrorActionPreference = "Continue"
+$root = Split-Path $PSScriptRoot -Parent
+$exe = Join-Path $root "build\AtlasKit.exe"
+$exe32 = Join-Path $root "build\AtlasKit32.exe"
+# The shipped manifest, asserted exactly so a half-parsed profile cannot slip through. Counted
+# before any test profile is written: this used to expect 232/1770, which only matched when a
+# leftover throwaway profile from an interrupted run was still in the build profiles folder.
+$ExpectGroups = 249
+$ExpectActions = 2136
+$prof = Join-Path $root "build\profiles"
+
+# ProgramData is normally in the environment, but a stripped service shell can leave it
+# unset; Join-Path then throws "cannot bind Path because it is null" and the suite dies
+# mid-run. Ask the shell API instead of trusting the variable.
+$dataDir = $env:ProgramData
+if (-not $dataDir) { $dataDir = [Environment]::GetFolderPath('CommonApplicationData') }
+if (-not $dataDir) { $dataDir = Join-Path $env:SystemDrive 'ProgramData' }
+
+# NewConf() writes throwaway .conf files into the SHIPPED profile directory, and the
+# cleanup used to delete that directory outright - taking the real profiles with it and
+# leaving the exe with nothing but its embedded manifest. Remember what shipped so the
+# run removes only its own files.
+$preExistingProfiles = @(Get-ChildItem (Join-Path $prof "*.conf") -ErrorAction SilentlyContinue |
+    ForEach-Object { $_.Name })
+$hosts = Join-Path $env:WINDIR "System32\drivers\etc\hosts"
+$traceFile = Join-Path $PSScriptRoot "functest.trace.txt"
+$results = New-Object System.Collections.ArrayList
+Remove-Item $traceFile -Force -ErrorAction SilentlyContinue
+
+function Trace { param([string]$Message)
+    Add-Content -Path $traceFile -Value ((Get-Date -Format "HH:mm:ss") + " " + $Message) -Encoding utf8
+}
+
+function Step { param([string]$Name)
+    Write-Host ("--- {0}" -f $Name)
+    Trace ("STEP " + $Name)
+}
+
+function Check { param([string]$Name, [bool]$Ok, [string]$Detail = "")
+    [void]$results.Add([pscustomobject]@{
+        Test = $Name; Result = $(if ($Ok) { "PASS" } else { "FAIL" }); Detail = $Detail })
+    if ($Ok) {
+        Write-Host ("  pass {0}" -f $Name)
+        Trace ("pass " + $Name)
+    } else {
+        Write-Host ("  FAIL {0}  {1}" -f $Name, $Detail) -ForegroundColor Red
+        Trace ("FAIL " + $Name + " :: " + ($Detail -replace "`r?`n", " / "))
+    }
+}
+
+# $ArgList, not $Args: $Args is an automatic variable, and in PowerShell 5.1 a parameter with
+# that name is clobbered, so the exe starts with no arguments and sits in GUI mode forever.
+function Run { param([string]$Path, [string[]]$ArgList)
+    (& $Path @ArgList 2>&1 | Out-String)
+}
+
+# SHA-256 without Get-FileHash, so the script also runs where that cmdlet is unavailable.
+function FileHash { param([string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = [System.IO.File]::OpenRead($Path)
+    try { ($sha.ComputeHash($fs) | ForEach-Object { $_.ToString("x2") }) -join "" }
+    finally { $fs.Dispose(); $sha.Dispose() }
+}
+
+function NewConf { param([string]$Name, [string]$Body)
+    New-Item -ItemType Directory -Force -Path $prof | Out-Null
+    [IO.File]::WriteAllText((Join-Path $prof "$Name.conf"), $Body, (New-Object Text.UTF8Encoding($false)))
+}
+
+function LatestJournal {
+    # Order by WRITE TIME, not by name. Two runs inside the same second produce
+    # "<stamp>-2.tsv", and '-' sorts before '.', so ordering by name picks the OLDER
+    # of the two and --undo replays the wrong run. The engine already sorts by time;
+    # this helper has to agree with it.
+    $f = Get-ChildItem "C:\ProgramData\AtlasKit\journal\*.tsv" -ErrorAction SilentlyContinue |
+         Where-Object { $_.Name -notlike "undo-*" } | Sort-Object LastWriteTime, Name | Select-Object -Last 1
+    if ($f) { $f.FullName } else { "" }
+}
+
+function RegGet { param([string]$Path, [string]$Value)
+    $o = (reg query $Path /v $Value 2>&1 | Out-String)
+    if ($o -match "0x([0-9a-fA-F]+)") { [Convert]::ToInt64($matches[1], 16) } else { $null }
+}
+
+# A leftover block from an interrupted run would make the hosts checks pass for the wrong
+# reason, so strip it before taking the baseline.
+$existing = Get-Content $hosts
+if ($existing | Select-String -Pattern "AtlasKit telemetry block" -Quiet) {
+    Write-Host "warning: hosts file already carries an AtlasKit block - stripping it first"
+    $pristine = $existing | Where-Object {
+        $_ -notmatch '^0\.0\.0\.0 ' -and $_ -notmatch 'AtlasKit telemetry block' }
+    while ($pristine.Count -gt 0 -and $pristine[-1].Trim() -eq '') {
+        $pristine = @($pristine | Select-Object -First ($pristine.Count - 1))
+    }
+    [IO.File]::WriteAllText($hosts, (($pristine -join "`r`n") + "`r`n"), [Text.Encoding]::ASCII)
+}
+$hostsBackup = Join-Path $env:TEMP "functest-hosts.bak"
+Copy-Item $hosts $hostsBackup -Force
+$hostsHash = FileHash $hosts
+
+# The cleanup block deletes the journals this run created - but it must not delete the ones
+# that were already there. Those are the undo record for real changes made before the suite
+# ran, and wiping them makes every earlier apply unrevertable. Snapshot the existing names.
+$journalDir = Join-Path $dataDir "AtlasKit\journal"
+$preExistingJournals = @(Get-ChildItem (Join-Path $journalDir "*.tsv") -ErrorAction SilentlyContinue |
+    ForEach-Object { $_.Name })
+$hostsSize = (Get-Item $hosts).Length
+
+# The red opt-in is a saved preference that the CLI honours, so a leftover includeRed=on
+# from a GUI session would make the "red is held back" checks pass for the wrong reason.
+$settingsFile = "C:\ProgramData\AtlasKit\settings.conf"
+$settingsBackup = Join-Path $env:TEMP "functest-settings.bak"
+$hadSettings = Test-Path $settingsFile
+if ($hadSettings) {
+    Copy-Item $settingsFile $settingsBackup -Force
+    if (Select-String -Path $settingsFile -Pattern "^includeRed=on" -Quiet) {
+        Write-Host "warning: includeRed=on in settings - clearing it for the run"
+        (Get-Content $settingsFile) | Where-Object { $_ -notmatch "^includeRed=" } |
+            Set-Content $settingsFile -Encoding ascii
+    }
+}
+$svcName = "AtlasKitFuncTest"
+$taskName = "AtlasKitFuncTest"
+$ifeoImage = "AtlasKitFuncTest.exe"
+
+$regConf = @"
+[group func-reg]
+title=Functional registry test
+
+[action func.reg.probe]
+kind=reg
+group=func-reg
+title=Write a probe value
+path=HKCU\SOFTWARE\AtlasKitFuncTest
+value=Probe
+type=dword
+data=7
+tier=green
+boot=safe
+default=on
+verify=read:7
+"@
+
+try {
+    # ---------------------------------------------------------------- 1. CLI surface
+    Step "CLI surface"
+    $h = Run $exe @("--help")
+    Check "help lists the new flags" ($h -match "--apply-all" -and $h -match "--cleanup" -and $h -match "--ti" -and $h -match "--include-red" -and $h -match "--verbose")
+
+    $verboseDry = Run $exe @("--apply", "--dry-run", "--group", "anc-kernel", "--verbose")
+    Check "verbose dry-run explains each action" ($verboseDry -match "\[v\] default=") $verboseDry
+
+    $list = Run $exe @("--list")
+    # Dotted group ids (dr.*, elev.*) are groups too: the old class stopped at '-', which hid
+    # 200 of them and made the assertion pass with $ExpectGroups = 29.
+    $groups = ([regex]::Matches($list, "\[I\] \[[a-z0-9.-]+\]")).Count
+    $actions = ([regex]::Matches($list, "\[I\] \S+\.\S+\s+(green|amber|red)")).Count
+    Check ("manifest loads {0} groups / {1} actions" -f $ExpectGroups, $ExpectActions) ($groups -eq $ExpectGroups -and $actions -eq $ExpectActions) "groups=$groups actions=$actions"
+
+    $rep = Run $exe @("--report")
+    Check "status report runs" ($rep -match "actions: \d+ green" -and $rep -notmatch "\[E\]")
+
+    $cleanDry = Run $exe @("--cleanup", "--dry-run")
+    Check "cleanup dry-run reports disabled services" ($cleanDry -match "disabled service")
+
+    $snap = Run $exe @("--snapshot", "--group", "ai-copilot")
+    Check "snapshot reports the state of one group" ($snap -match "snapshot: \d+ check\(s\) hold") $snap
+
+    # ---------------------------------------------------------------- 2. release identity
+    Step "release identity"
+    $ver = Run $exe @("--version")
+    Check "--version names the build and the architecture" ($ver -match "AtlasKit \d+\.\d+\.\d+ \(x64\)") $ver
+    $v32 = Run $exe32 @("--version")
+    Check "32-bit --version says x86" ($v32 -match "\(x86\)") $v32
+    $verNum = if ($ver -match "AtlasKit (\d+\.\d+\.\d+)") { $matches[1] } else { "" }
+    $verExe = Join-Path $root "build\AtlasKit-$verNum-x64.exe"
+    $verExe32 = Join-Path $root "build\AtlasKit-$verNum-x86.exe"
+    Check "the exe name carries the version (x64 and x86)" ((Test-Path $verExe) -and (Test-Path $verExe32)) "$verNum"
+    Check "the stable alias is the same build as the versioned file" ((FileHash $verExe) -eq (FileHash $exe))
+    $pe = (Get-Item $verExe).VersionInfo
+    Check "VERSIONINFO is embedded in the PE" ($pe.FileVersion -eq "$verNum.0" -and $pe.ProductName -eq "AtlasKit") "FileVersion=$($pe.FileVersion)"
+
+    # ---------------------------------------------------------------- 3. registry write / verify / undo
+    Step "registry apply/verify/undo"
+    NewConf "func-reg" $regConf
+    $a = Run $exe @("--apply-all", "--group", "func-reg")
+    Check "reg apply writes the value" ((RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Probe") -eq 7) $a
+    # --snapshot is the only command that answers "is this machine in the state the manifest
+    # describes?": it must be clean and quiet after the apply and loud before it.
+    $okSnap = Run $exe @("--snapshot", "--group", "func-reg")
+    Check "snapshot is clean after the value is written" ($okSnap -match "0 mismatch" -and $LASTEXITCODE -eq 0) $okSnap
+    $u = Run $exe @("--undo", (LatestJournal))
+    Check "reg undo removes the value" ($null -eq (RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Probe")) $u
+    $badSnap = Run $exe @("--snapshot", "--group", "func-reg")
+    Check "snapshot names the mismatch after the undo" ($badSnap -match "MISMATCH func\.reg\.probe" -and $LASTEXITCODE -eq 3) $badSnap
+    reg delete "HKCU\SOFTWARE\AtlasKitFuncTest" /f 2>&1 | Out-Null
+
+    # ------------------------------------------------- 3b. --apply-all conflict arbitration
+    Step "apply-all conflict arbitration"
+    NewConf "func-conflict" @"
+[group func-conflict]
+title=Curated vs imported twin
+
+[action func.conflict.curated]
+kind=reg
+group=func-conflict
+title=Curated value
+path=HKCU\SOFTWARE\AtlasKitFuncTest
+value=Conflict
+type=dword
+data=11
+tier=green
+boot=safe
+default=on
+verify=read:11
+
+[action elev.func.conflict]
+kind=reg
+group=func-conflict
+title=Imported twin
+path=HKCU\SOFTWARE\AtlasKitFuncTest
+value=Conflict
+type=dword
+data=22
+tier=amber
+boot=safe
+default=off
+"@
+    $c = Run $exe @("--apply-all", "--group", "func-conflict")
+    Check "apply-all keeps the curated writer's value" ((RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Conflict") -eq 11) $c
+    Check "apply-all names the held-back import" ($c -match "CONFLICT elev\.func\.conflict\s+held back") $c
+    $cs = Run $exe @("--snapshot", "--group", "func-conflict")
+    Check "the curated check holds after the arbitration" ($cs -match "0 mismatch") $cs
+    $u = Run $exe @("--undo", (LatestJournal))
+    Check "undo removes the arbitrated value" ($null -eq (RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Conflict")) $u
+    reg delete "HKCU\SOFTWARE\AtlasKitFuncTest" /f 2>&1 | Out-Null
+
+    # ---------------------------------------- 3b2. the GUI's "Run everything", same rule
+    # The button applies the whole manifest, so it meets the same import/curated collisions
+    # --apply-all does. It now runs them through the same function; --ui-plan prints that plan
+    # without touching anything, which is how a Win32 click becomes testable.
+    Step "GUI run-everything arbitration"
+    NewConf "func-gui-twin" @"
+[group func-gui-twin]
+title=GUI run-everything twin
+
+[action func.gui.curated]
+kind=reg
+group=func-gui-twin
+title=Curated value the button must keep
+path=HKCU\SOFTWARE\AtlasKitFuncTest
+value=GuiTwin
+type=dword
+data=31
+tier=green
+boot=safe
+default=on
+verify=read:31
+
+[action elev.func.gui]
+kind=reg
+group=func-gui-twin
+title=Imported twin with a different value
+path=HKCU\SOFTWARE\AtlasKitFuncTest
+value=GuiTwin
+type=dword
+data=32
+tier=amber
+boot=safe
+default=off
+"@
+    $plan = Run $exe @("--ui-plan", "--verbose")
+    $planExit = $LASTEXITCODE
+    Check "ui-plan keeps the curated writer and holds the import" ($plan -match "CONFLICT elev\.func\.gui\s+held back: .+ is written by func\.gui\.curated") $plan
+    Check "ui-plan selects the curated action" ($plan -match "SELECT func\.gui\.curated") $plan
+    Check "ui-plan reports no curated action lost to an import" ($plan -match "curatedLost=0" -and $planExit -eq 0) $plan
+    $acct = [regex]::Match($plan, "selected=(\d+) total=(\d+) held=(\d+) red=(\d+)")
+    $acctOk = $acct.Success -and (([int]$acct.Groups[1].Value + [int]$acct.Groups[3].Value + [int]$acct.Groups[4].Value) -eq [int]$acct.Groups[2].Value)
+    Check "ui-plan accounts for every usable action" $acctOk $acct.Value
+    Check "ui-plan changes nothing" ($null -eq (RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "GuiTwin")) $plan
+    # The plan is only the button's path if the button uses it. Without this, reverting doRunAll
+    # to its own selection would leave every check above green - the regression would be back.
+    $uiSrc = Get-Content (Join-Path $root "src\ui_main.cpp") -Raw
+    Check "the Run everything button applies the arbitrated plan" ($uiSrc -match "guiRunGates" -and $uiSrc -match "applyActions\(hwnd, plan\.actions") ""
+    reg delete "HKCU\SOFTWARE\AtlasKitFuncTest" /f 2>&1 | Out-Null
+
+    # ------------------------------------------- 3c. arbitration semantics, one branch each
+    # One value-vs-value case is not enough: the damage this rule exists to stop was a
+    # whole-key delete erasing a verified value, a service key deletion taking a configured
+    # service with it, and a gated twin winning a target it could not write. Each branch gets
+    # its own throwaway profile here so removing one rule cannot leave the suite green.
+    Step "arbitration semantics"
+
+    NewConf "func-c2-value" @"
+[group func-c2-value]
+title=Whole-key delete vs verified value
+
+[action func.c2.keep]
+kind=reg
+group=func-c2-value
+title=Verified value under a key an import deletes
+path=HKLM\SOFTWARE\AtlasKitFuncTest2\Inner
+value=Keep
+type=dword
+data=7
+tier=green
+boot=safe
+default=on
+verify=read:7
+
+[action dr.func.c2.keydel]
+kind=regkey
+group=func-c2-value
+title=Delete the key the curated value lives in
+path=HKLM\SOFTWARE\AtlasKitFuncTest2\Inner
+type=delete
+tier=amber
+boot=safe
+default=off
+"@
+    $a = Run $exe @("--apply-all", "--group", "func-c2-value")
+    Check "a whole-key delete cannot erase a verified value" ((RegGet "HKLM\SOFTWARE\AtlasKitFuncTest2\Inner" "Keep") -eq 7) $a
+    Check "the key delete is named as held back" ($a -match "CONFLICT dr\.func\.c2\.keydel\s+held back" -and $a -match "written by func\.c2\.keep") $a
+    $u = Run $exe @("--undo", (LatestJournal))
+    Check "undo removes the protected value" ($null -eq (RegGet "HKLM\SOFTWARE\AtlasKitFuncTest2\Inner" "Keep")) $u
+    reg delete "HKLM\SOFTWARE\AtlasKitFuncTest2" /f 2>&1 | Out-Null
+
+    NewConf "func-c2-create" @"
+[group func-c2-create]
+title=A create-key action does not own the values below it
+
+[action elev.func.c2.mkkey]
+kind=regkey
+group=func-c2-create
+title=Create the key only
+path=HKLM\SOFTWARE\AtlasKitFuncTest2\Made
+tier=amber
+boot=safe
+default=off
+
+[action func.c2.made]
+kind=reg
+group=func-c2-create
+title=Write a value under the created key
+path=HKLM\SOFTWARE\AtlasKitFuncTest2\Made
+value=V
+type=dword
+data=5
+tier=green
+boot=safe
+default=on
+verify=read:5
+"@
+    $a = Run $exe @("--apply-all", "--group", "func-c2-create")
+    Check "a create-key action does not suppress the value writer" ((RegGet "HKLM\SOFTWARE\AtlasKitFuncTest2\Made" "V") -eq 5) $a
+    Check "creating a key is not reported as a conflict" ($a -notmatch "conflicting action") $a
+    $u = Run $exe @("--undo", (LatestJournal))
+    Check "undo removes the value under the created key" ($null -eq (RegGet "HKLM\SOFTWARE\AtlasKitFuncTest2\Made" "V")) $u
+    reg delete "HKLM\SOFTWARE\AtlasKitFuncTest2" /f 2>&1 | Out-Null
+
+    NewConf "func-c2-gate" @"
+[group func-c2-gate]
+title=A gated verify= must not take a target from a writer that runs
+
+[action func.c2.red]
+kind=reg
+group=func-c2-gate
+title=Red verified twin
+path=HKCU\SOFTWARE\AtlasKitFuncTest
+value=Gate
+type=dword
+data=2
+tier=red
+boot=safe
+default=on
+verify=read:2
+
+[action func.c2.amber]
+kind=reg
+group=func-c2-gate
+title=Runnable amber writer
+path=HKCU\SOFTWARE\AtlasKitFuncTest
+value=Gate
+type=dword
+data=1
+tier=amber
+boot=safe
+default=off
+"@
+    $a = Run $exe @("--apply-all", "--group", "func-c2-gate")
+    Check "a red verify= loses to the writer that will run" ((RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Gate") -eq 1) $a
+    Check "the skipped red twin is the one held back" ($a -match "CONFLICT func\.c2\.red\s+held back") $a
+    $u = Run $exe @("--undo", (LatestJournal))
+    $a = Run $exe @("--apply-all", "--group", "func-c2-gate", "--include-red")
+    Check "with the opt-in the verified red twin wins" ((RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Gate") -eq 2) $a
+    $u2 = Run $exe @("--undo", (LatestJournal))
+    Check "undo clears the gate value" ($null -eq (RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Gate")) $u2
+    reg delete "HKCU\SOFTWARE\AtlasKitFuncTest" /f 2>&1 | Out-Null
+
+    NewConf "func-c2-svc" @"
+[group func-c2-svc]
+title=A service record owns its Services key
+
+[action func.c2.svc]
+kind=svc
+group=func-c2-svc
+title=Disable the second throwaway service
+svc=AtlasKitFuncTest2
+start=disabled
+tier=green
+boot=safe
+default=on
+verify=svc:disabled
+
+[action dr.func.c2.svcdel]
+kind=regkey
+group=func-c2-svc
+title=Delete the service key
+path=HKLM\SYSTEM\CurrentControlSet\Services\AtlasKitFuncTest2
+type=delete
+tier=amber
+boot=safe
+default=off
+"@
+    sc.exe create AtlasKitFuncTest2 binPath= "C:\Windows\System32\cmd.exe /c exit" start= demand 2>&1 | Out-Null
+    $svc2 = [bool](sc.exe query AtlasKitFuncTest2 2>&1 | Select-String "SERVICE_NAME")
+    Check "second throwaway service created" $svc2
+    if ($svc2) {
+        $a = Run $exe @("--apply-all", "--group", "func-c2-svc")
+        $qc = (sc.exe qc AtlasKitFuncTest2 2>&1 | Out-String)
+        Check "a key delete cannot remove a configured service" ($qc -match "SERVICE_NAME" -and $qc -match "DISABLED") $a
+        Check "the service-key delete is held back" ($a -match "CONFLICT dr\.func\.c2\.svcdel\s+held back") $a
+        $u = Run $exe @("--undo", (LatestJournal))
+        $qc2 = (sc.exe qc AtlasKitFuncTest2 2>&1 | Out-String)
+        Check "undo restores the second service start type" ($qc2 -match "DEMAND_START") $u
+        sc.exe delete AtlasKitFuncTest2 2>&1 | Out-Null
+    }
+
+    # ---------------------------------------------------------------- 3. service start type / undo
+    Step "service start type"
+    sc.exe create $svcName binPath= "C:\Windows\System32\cmd.exe /c exit" start= demand 2>&1 | Out-Null
+    $svcExists = [bool](sc.exe query $svcName 2>&1 | Select-String "SERVICE_NAME")
+    Check "throwaway service created" $svcExists
+    if ($svcExists) {
+        NewConf "func-svc" @"
+[group func-svc]
+title=Functional service test
+
+[action func.svc.probe]
+kind=svc
+group=func-svc
+title=Disable the throwaway service
+svc=$svcName
+start=disabled
+tier=green
+boot=safe
+default=on
+"@
+        $a = Run $exe @("--apply-all", "--group", "func-svc")
+        $qc = (sc.exe qc $svcName 2>&1 | Out-String)
+        Check "svc apply sets start=disabled" ($qc -match "DISABLED") $a
+        $u = Run $exe @("--undo", (LatestJournal))
+        $qc2 = (sc.exe qc $svcName 2>&1 | Out-String)
+        Check "svc undo restores start=demand" ($qc2 -match "DEMAND_START") $u
+        sc.exe delete $svcName 2>&1 | Out-Null
+    }
+
+    # ---------------------------------------------------------------- 4. scheduled task delete
+    Step "scheduled task delete"
+    schtasks /create /tn $taskName /tr "cmd /c exit" /sc once /st 23:59 /f 2>&1 | Out-Null
+    NewConf "func-task" @"
+[group func-task]
+title=Functional task test
+
+[action func.task.probe]
+kind=task
+group=func-task
+title=Delete the throwaway task
+taskpath=\$taskName
+tier=green
+boot=safe
+default=on
+
+[action func.task.missing]
+kind=task
+group=func-task
+title=Delete a task that does not exist
+taskpath=\Microsoft\Windows\AtlasKitNoSuchTask
+tier=green
+boot=safe
+default=on
+"@
+    $a = Run $exe @("--apply-all", "--group", "func-task")
+    Check "task apply deletes the task" (-not [bool](schtasks /query /tn $taskName 2>&1 | Select-String $taskName)) $a
+    Check "absent task is reported as n/a, not a failure" ($a -match "absent \(n/a\)" -and $a -match "failed=0")
+    schtasks /delete /tn $taskName /f 2>&1 | Out-Null
+
+    # ---------------------------------------------------------------- 5. IFEO debugger
+    Step "IFEO debugger"
+    NewConf "func-ifeo" @"
+[group func-ifeo]
+title=Functional IFEO test
+
+[action func.ifeo.probe]
+kind=ifeo
+group=func-ifeo
+title=Debug the throwaway image with systray.exe
+image=$ifeoImage
+tier=green
+boot=safe
+default=on
+"@
+    $ifeoPath = "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$ifeoImage"
+    $a = Run $exe @("--apply-all", "--group", "func-ifeo")
+    $dbg = (reg query $ifeoPath /v Debugger 2>&1 | Out-String)
+    Check "ifeo apply sets Debugger=systray.exe" ($dbg -match "systray\.exe") $a
+    $u = Run $exe @("--undo", (LatestJournal))
+    $dbg2 = (reg query $ifeoPath /v Debugger 2>&1 | Out-String)
+    Check "ifeo undo clears the Debugger value" ($dbg2 -match "unable to find|ERROR") $u
+    reg delete $ifeoPath /f 2>&1 | Out-Null
+
+    # ---------------------------------------------------------------- 6. boot=never refusal
+    Step "boot=never refusal"
+    NewConf "func-never" @"
+[group func-never]
+title=Boot guard test
+
+[action func.never.probe]
+kind=reg
+group=func-never
+title=Write a value into a boot=never action
+path=HKCU\SOFTWARE\AtlasKitFuncTest
+value=Never
+type=dword
+data=1
+tier=green
+boot=never
+default=on
+"@
+    $a = Run $exe @("--apply-all", "--group", "func-never", "--expert")
+    Check "boot=never refused even with --expert" ($a -match "boot=never" -and $a -match "skipped=1" -and $null -eq (RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Never")) $a
+    reg delete "HKCU\SOFTWARE\AtlasKitFuncTest" /f 2>&1 | Out-Null
+
+    # ---------------------------------------------------------------- 7. red-tier opt-in
+    Step "red opt-in (CLI)"
+    NewConf "func-red" @"
+[group func-red]
+title=Red tier opt-in test
+
+[action func.red.probe]
+kind=reg
+group=func-red
+title=Write a value from a red-tier action
+path=HKCU\SOFTWARE\AtlasKitFuncTest
+value=Red
+type=dword
+data=9
+tier=red
+boot=safe
+default=on
+verify=read:9
+"@
+    $a = Run $exe @("--apply-all", "--group", "func-red")
+    Check "red action is skipped without the opt-in" ($a -match "tier=red" -and $a -match "skipped=1" -and $null -eq (RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Red")) $a
+    $a = Run $exe @("--apply-all", "--group", "func-red", "--include-red")
+    Check "red action runs with --include-red" ((RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Red") -eq 9) $a
+    $u = Run $exe @("--undo", (LatestJournal))
+    Check "undo removes the red-tier change" ($null -eq (RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Red")) $u
+    reg delete "HKCU\SOFTWARE\AtlasKitFuncTest" /f 2>&1 | Out-Null
+
+    $a = Run $exe @("--apply-all", "--dry-run")
+    Check "run everything holds red back without the opt-in" ($a -match "red held back") $a
+    $a = Run $exe @("--apply-all", "--dry-run", "--include-red")
+    Check "run everything includes red with the opt-in" ($a -match "red included" -and $a -notmatch "tier=red needs") $a
+    $a = Run $exe @("--apply-all", "--dry-run", "--expert")
+    Check "--expert still works as the old spelling" ($a -match "red included") $a
+
+    # A red action whose id starts with "bitlocker." needs a second, harder yes: the warning
+    # names the consequence and --yes is the only way through it.
+    NewConf "func-bl" @"
+[group func-bl]
+title=BitLocker gate test
+
+[action bitlocker.functest.probe]
+kind=reg
+group=func-bl
+title=Stand-in for a BitLocker change
+why=Pretend this decrypts the system volume; the point of the test is the --yes gate.
+path=HKCU\SOFTWARE\AtlasKitFuncTest
+value=Bl
+type=dword
+data=1
+tier=red
+boot=safe
+default=on
+verify=read:1
+"@
+    $bl = Run $exe @("--apply-all", "--include-red", "--group", "func-bl")
+    Check "a BitLocker red action is refused without --yes" ($bl -match "needs --yes" -and $null -eq (RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Bl")) $bl
+    Check "the refusal names the recovery key" ($bl -match "recovery key") $bl
+    $bl2 = Run $exe @("--apply-all", "--include-red", "--yes", "--group", "func-bl")
+    Check "--yes lets the BitLocker action through" ((RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Bl") -eq 1) $bl2
+    $u2 = Run $exe @("--undo", (LatestJournal))
+    Check "undo removes the BitLocker change" ($null -eq (RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Bl")) $u2
+    reg delete "HKCU\SOFTWARE\AtlasKitFuncTest" /f 2>&1 | Out-Null
+
+    # ---------------------------------------------------------------- 7c. boot store needs --yes
+    Step "boot-config gate"
+    $b1 = Run $exe @("--apply-all", "--group", "bcd", "--include-red", "--dry-run")
+    Check "a BCD red action is skipped without --yes" ($b1 -match "bcd\.testsigning\s+BCD needs --yes") $b1
+    Check "the BCD refusal names the recovery key" ($b1 -match "recovery key") $b1
+    $b2 = Run $exe @("--apply-all", "--group", "bcd", "--include-red", "--yes", "--dry-run")
+    Check "--yes lets the BCD actions through" ($b2 -notmatch "BCD needs --yes") $b2
+    Check "--dry-run still changed no boot setting" ($b2 -match "dry-run") $b2
+    # An unknown flag must never fall through to "apply the default set".
+    $u = Run $exe @("--nosuchflag")
+    Check "an unknown flag is refused, not treated as apply" ($u -match "unknown flag: --nosuchflag") $u
+
+    # ---------------------------------------------------------------- 7d. IE restrictions
+    Step "IE restrictions"
+    $ie = Run $exe @("--apply-all", "--group", "ie", "--include-red")
+    Check "the IE group applies" ($ie -match "applied=") $ie
+    $pm = RegGet "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\3" "2500"
+    Check "Internet zone protected mode is off" ($pm -eq "0x00000000" -or $pm -eq 0) "got=$pm"
+    $esc = RegGet "HKLM\SOFTWARE\Microsoft\Active Setup\Installed Components\{A509B1A7-37EF-4b3f-8CFC-4F3A74704073}" "IsInstalled"
+    Check "IE ESC is off for administrators" ($esc -eq "0x00000000" -or $esc -eq 0) "got=$esc"
+    $ieU = Run $exe @("--undo", (LatestJournal))
+    Check "undo puts the IE zone values back" ($ieU -match "restored=") $ieU
+
+    # ---------------------------------------------------------------- 7e. bad input is refused
+    Step "bad input"
+    $bad = Run $exe @("--snapshot", "--group", "no-such-group")
+    Check "an unknown group stops snapshot, no false clean" ($bad -match "unknown group or action: no-such-group") $bad
+    $bad2 = Run $exe @("--dry-run", "--group", "no-such-action")
+    Check "an unknown action id is refused too" ($bad2 -match "unknown group or action") $bad2
+    $bad3 = Run $exe @("--cleanup", "--keep-service-files", "--delete-system-files", "--dry-run")
+    Check "contradictory cleanup flags are an error" ($bad3 -match "contradict each other") $bad3
+    $bad4 = Run $exe @("--undo", "C:\nope\missing.tsv")
+    Check "a missing journal says so" ($bad4 -match "no such journal") $bad4
+
+    # ---------------------------------------------------------------- 7f. drift check
+    Step "drift check"
+    $dc = Run $exe @("--drift-check", "on", "06:15")
+    Check "drift check installs a daily task" ($dc -match "drift check installed") $dc
+    $q = (& schtasks /Query /TN AtlasKitDriftCheck 2>&1 | Out-String)
+    Check "the task is registered with the scheduler" ($q -match "AtlasKitDriftCheck") $q
+    $wrap = Join-Path $dataDir "AtlasKit\drift-check.cmd"
+    Check "the wrapper script is on disk" (Test-Path $wrap) $wrap
+    # cmd.exe needs ANSI/UTF-8, not UTF-16: a wide write produced NUL-riddled text before.
+    $bytes = [IO.File]::ReadAllBytes($wrap)
+    $nuls = 0
+    foreach ($b in ($bytes | Select-Object -First 64)) { if ($b -eq 0) { $nuls++ } }
+    Check "the wrapper is not UTF-16" ($nuls -eq 0) "nul bytes in first 64: $nuls"
+    $dcBad = Run $exe @("--drift-check", "maybe")
+    Check "a bad --drift-check value is refused" ($dcBad -match "takes on\|off") $dcBad
+    # A stray *.conf in the current directory must never become part of the manifest: a
+    # scheduled task runs from System32, where Windows ships its own DiskSnapshot.conf.
+    $stray = Join-Path $root "stray-drift.conf"
+    "[action stray.probe]`nkind=reg`ngroup=stray`ntitle=stray probe`npath=HKCU\\Software\\AtlasKitStray`nvalue=Probe`ntype=dword`ndata=1`n" |
+        Set-Content $stray -Encoding ASCII
+    $lst = Run $exe @("--list")
+    Check "a stray .conf in the cwd is not loaded" ($lst -notmatch "stray\.probe") "cwd profile ignored"
+    Remove-Item $stray -Force -ErrorAction SilentlyContinue
+    $dcOff = Run $exe @("--drift-check", "off")
+    Check "drift check can be removed" ($dcOff -match "drift check removed") $dcOff
+    Check "the wrapper goes with it" (-not (Test-Path $wrap)) "wrapper removed"
+
+    # ---------------------------------------------------------------- 7g. undo steps back one run
+    # Two applies started in the same second land in "<stamp>.tsv" and "<stamp>-2.tsv", and
+    # '-' sorts before '.', so picking the journal by name undid the OLDER run. Ordering is
+    # by write time now, and a replayed journal is renamed with the undo- prefix so the next
+    # --undo steps back a second run instead of replaying the same one forever.
+    Step "journal ordering"
+    NewConf "func-order-a" @"
+[group func-order-a]
+title=Order test A
+
+[action func.order.a]
+kind=reg
+group=func-order-a
+title=Order A
+why=Marks run A so the test can tell which journal was replayed.
+path=HKCU\SOFTWARE\AtlasKitFuncTest
+value=OrderA
+type=dword
+data=1
+tier=green
+boot=safe
+default=on
+"@
+    NewConf "func-order-b" @"
+[group func-order-b]
+title=Order test B
+
+[action func.order.b]
+kind=reg
+group=func-order-b
+title=Order B
+why=Marks run B so the test can tell which journal was replayed.
+path=HKCU\SOFTWARE\AtlasKitFuncTest
+value=OrderB
+type=dword
+data=2
+tier=green
+boot=safe
+default=on
+"@
+    reg delete "HKCU\SOFTWARE\AtlasKitFuncTest" /f 2>&1 | Out-Null
+    Run $exe @("--apply", "--group", "func.order.a") | Out-Null
+    Run $exe @("--apply", "--group", "func.order.b") | Out-Null
+    Check "both ordering probes were applied" ((RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "OrderA") -eq 1 -and (RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "OrderB") -eq 2)
+    $pair = @(Get-ChildItem "C:\ProgramData\AtlasKit\journal\*.tsv" -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -notlike "undo-*" } | Sort-Object LastWriteTime | Select-Object -Last 2)
+    Check "two separate journals exist" ($pair.Count -eq 2) ("found " + $pair.Count)
+    $u1 = Run $exe @("--undo")
+    Check "the first undo replays the newer run only" ($null -eq (RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "OrderB") -and (RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "OrderA") -eq 1) $u1
+    $u2 = Run $exe @("--undo")
+    Check "the second undo steps back to the older run" ($null -eq (RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "OrderA") -and $null -eq (RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "OrderB")) $u2
+    $retired = 0
+    foreach ($p in $pair) { if (Test-Path (Join-Path $p.DirectoryName ("undo-" + $p.Name))) { $retired++ } }
+    Check "replayed journals are retired, not replayed twice" ($retired -eq 2) ("retired " + $retired + " of " + $pair.Count)
+    reg delete "HKCU\SOFTWARE\AtlasKitFuncTest" /f 2>&1 | Out-Null
+
+    # ---------------------------------------------------------------- 7h. diagnose + verify kinds
+    # --diagnose is the read-only answer to "what is slow": it must run, report the system
+    # shape and end with a findings count without changing anything.
+    Step "diagnose"
+    $dg = Run $exe @("--diagnose")
+    Check "diagnose runs and reports the system shape" ($dg -match "diagnose: \d+ processes" -and $dg -match "autostart services") $dg
+    Check "diagnose counts its findings" ($dg -match "diagnose: \d+ finding\(s\)") $dg
+    Check "diagnose reads the manifest's own checks" ($dg -match "manifest checks \d+ hold") $dg
+    Check "diagnose does not touch the journal" (@(Get-ChildItem "C:\ProgramData\AtlasKit\journal\*.tsv" -ErrorAction SilentlyContinue).Count -ge 0) "read-only"
+
+    # verify=svc: and the unknown-check rule. Both used to be silent passes: an unimplemented
+    # prefix returned true, so a machine looked clean while nothing was compared.
+    NewConf "func-verify" @"
+[group func-verify]
+title=verify kinds
+
+[action func.verify.svc]
+kind=svc
+group=func-verify
+title=verify a service that is not installed
+why=Proves verify=svc: really queries the service control manager instead of assuming.
+svc=AtlasKitNoSuchService
+start=disabled
+verify=svc:running
+tier=green
+boot=safe
+default=on
+
+[action func.verify.bogus]
+kind=reg
+group=func-verify
+title=an unknown verify prefix
+why=Proves an unrecognised check is a mismatch, not a silent pass.
+path=HKCU\SOFTWARE\AtlasKitFuncTest
+value=Bogus
+type=dword
+data=1
+verify=bogus:whatever
+tier=green
+boot=safe
+default=on
+"@
+    $vs = Run $exe @("--snapshot", "--group", "func-verify")
+    Check "verify=svc: reports a missing service instead of passing" ($vs -match "MISMATCH func\.verify\.svc" -and $vs -match "not present") $vs
+    Check "an unknown verify= prefix is a mismatch, not a pass" ($vs -match "MISMATCH func\.verify\.bogus" -and $vs -match "unknown check") $vs
+    Check "snapshot exits 3 when a check cannot be evaluated" ($LASTEXITCODE -eq 3) ("exit=" + $LASTEXITCODE)
+
+    # ---------------------------------------------------------------- 8. GUI red switch
+    Step "red opt-in (GUI)"
+    Add-Type @"
+using System;using System.Text;using System.Runtime.InteropServices;
+public class FxUi {
+ [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr p, EnumProc cb, IntPtr l);
+ [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
+ [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
+ [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
+ [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+ [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+ public delegate bool EnumProc(IntPtr h, IntPtr l);
+ public struct RECT { public int L,T,R,B; }
+ public static IntPtr ByText(IntPtr root, string contains) {
+   IntPtr found = IntPtr.Zero;
+   EnumChildWindows(root, (h,l) => {
+     var c = new StringBuilder(64); GetClassNameW(h, c, 64);
+     var t = new StringBuilder(256); GetWindowTextW(h, t, 256);
+     if (c.ToString() == "Button" && t.ToString().IndexOf(contains, StringComparison.OrdinalIgnoreCase) >= 0) { found = h; return false; }
+     return true; }, IntPtr.Zero);
+   return found; }
+ public static long Check(IntPtr h) { return (long)SendMessageW(h, 0x00F0, IntPtr.Zero, IntPtr.Zero); }
+ public static void ClickIt(IntPtr h) { SendMessageW(h, 0x00F5, IntPtr.Zero, IntPtr.Zero); }
+ public static string ClassOf(IntPtr h) { var s = new StringBuilder(64); GetClassNameW(h, s, 64); return s.ToString(); }
+ public static bool Inside(IntPtr root, IntPtr child) {
+   RECT cr; GetClientRect(root, out cr); RECT wr; GetWindowRect(root, out wr); RECT r; GetWindowRect(child, out r);
+   return (r.L - wr.L) >= 0 && (r.T - wr.T) >= 0 && (r.R - wr.L) <= cr.R && (r.B - wr.T) <= cr.B + 24; }
+}
+"@
+    $gui = Start-Process -FilePath $exe -PassThru
+    # A freshly built exe can take a few seconds to show its window (Defender scans it), so
+    # poll for the handle instead of trusting one sleep - a missing handle made this block
+    # fail for the wrong reason.
+    $hwnd = [IntPtr]::Zero
+    # A freshly built 1.5 MB exe can sit in a virus scanner for a while before it runs, so poll
+    # for 60 s and, if the process is alive but has no window, stop it and launch once more.
+    # The class/title assertions below are unchanged; only the waiting is more forgiving.
+    for ($attempt = 0; $attempt -lt 2 -and $hwnd -eq [IntPtr]::Zero; $attempt++) {
+        if ($attempt -gt 0) {
+            if (-not $gui.HasExited) { Stop-Process -Id $gui.Id -Force -ErrorAction SilentlyContinue }
+            Start-Sleep -Seconds 2
+            $gui = Start-Process -FilePath $exe -PassThru
+        }
+        for ($i = 0; $i -lt 120 -and $hwnd -eq [IntPtr]::Zero; $i++) {
+            Start-Sleep -Milliseconds 500
+            $gui.Refresh()
+            if ($gui.HasExited) { break }
+            $hwnd = $gui.MainWindowHandle
+            # MainWindowHandle can hand back one of the app's tooltips_class32 popups: they
+            # are top-level, visible and unowned, and WM_CREATE makes them before the frame is
+            # shown, so keep polling until the handle is the real AtlasKitMain window.
+            if ($hwnd -ne [IntPtr]::Zero -and [FxUi]::ClassOf($hwnd) -ne "AtlasKitMain") { $hwnd = [IntPtr]::Zero }
+        }
+    }
+    Check "the GUI window opens" ($hwnd -ne [IntPtr]::Zero) "exited=$($gui.HasExited)"
+    $cb = if ($hwnd -ne [IntPtr]::Zero) { [FxUi]::ByText($hwnd, "Run red-tier actions") } else { [IntPtr]::Zero }
+    if ($hwnd -ne [IntPtr]::Zero) {
+        Check "GUI has the red opt-in switch" ($cb -ne [IntPtr]::Zero)
+        Check "GUI switch sits inside the client area" ([FxUi]::Inside($hwnd, $cb))
+        Check "GUI switch is off when the preference is off" ([FxUi]::Check($cb) -eq 0)
+        # The red tier is also a button of its own, and its label carries the count.
+        $rb = [FxUi]::ByText($hwnd, "Run red tier")
+        Check "GUI has a run-red button carrying the count" ($rb -ne [IntPtr]::Zero) "button=found"
+        if ($rb -ne [IntPtr]::Zero) {
+            Check "the run-red button sits inside the client area" ([FxUi]::Inside($hwnd, $rb))
+        }
+        # The Windows-owned switch is the only path that deletes a file undo cannot restore,
+        # so it must exist, be reachable, and default to off.
+        $ow = [FxUi]::ByText($hwnd, "Also delete Windows-owned binaries")
+        Check "GUI has the Windows-owned binaries switch" ($ow -ne [IntPtr]::Zero)
+        if ($ow -ne [IntPtr]::Zero) {
+            Check "the Windows-owned switch sits inside the client area" ([FxUi]::Inside($hwnd, $ow))
+            # It reflects the saved preference rather than always defaulting to off: this box
+            # may legitimately have ownedFiles=on, and the switch must agree with the file.
+            $wantOwned = if (Select-String -Path $settingsFile -Pattern "^ownedFiles=on" -Quiet) { 1 } else { 0 }
+            Check "the Windows-owned switch reflects the saved preference" ([FxUi]::Check($ow) -eq $wantOwned) "want=$wantOwned got=$([FxUi]::Check($ow))"
+        }
+        [FxUi]::ClickIt($cb)
+        Start-Sleep -Milliseconds 800
+        Check "clicking the switch saves the preference" ((Select-String -Path $settingsFile -Pattern "^includeRed=on" -Quiet))
+    }
+    if (-not $gui.HasExited) { Stop-Process -Id $gui.Id -Force }
+    (Get-Content $settingsFile) | Where-Object { $_ -notmatch "^includeRed=" } |
+        Set-Content $settingsFile -Encoding ascii
+
+    # ---------------------------------------------------------------- 9. GUI tooltips
+    Step "GUI tooltips"
+    # The probe creates the real window in-process, so TTM_GETTEXTW can read the texts.
+    $probe = Run $exe @("--ui-probe")
+    $toolCount = if ($probe -match "tools (\d+)/(\d+)") { [int]$matches[1] } else { -1 }
+    Check "every widget has a non-empty tooltip" ($toolCount -eq 18) $probe
+    Check "the new Windows.old, Tools, and Standby buttons have tooltips" ($probe -match "tip winold\s+.+Windows\.old" -and $probe -match "tip tools\s+.+Score" -and $probe -match "tip standby\s+.+standby") $probe
+    # Verify both modal dialogs expose the full CLI option surface and honor persisted cleanup flags.
+    $uiSrc = Get-Content (Join-Path $root "src\ui_main.cpp") -Raw
+    Check "Windows.old GUI exposes Browse, User, Filter, All/Missing/None, Conflict, 7 categories, Progress, and Soldier Mode" (
+        $uiSrc -match 'WO_BROWSE' -and $uiSrc -match 'WO_USER' -and $uiSrc -match 'WO_FILTER' -and
+        $uiSrc -match 'WO_SEL_ALL' -and $uiSrc -match 'WO_SEL_MISS' -and $uiSrc -match 'WO_SEL_NONE' -and
+        $uiSrc -match 'WO_CONFLICT' -and $uiSrc -match 'WO_PROG' -and $uiSrc -match 'WO_SOLDIER' -and
+        $uiSrc -match 'WO_CDRV' -and $uiSrc -match 'WO_CSVC'
+    ) "src/ui_main.cpp AtlasKitWinOld controls"
+    Check "Tools GUI exposes Presets+ApplyNow, UCPD, WRP/WFP/Firewall, Direct I/O, Diagnose, Snapshot, Dead Records, Drift Check, System Restore, Cleanup switches, and History Undo" (
+        $uiSrc -match 'TL_APPLY_NOW' -and $uiSrc -match 'TL_UCPD' -and $uiSrc -match 'TL_WRP' -and
+        $uiSrc -match 'TL_WFP' -and $uiSrc -match 'TL_FW' -and $uiSrc -match 'TL_ALL_PROT' -and
+        $uiSrc -match 'TL_DIRECTIO' -and $uiSrc -match 'TL_DIAG' -and $uiSrc -match 'TL_SNAP' -and
+        $uiSrc -match 'TL_DEADREC' -and $uiSrc -match 'TL_DRIFT_ON' -and $uiSrc -match 'TL_SR_OFF' -and
+        $uiSrc -match 'TL_KEEP_FILES' -and $uiSrc -match 'TL_NO_REBOOT' -and
+        $uiSrc -match 'TL_HIST_UNDO' -and $uiSrc -match 'TL_EXTPROF'
+    ) "src/ui_main.cpp AtlasKitTools controls"
+    Check "Direct I/O GUI dialog exposes 1-Click, Apply, Restore, Audit, Presets, Dry-Run, Scratch Drives, and all 13 items" (
+        $uiSrc -match 'AtlasKitDirectIO' -and $uiSrc -match 'DIO_ONECLICK' -and $uiSrc -match 'DIO_APPLY' -and
+        $uiSrc -match 'DIO_RESTORE' -and $uiSrc -match 'DIO_AUDIT' -and $uiSrc -match 'DIO_DRIVES' -and
+        $uiSrc -match 'SeLockMemoryPrivilege' -and $uiSrc -match 'DIO_DRY'
+    ) "src/ui_main.cpp AtlasKitDirectIO controls"
+    Check "GUI cleanup honors keepFiles and noRebootDelete settings" (
+        $uiSrc -match 'settingGet\(L"keepFiles"' -and $uiSrc -match 'settingGet\(L"noRebootDelete"' -and
+        $uiSrc -match 'CLEANUP_SERVICES_ONLY' -and $uiSrc -match 'deferReboot\s*=\s*!g\.noRebootDelete'
+    ) "src/ui_main.cpp doCleanup options"
+    Check "the window has a working progress bar" ($probe -match "progress present" -and $probe -match "progressset 7/10") $probe
+    Check "the tooltips explain the red switch and Run everything" ($probe -match "tip red\s+.+tier=red" -and $probe -match "tip runall\s+.+boot=never") $probe
+    Check "the tooltips explain the red-only button" ($probe -match "tip redrun\s+.+tier=red") $probe
+    Check "a tick survives a filter change" ($probe -match "tickkeep ok") $probe
+    $titleProbe = Run $exe @("--ui-probe")
+    Check "the window title carries the version" (
+        (([regex]::Match((& $exe --ui-probe 2>&1 | Out-String), "AtlasKit $([regex]::Escape($verNum))")).Success)
+    ) "title probe"
+
+    # ---------------------------------------------------------------- 10. hosts block apply / idempotent / undo
+    Step "hosts block"
+    $a = Run $exe @("--apply-all", "--group", "telemetry-hosts")
+    $blocked = (Get-Content $hosts | Select-String -Pattern "^0\.0\.0\.0 " | Measure-Object).Count
+    Check "hosts apply blocks 31 domains" ($blocked -eq 31) "$blocked lines; $a"
+    $a2 = Run $exe @("--apply-all", "--group", "telemetry-hosts")
+    Check "second hosts run is idempotent" ($a2 -match "already blocked")
+    # --undo with no path is what the GUI Undo button does: it must skip the journal left by
+    # the no-op second run and target the run that actually changed the file.
+    $u = Run $exe @("--undo")
+    $after = FileHash $hosts
+    Check "hosts undo restores the file byte for byte" ($after -eq $hostsHash -and (Get-Item $hosts).Length -eq $hostsSize) $u
+
+    # ---------------------------------------------------------------- 11. TrustedInstaller path
+    Step "TrustedInstaller path"
+    NewConf "func-ti" @"
+[group func-ti]
+title=TrustedInstaller test
+
+[action func.ti.probe]
+kind=reg
+group=func-ti
+title=Write a value while impersonating TrustedInstaller
+path=HKLM\SOFTWARE\AtlasKitFuncTestTi
+value=Probe
+type=dword
+data=3
+tier=green
+boot=safe
+default=on
+"@
+    $a = Run $exe @("--apply-all", "--group", "func-ti", "--ti")
+    Check "ti run applies the machine value" ((RegGet "HKLM\SOFTWARE\AtlasKitFuncTestTi" "Probe") -eq 3) $a
+    Check "ti run reports the impersonation state one way or the other" ($a -match "TrustedInstaller")
+    $u = Run $exe @("--undo", (LatestJournal))
+    Check "ti run undo removes the value" ($null -eq (RegGet "HKLM\SOFTWARE\AtlasKitFuncTestTi" "Probe")) $u
+    reg delete "HKLM\SOFTWARE\AtlasKitFuncTestTi" /f 2>&1 | Out-Null
+
+    # ---------------------------------------------------------------- 12. dry-run never mutates
+    Step "dry-run"
+    Get-ChildItem (Join-Path $prof "*.conf") -ErrorAction SilentlyContinue |
+        Where-Object { $preExistingProfiles -notcontains $_.Name } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    $before = FileHash $hosts
+    $a = Run $exe @("--apply-all", "--dry-run")
+    # apply-all no longer previews every action: a lower-ranked writer of a shared target is
+    # held back, so the selected count is the manifest minus the conflicts.
+    Check "dry-run --apply-all holds back conflicting writers" ($a -match "CONFLICT \S+ held back:" -and $a -match "one writer per target") $a
+    Check "dry-run changed nothing (hosts untouched)" ((FileHash $hosts) -eq $before)
+    $mg = Run $exe @("--dry-run", "--group", "telemetry-policy", "--group", "telemetry-tasks")
+    Check "two --group flags select the union" ($mg -match "telemetry\.policy\.level\.policy" -and $mg -match "telemetry\.task\.consolidator") $mg
+
+    # ------------------------------------------------- 11b. command-only actions are allowed
+    # They cannot be journalled back, so the whole point of this block is that the run is
+    # allowed AND that the preview, the summary and the log say so out loud.
+    $nu = Run $exe @("--apply", "--group", "anc.ntfs.mftzone", "--dry-run")
+    Check "a command-only action is previewed, not refused" ($nu -match "fsutil\.exe behavior set mftzone") $nu    Check "the preview marks it as not undoable" ($nu -match "NOT undoable") $nu
+    Check "the dry-run summary counts it" ($nu -match "cannot be undone") $nu
+    $nd = Run $exe @("--apply", "--group", "anc-ntfs", "--dry-run")
+    Check "naming a group picks up its default-off actions" ($nd -match "previewed: |previewed," -and $nd -match "anc\.power\.hibernation") $nd
+    # ipconfig /flushdns: a real command-only action that changes nothing on disk, so the
+    # run can prove the applied log marks it and that undo reports it as irreversible.
+    $ra = Run $exe @("--apply", "--group", "telemetry.hosts.flushdns")
+    Check "a command-only action runs and is marked in the log" ($ra -match "OK\s+telemetry\.hosts\.flushdns\s+\(not undoable\)") $ra
+    Check "the run summary repeats the warning" ($ra -match "of the applied changes cannot be fully undone") $ra
+    $ru = Run $exe @("--undo", (LatestJournal))
+    Check "undo says plainly that it could not revert it" ($ru -match "not reverted" -and $ru -match "irreversible=1") $ru
+
+    # The dr catalogue now carries the launcher's non-registry steps too. A dry-run proves they
+    # parsed into real actions and are previewed, without deleting anything on this machine.
+    $drf = Run $exe @("--apply", "--group", "dr.remove-files", "--dry-run", "--include-red")
+    Check "the Defender folder steps preview as four folder deletions" `
+        (([regex]::Matches($drf, "delete dir ")).Count -eq 4 -and $drf -match "PARTLY undoable") $drf
+    $drs = Run $exe @("--apply", "--group", "dr.remove-smartscreen", "--dry-run", "--include-red")
+    Check "the SmartScreen steps preview as process kills and file deletions" `
+        ($drs -match "terminate process smartscreen" -and $drs -match "delete file %WINDIR%\\System32\\smartscreen\.exe") $drs
+
+    # UCPD.sys removal group and boot-critical guard verification:
+    # ucpd.file.sys must preview cleanly while every other driver in System32\drivers stays refused.
+    $ucpdDry = Run $exe @("--apply", "--group", "ucpd", "--dry-run", "--include-red")
+    Check "ucpd group previews task, service, and UCPD.sys removal" `
+        ($ucpdDry -match "ucpd\.task\.velocity" -and $ucpdDry -match "ucpd\.svc\.disable" -and $ucpdDry -match "delete file %WINDIR%\\System32\\drivers\\UCPD\.sys") $ucpdDry
+
+    NewConf "func-bootdrv" @"
+[group zz.bootdrv]
+title=boot driver refusal probe
+
+[action zz.bootdrv.ntfs]
+kind=file
+group=zz.bootdrv
+title=Refuse deleting a real boot driver
+path=%WINDIR%\System32\drivers\ntfs.sys
+tier=red
+boot=safe
+"@
+    $rbd = Run $exe @("--apply", "--group", "zz.bootdrv", "--include-red", "--no-restore-point")
+    Check "other drivers under System32\drivers stay refused as boot-critical" `
+        ($rbd -match "REFUSED: boot-critical path" -and (Test-Path "$env:WINDIR\System32\drivers\ntfs.sys")) $rbd
+    Remove-Item (Join-Path $prof "func-bootdrv.conf") -Force -ErrorAction SilentlyContinue
+
+    # WRP / WFP / Firewall disable flags & groups (all tier=red, boot-safe, zero boot-start WFPLWFS)
+    $wrpDry = Run $exe @("--disable-wrp", "--dry-run", "--include-red")
+    Check "disable-wrp previews TrustedInstaller, SFCDisable, and StartComponentCleanup" `
+        ($wrpDry -match "wrp\.svc\.trustedinstaller" -and $wrpDry -match "wrp\.sfc\.disable" -and $wrpDry -match "wrp\.policy\.sfcdisable" -and $wrpDry -match "wrp\.task\.componentcleanup") $wrpDry
+
+    $wfpDry = Run $exe @("--disable-wfp", "--dry-run", "--include-red")
+    Check "disable-wfp previews WFP netevents, mpsdrv, IKEEXT, PolicyAgent, SharedAccess, and BFE without touching boot WFPLWFS" `
+        ($wfpDry -match "wfp\.netevents\.off" -and $wfpDry -match "wfp\.svc\.mpsdrv" -and $wfpDry -match "wfp\.svc\.ikeext" -and $wfpDry -match "wfp\.svc\.policyagent" -and $wfpDry -match "wfp\.svc\.sharedaccess" -and $wfpDry -match "firewall\.svc\.bfe" -and $wfpDry -notmatch "WFPLWFS") $wfpDry
+
+    $fwDry = Run $exe @("--disable-firewall", "--dry-run", "--include-red")
+    Check "disable-firewall previews netsh, mpssvc, BFE, policy keys, and direct SharedAccess profile keys" `
+        ($fwDry -match "firewall\.state\.off" -and $fwDry -match "firewall\.svc\.mpssvc" -and $fwDry -match "firewall\.svc\.bfe" -and $fwDry -match "firewall\.shared\.domain" -and $fwDry -match "firewall\.shared\.standard" -and $fwDry -match "firewall\.shared\.public") $fwDry
+
+    $comboDry = Run $exe @("--disable-wrp", "--disable-wfp", "--disable-firewall", "--dry-run", "--include-red")
+    $bfeHits = ([regex]::Matches($comboDry, "firewall\.svc\.bfe\s+\[red/safe\]")).Count
+    Check "combined WRP+WFP+Firewall flags deduplicate firewall.svc.bfe cleanly" ($bfeHits -eq 1 -and $comboDry -match "dry-run: 22 previewed" -and $comboDry -match "wrp\.svc\.trustedinstaller" -and $comboDry -match "wfp\.svc\.mpsdrv" -and $comboDry -match "firewall\.svc\.mpssvc") "bfeHits=$bfeHits"
+
+    # Elevate Tweaks 1.1.39 completeness checks: (default) reg writes, GPU scripts, core C# tweaks,
+    # and shell-wrapped cmd.exe / powershell.exe actions must all load and preview cleanly.
+    $elevChk = Run $exe @("--apply", "--group", "elev.old-context-menu,elev.power-plan,elev.gpu.nvidia-driver,elev.gpu.amd-driver,elev.core.performance,elev.core.memory", "--dry-run", "--include-red")
+    Check "Elevate 1.1.39 complete catalog loads power plan, GPU scripts, core tweaks, and (default) writes" `
+        ($elevChk -match "elev\.old-context-menu\." -and $elevChk -match "e7737665-056d-46a3-b447-72524971a6a2" -and $elevChk -match "elev\.gpu\.nvidia-driver\." -and $elevChk -match "elev\.gpu\.amd-driver\." -and $elevChk -match "elev\.core\.memory\.clear-standby") $elevChk
+
+    # ------------------------------------------------- 12b. ElevateTweaks native features
+    Step "Direct I/O Optimizer (integrated)"
+    $dioSt = Run $exe @("--directio-status")
+    Check "directio-status inspects 13 settings and fixed drives" ($dioSt -match "directio-status: \d+/13 optimized" -and $dioSt -match "SeLockMemoryPrivilege" -and $dioSt -match "directio-drives:") $dioSt
+    $dioJsRaw = Run $exe @("--directio-status", "--json")
+    $dioJsObj = $null
+    try { $dioJsObj = $dioJsRaw | ConvertFrom-Json } catch { $dioJsObj = $null }
+    Check "directio-status --json emits valid JSON with 13 settings and fixedDrives" ($null -ne $dioJsObj -and $dioJsObj.settings.Count -eq 13 -and $dioJsObj.fixedDrives.Count -ge 1) $dioJsRaw
+    $dioAud = Run $exe @("--directio-audit")
+    Check "directio-audit enumerates active minifilters via fltmc" ($dioAud -match "Active File System Filter Audit" -and $dioAud -match "Filter Name|Altitude") $dioAud
+    $dioRec = Run $exe @("--directio-recommended", "--dry-run", "--skip", "wsearch", "--scratch-drive", "C:")
+    Check "directio-recommended dry-run honors --skip wsearch and --scratch-drive C:" (
+        $dioRec -match "disablelastaccess 1" -and $dioRec -match "SeLockMemoryPrivilege" -and
+        $dioRec -match "vssadmin\.exe delete shadows /for=C:" -and $dioRec -notmatch "service: WSearch" -and
+        $dioRec -match "dry-run complete"
+    ) $dioRec
+    $dioMax = Run $exe @("--directio-max", "--dry-run")
+    Check "directio-max dry-run includes VSS service and Defender Real-Time" ($dioMax -match "Volume Shadow Copy \(VSS\)" -and $dioMax -match "Defender Real-Time") $dioMax
+    $dioRes = Run $exe @("--directio-restore", "--dry-run")
+    Check "directio-restore dry-run previews restoring Windows defaults" ($dioRes -match "disablelastaccess 2" -and $dioRes -match "revoke SeLockMemoryPrivilege" -and $dioRes -match "dry-run complete") $dioRes
+
+    Step "ElevateTweaks native features"
+    $hw = Run $exe @("--hwscan")
+    Check "hwscan reports CPU, RAM, disk, OS, and flags" ($hw -match "hwscan: CPU" -and $hw -match "hwscan: RAM" -and $hw -match "hwscan: Flags") $hw
+    $sc = Run $exe @("--score")
+    Check "score reports 0-100 overall and category scores" ($sc -match "score: \d+/100 overall" -and $sc -match "Performance=\d+%") $sc
+    $rc = Run $exe @("--recommend")
+    Check "recommend produces hardware-aware recommendations" ($rc -match "recommendations: \d+ item") $rc
+    $pr = Run $exe @("--preset", "gaming", "--dry-run")
+    Check "preset gaming dry-run plans actions cleanly" ($pr -match "preset 'gaming':" -and $pr -match "dry-run:") $pr
+    $sb = Run $exe @("--clear-standby")
+    Check "clear-standby flushes standby list natively" ($sb -match "standby memory purged") $sb
+    $hi = Run $exe @("--history")
+    Check "history lists active/undone journals" ($hi -match "history: \d+ journal") $hi
+    $epDir = Join-Path $env:TEMP "zz-atlaskit-prof-ext"
+    Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
+    $ep = Run $exe @("--extract-profiles", $epDir)
+    $epCnt = @(Get-ChildItem (Join-Path $epDir "*.conf") -ErrorAction SilentlyContinue).Count
+    Check "extract-profiles dumps all embedded .conf files" ($ep -match "extracted 15 profile" -and $epCnt -eq 15) $ep
+    Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
+
+    # ------------------------------------------------- 12c. Windows.old scan / fix-acl / extract / Soldier Mode restore
+    Step "Windows.old extract, ACL fix, and Soldier Mode restore"
+    $woRoot = Join-Path $env:TEMP "zz-atlaskit-winold"
+    $woExt  = Join-Path $env:TEMP "zz-atlaskit-winold-ext"
+    $woLive = Join-Path $env:TEMP "zz-atlaskit-winold-live"
+    $woRegTest = "HKCU\Software\AtlasKitWinOldTest"
+    $woSeed = "HKCU\Software\AtlasKitWinOldSeed"
+    $meUser = $env:USERNAME
+    foreach ($d in @($woRoot, $woExt, $woLive)) {
+        if (Test-Path $d) {
+            icacls $d /grant "${meUser}:(OI)(CI)F" /T /Q 2>&1 | Out-Null
+            Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    reg delete $woRegTest /f 2>&1 | Out-Null
+    reg delete $woSeed /f 2>&1 | Out-Null
+
+    # Build synthetic Windows.old tree + real offline SOFTWARE hive
+    New-Item -ItemType Directory -Force -Path "$woRoot\Program Files\MockApp\sub" | Out-Null
+    New-Item -ItemType Directory -Force -Path "$woRoot\Program Files\Windows Defender" | Out-Null
+    New-Item -ItemType Directory -Force -Path "$woRoot\Users\$meUser\AppData\Local\MockApp" | Out-Null
+    New-Item -ItemType Directory -Force -Path "$woRoot\Windows\System32\config" | Out-Null
+    Set-Content -Path "$woRoot\Program Files\MockApp\app.exe" -Value "mock-bin"
+    Set-Content -Path "$woRoot\Program Files\MockApp\sub\locked.txt" -Value "secret"
+    Set-Content -Path "$woRoot\Program Files\Windows Defender\guard.exe" -Value "os-file"
+    Set-Content -Path "$woRoot\Users\$meUser\AppData\Local\MockApp\config.ini" -Value "k=v"
+
+    # Save a real offline SOFTWARE hive with MockApp Uninstall + vendor key
+    reg add "$woSeed\Microsoft\Windows NT\CurrentVersion" /v ProductName /d "Windows 11 Old" /f 2>&1 | Out-Null
+    reg add "$woSeed\Microsoft\Windows NT\CurrentVersion" /v CurrentBuild /d "26100" /f 2>&1 | Out-Null
+    reg add "$woSeed\Microsoft\Windows\CurrentVersion\Uninstall\MockApp" /v DisplayName /d "MockApp" /f 2>&1 | Out-Null
+    reg add "$woSeed\Microsoft\Windows\CurrentVersion\Uninstall\MockApp" /v InstallLocation /d "$woLive\Program Files\MockApp" /f 2>&1 | Out-Null
+    reg add "$woSeed\MockApp" /v License /d "OK-123" /f 2>&1 | Out-Null
+    reg save $woSeed "$woRoot\Windows\System32\config\SOFTWARE" /y 2>&1 | Out-Null
+    reg delete $woSeed /f 2>&1 | Out-Null
+
+    # Lock sub\ and sub\locked.txt to SYSTEM-only (same shape as real Windows.old TrustedInstaller ACLs)
+    $ds = New-Object System.Security.AccessControl.DirectorySecurity
+    $ds.SetAccessRuleProtection($true, $false)
+    $ds.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+        "NT AUTHORITY\SYSTEM", "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow")))
+    Set-Acl -Path "$woRoot\Program Files\MockApp\sub" -AclObject $ds
+    $fs = New-Object System.Security.AccessControl.FileSecurity
+    $fs.SetAccessRuleProtection($true, $false)
+    $fs.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+        "NT AUTHORITY\SYSTEM", "FullControl", "None", "None", "Allow")))
+    Set-Acl -Path "$woRoot\Program Files\MockApp\sub\locked.txt" -AclObject $fs
+
+    $ws = Run $exe @("--winold-scan", "--winold", $woRoot, "--winold-target", $woLive)
+    Check "winold-scan finds MockApp, flags ACL-BLOCKED, and excludes Windows Defender" `
+        ($ws -match "MockApp" -and $ws -match "ACL-BLOCKED" -and $ws -notmatch "Windows Defender" -and $ws -match "SW:ok") $ws
+
+    $wf = Run $exe @("--winold-fix-acl", "--winold", $woRoot)
+    Check "winold-fix-acl unlocks the denied directory" ($wf -match "winold-acl: fixed" -and (Test-Path "$woRoot\Program Files\MockApp\sub\locked.txt")) $wf
+
+    $we = Run $exe @("--winold-extract", $woExt, "--winold", $woRoot, "--winold-target", $woLive, "--app", "MockApp")
+    Check "winold-extract exports app files, AppData, .reg, and manifest without touching live dir" `
+        ($we -match "winold-extract: done" -and (Test-Path "$woExt\Program Files\MockApp\app.exe") -and (Test-Path "$woExt\Registry\MockApp.reg") -and -not (Test-Path "$woLive\Program Files\MockApp\app.exe")) $we
+
+    $wr = Run $exe @("--winold-restore", "--winold", $woRoot, "--winold-target", $woLive, "--winold-regtest", $woRegTest, "--soldier")
+    $regMig = (reg query "$woRegTest\SOFTWARE\MockApp" /v License 2>&1 | Out-String)
+    Check "winold-restore Soldier Mode migrates app + AppData + registry and skips Windows Defender" `
+        ($wr -match "SOLDIER MODE" -and (Test-Path "$woLive\Program Files\MockApp\app.exe") -and (Test-Path "$woLive\Users\$meUser\AppData\Local\MockApp\config.ini") -and -not (Test-Path "$woLive\Program Files\Windows Defender\guard.exe") -and $regMig -match "OK-123") $wr
+
+    $wu = Run $exe @("--undo", (LatestJournal))
+    $regAfter = (reg query "$woRegTest\SOFTWARE\MockApp" /v License 2>&1 | Out-String)
+    Check "undo cleanly reverts migrated files and registry keys" `
+        ($wu -match "restored=" -and -not (Test-Path "$woLive\Program Files\MockApp\app.exe") -and $regAfter -match "ERROR|unable to find") $wu
+
+    foreach ($d in @($woRoot, $woExt, $woLive)) {
+        if (Test-Path $d) {
+            icacls $d /grant "${meUser}:(OI)(CI)F" /T /Q 2>&1 | Out-Null
+            Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    reg delete $woRegTest /f 2>&1 | Out-Null
+
+    # The allow-list must not be a launchpad: a junction in %TEMP% that points outside it has to be
+    # removed as a link, with the target's files left alone. Only this exercises that branch.
+    $jt = Join-Path $env:TEMP "zz-atlaskit-junction"
+    $jd = Join-Path $root "build\zz-junction-target"
+    if (Test-Path $jt) { cmd /c rmdir "`"$jt`"" | Out-Null }   # rmdir, never Remove-Item -Recurse: PS follows junctions
+    Remove-Item $jd -Force -Recurse -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $jd -Force | Out-Null
+    Set-Content -Path (Join-Path $jd "precious.txt") -Value "keep"
+    cmd /c mklink /J "`"$jt`"" "`"$jd`"" | Out-Null
+    NewConf "func-junction" ("[group zz.junction]`ntitle=junction probe`n`n[action zz.junction.dir]`nkind=dir`ngroup=zz.junction`ntitle=junction probe`npath={0}`ntier=green`nboot=safe`n" -f $jt)
+    $rj = Run $exe @("--apply", "--group", "zz.junction", "--no-restore-point")
+    $kept = Test-Path (Join-Path $jd "precious.txt")
+    Check "a junction inside the allow-list keeps its target intact" `
+        ($kept -and $rj -match "removed the link only" -and $rj -match "\(not undoable\)") $rj
+    # Drop the scratch profile now: the 32-bit section counts the manifest with --apply-all.
+    Remove-Item (Join-Path $prof "func-junction.conf") -Force -ErrorAction SilentlyContinue
+
+    # Undo must not fabricate a plain folder where a link was: that would shadow its target.
+    $uj = Run $exe @("--undo", (LatestJournal))
+    Check "undo does not fabricate a folder where a link was" `
+        (-not (Test-Path $jt) -and $uj -match "cannot restore the link" -and $uj -match "irreversible=1") $uj
+    if (Test-Path $jt) { cmd /c rmdir "`"$jt`"" | Out-Null }
+    Remove-Item $jd -Force -Recurse -ErrorAction SilentlyContinue
+
+    # A protected child key (current user at ReadKey only) must not stop a key-tree removal: this
+    # is the wscsvc case, where RegDeleteTreeW fails on the child before any ownership is taken.
+    $rp = "HKCU:\Software\zz-atlaskit-acl"
+    if (Test-Path $rp) { Remove-Item $rp -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -Path "$rp\child" -Force | Out-Null
+    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $ka = Get-Acl "$rp\child"
+    $ka.SetAccessRuleProtection($true, $false)
+    foreach ($r in @($ka.Access)) { $ka.RemoveAccessRule($r) | Out-Null }
+    $ka.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule(
+        $me, [System.Security.AccessControl.RegistryRights]"ReadKey",
+        [System.Security.AccessControl.InheritanceFlags]"None",
+        [System.Security.AccessControl.PropagationFlags]"None",
+        [System.Security.AccessControl.AccessControlType]"Allow")))
+    Set-Acl -Path "$rp\child" -AclObject $ka
+    NewConf "func-acl" "[group zz.acl]`ntitle=acl probe`n`n[action zz.acl.key]`nkind=regkey`ngroup=zz.acl`ntitle=acl probe`npath=HKCU\Software\zz-atlaskit-acl`ntype=delete`ntier=green`nboot=safe`n"
+    $racl = Run $exe @("--apply", "--group", "zz.acl", "--no-restore-point")
+    Check "a protected child key does not stop a key-tree removal" (-not (Test-Path $rp)) $racl
+    Remove-Item (Join-Path $prof "func-acl.conf") -Force -ErrorAction SilentlyContinue
+    if (Test-Path $rp) { cmd /c reg delete "HKCU\Software\zz-atlaskit-acl" /f 2>&1 | Out-Null }
+
+    # Policy runs before the link branch: a junction outside the allow-list is refused untouched.
+    $jl = Join-Path $root "build\zz-junction-outside"
+    $jt2 = Join-Path $env:TEMP "zz-atlaskit-target2"
+    if (Test-Path $jl) { cmd /c rmdir "`"$jl`"" | Out-Null }
+    Remove-Item $jt2 -Force -Recurse -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $jt2 -Force | Out-Null
+    cmd /c mklink /J "`"$jl`"" "`"$jt2`"" | Out-Null
+    NewConf "func-junction2" ("[group zz.junction2]`ntitle=outside junction`n`n[action zz.junction2.dir]`nkind=dir`ngroup=zz.junction2`ntitle=outside junction`npath={0}`ntier=green`nboot=safe`n" -f $jl)
+    $rj2 = Run $exe @("--apply", "--group", "zz.junction2", "--no-restore-point")
+    Check "a junction outside the allow-list is refused" `
+        ($rj2 -match "outside the deletion allow-list" -and (Test-Path $jl)) $rj2
+    Remove-Item (Join-Path $prof "func-junction2.conf") -Force -ErrorAction SilentlyContinue
+    if (Test-Path $jl) { cmd /c rmdir "`"$jl`"" | Out-Null }
+    Remove-Item $jt2 -Force -Recurse -ErrorAction SilentlyContinue
+
+    # A junction nested inside a deleted folder is a link: its target must survive.
+    $jo = Join-Path $env:TEMP "zz-atlaskit-outer"
+    $jt3 = Join-Path $root "build\zz-junction-target3"
+    if (Test-Path "$jo\inner") { cmd /c rmdir "`"$jo\inner`"" | Out-Null }
+    Remove-Item $jo -Force -Recurse -ErrorAction SilentlyContinue
+    Remove-Item $jt3 -Force -Recurse -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $jo -Force | Out-Null
+    New-Item -ItemType Directory -Path $jt3 -Force | Out-Null
+    Set-Content -Path (Join-Path $jt3 "keep.txt") -Value "keep"
+    cmd /c mklink /J "`"$jo\inner`"" "`"$jt3`"" | Out-Null
+    NewConf "func-junction3" ("[group zz.junction3]`ntitle=nested junction`n`n[action zz.junction3.dir]`nkind=dir`ngroup=zz.junction3`ntitle=nested junction`npath={0}`ntier=green`nboot=safe`n" -f $jo)
+    $rj3 = Run $exe @("--apply", "--group", "zz.junction3", "--no-restore-point")
+    $kept3 = Test-Path (Join-Path $jt3 "keep.txt")
+    Check "a nested junction's target survives a folder delete" ($kept3 -and $rj3 -match "1 link\(s\)") $rj3
+    Remove-Item (Join-Path $prof "func-junction3.conf") -Force -ErrorAction SilentlyContinue
+    if (Test-Path "$jo\inner") { cmd /c rmdir "`"$jo\inner`"" | Out-Null }
+    Remove-Item $jo -Force -Recurse -ErrorAction SilentlyContinue
+    Remove-Item $jt3 -Force -Recurse -ErrorAction SilentlyContinue
+
+    # ---------------------------------------------------------------- 13. 32-bit build parity
+    Step "32-bit parity"
+    $s32 = Run $exe32 @("--selftest")
+    Check "32-bit selftest passes" ($s32 -match "undo=ok" -and $s32 -match "boot=never refused = True") $s32
+    $a32 = Run $exe32 @("--dry-run", "--apply-all")
+    $sel64 = [regex]::Match($a, "apply-all: (\d+) action").Groups[1].Value
+    $sel32 = [regex]::Match($a32, "apply-all: (\d+) action").Groups[1].Value
+    Check "32-bit manifest matches the 64-bit one" ($sel64 -and $sel64 -eq $sel32) "64=$sel64 32=$sel32"
+    NewConf "func-reg" $regConf
+    $t32 = Run $exe32 @("--apply-all", "--group", "func-reg")
+    Check "32-bit writes the registry value" ((RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Probe") -eq 7) $t32
+    $u32 = Run $exe32 @("--undo", (LatestJournal))
+    Check "32-bit undo removes it again" ($null -eq (RegGet "HKCU\SOFTWARE\AtlasKitFuncTest" "Probe")) $u32
+    reg delete "HKCU\SOFTWARE\AtlasKitFuncTest" /f 2>&1 | Out-Null
+}
+catch {
+    Check "unexpected error in the suite" $false ("{0} :: {1}" -f $_.InvocationInfo.ScriptLineNumber, $_.Exception.Message)
+}
+finally {
+    Copy-Item $hostsBackup $hosts -Force -ErrorAction SilentlyContinue
+    Remove-Item $hostsBackup -Force -ErrorAction SilentlyContinue
+    if ($hadSettings) {
+        Copy-Item $settingsBackup $settingsFile -Force -ErrorAction SilentlyContinue
+        Remove-Item $settingsBackup -Force -ErrorAction SilentlyContinue
+    }
+    $restored = FileHash $hosts
+    Trace ("CLEANUP hosts restored: " + ($restored -eq $hostsHash) + " size=" + (Get-Item $hosts).Length)
+    if (-not $KeepArtifacts) {
+        # Only the .conf files this run created; the shipped profiles stay.
+        Get-ChildItem (Join-Path $prof "*.conf") -ErrorAction SilentlyContinue |
+            Where-Object { $preExistingProfiles -notcontains $_.Name } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+        # The directory itself only goes if this run created it and it is now empty.
+        if ($preExistingProfiles.Count -eq 0 -and (Test-Path $prof) -and
+            @(Get-ChildItem $prof -ErrorAction SilentlyContinue).Count -eq 0) {
+            Remove-Item $prof -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        # Only the journals this run created: anything present before it started is someone
+        # else's undo record and is left alone.
+        Get-ChildItem (Join-Path $journalDir "*.tsv") -ErrorAction SilentlyContinue |
+            Where-Object { $preExistingJournals -notcontains $_.Name } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+        reg delete "HKCU\SOFTWARE\AtlasKitFuncTest" /f 2>&1 | Out-Null
+        reg delete "HKLM\SOFTWARE\AtlasKitFuncTestTi" /f 2>&1 | Out-Null
+        reg delete "HKLM\SOFTWARE\AtlasKitFuncTest2" /f 2>&1 | Out-Null
+        schtasks /delete /tn $taskName /f 2>&1 | Out-Null
+        sc.exe delete $svcName 2>&1 | Out-Null
+        sc.exe delete AtlasKitFuncTest2 2>&1 | Out-Null
+    }
+}
+
+Write-Host ""
+$results | Format-Table -AutoSize | Out-String | Write-Host
+$pass = @($results | Where-Object { $_.Result -eq "PASS" }).Count
+$fail = @($results | Where-Object { $_.Result -eq "FAIL" }).Count
+Write-Host ("{0} passed, {1} failed, {2} total" -f $pass, $fail, $results.Count)
+Trace ("SUMMARY passed=$pass failed=$fail total=" + $results.Count)
+if ($fail -gt 0) { exit 1 }

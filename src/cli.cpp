@@ -1,0 +1,1186 @@
+// CLI surface: same engine as the GUI, so anything provable headlessly is provable in the UI.
+#include "atlas.h"
+#include "arbitrate.h"
+#include "engine.h"
+#include "winold.h"
+#include "elevate_feat.h"
+#include "directio.h"
+
+namespace {
+using namespace ak;
+
+bool hasFlag(int argc, wchar_t** argv, const wchar_t* flag) {
+    for (int i = 1; i < argc; ++i)
+        if (_wcsicmp(argv[i], flag) == 0) return true;
+    return false;
+}
+
+std::wstring flagValue(int argc, wchar_t** argv, const wchar_t* flag) {
+    for (int i = 1; i + 1 < argc; ++i)
+        if (_wcsicmp(argv[i], flag) == 0) return argv[i + 1];
+    return L"";
+}
+
+// Every --group value, in order, with commas treated as separators so both
+// "--group a --group b" and "--group a,b" select two groups.
+std::vector<std::wstring> flagValues(int argc, wchar_t** argv, const wchar_t* flag) {
+    std::vector<std::wstring> out;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (_wcsicmp(argv[i], flag) != 0) continue;
+        std::wstring v = argv[i + 1], cur;
+        for (wchar_t c : v) {
+            if (c == L',') {
+                if (!trim(cur).empty()) out.push_back(trim(cur));
+                cur.clear();
+            } else {
+                cur += c;
+            }
+        }
+        if (!trim(cur).empty()) out.push_back(trim(cur));
+    }
+    return out;
+}
+
+// includeNonDefault: --all keeps the profile's default= flags, --apply-all ignores them.
+// An empty selector list means "no restriction"; otherwise a group id or an action id matches.
+std::vector<const Action*> selectActions(const Manifest& m, const std::vector<std::wstring>& groups,
+                                         bool includeNonDefault) {
+    std::vector<const Action*> out;
+    for (const auto& a : m.actions) {
+        if (!a.usable()) continue;
+        if (!groups.empty()) {
+            bool hit = false;
+            for (const auto& g : groups)
+                if (lower(a.group) == lower(g) || lower(a.id) == lower(g)) { hit = true; break; }
+            if (!hit) continue;
+        }
+        if (!includeNonDefault && !a.defaultOn) continue;
+        out.push_back(&a);
+    }
+    return out;
+}
+
+// A misspelled group or action id used to select nothing at all - and --snapshot then
+// reported "0 checks, 0 mismatch", which reads as a clean machine for the wrong reason.
+// Callers check this before doing anything else.
+bool knownSelector(const Manifest& m, const std::wstring& sel) {
+    const std::wstring want = lower(sel);
+    for (const auto& g : m.groups)
+        if (lower(g.id) == want) return true;
+    for (const auto& a : m.actions)
+        if (lower(a.id) == want) return true;
+    return false;
+}
+
+// Proves the whole loop in HKCU, where nothing needs administrator rights.
+int selftest(const LogFn& log) {
+    log.info(L"selftest: registry apply -> verify -> journal -> undo in an HKCU sandbox");
+    std::wstring jpath = exeDir() + L"\\selftest-" + nowStamp() + L".tsv";
+
+    Action a;
+    a.id = L"selftest.reg";
+    a.kind = K_REG;
+    a.regPath = L"HKCU\\Software\\AtlasKit\\SelfTest";
+    a.regValue = L"Probe";
+    a.regType = L"dword";
+    a.regData = L"4242";
+    a.verify = L"read:4242";
+    a.tier = TIER_GREEN;
+    a.boot = BOOT_SAFE;
+
+    Journal j;
+    if (!j.open(jpath)) {
+        log.err(L"selftest: cannot open journal " + jpath);
+        return 2;
+    }
+    Engine e(log);
+    std::wstring status;
+    bool applied = e.apply(a, j, status);
+    j.close();
+    log.info(format(L"selftest: apply=%s (%s)", applied ? L"ok" : L"FAIL", status.c_str()));
+    if (!applied) return 3;
+
+    std::wstring vst;
+    bool verified = e.verify(a, vst);
+    log.info(format(L"selftest: verify=%s (%s)", verified ? L"ok" : L"FAIL", vst.c_str()));
+    if (!verified) return 4;
+
+    int restored = 0, failed = 0, irr = 0;
+    bool undone = e.undo(jpath, restored, failed, irr);
+    log.info(format(L"selftest: undo=%s restored=%d failed=%d irreversible=%d",
+                    undone ? L"ok" : L"FAIL", restored, failed, irr));
+
+    bool present = false;
+    regReadString(a.regPath, a.regValue, present);
+    log.info(format(L"selftest: value present after undo = %s (expected False)",
+                    present ? L"True" : L"False"));
+    if (!undone || present) return 5;
+
+    bool refused = false;
+    {
+        Action never;
+        never.kind = K_REG;
+        never.boot = BOOT_NEVER;
+        never.tier = TIER_RED;
+        never.regPath = a.regPath;
+        never.regValue = L"Nope";
+        never.regType = L"dword";
+        never.regData = L"1";
+        Journal j2;
+        std::wstring st2;
+        refused = !e.apply(never, j2, st2);
+    }
+    log.info(format(L"selftest: boot=never refused = %s", refused ? L"True (expected)" : L"FAIL"));
+    // Leave no half-finished journal behind: the test undid everything already. The undo
+    // retires the journal under an undo- prefix, so that name has to go as well.
+    dropEmptyJournal(jpath);
+    if (!journalIsEmpty(jpath)) DeleteFileW(jpath.c_str());
+    {
+        size_t slash = jpath.find_last_of(L"\\/");
+        std::wstring retired = (slash == std::wstring::npos ? std::wstring() : jpath.substr(0, slash + 1)) +
+                               L"undo-" + (slash == std::wstring::npos ? jpath : jpath.substr(slash + 1));
+        DeleteFileW(retired.c_str());
+    }
+    return refused ? 0 : 6;
+}
+
+void printReport(const Manifest& m, const LogFn& log) {
+    int green = 0, amber = 0, red = 0, never = 0, dropped = 0;
+    for (const auto& a : m.actions) {
+        if (!a.dropped.empty()) { dropped++; continue; }
+        if (a.boot == BOOT_NEVER) never++;
+        if (a.tier == TIER_GREEN) green++;
+        else if (a.tier == TIER_AMBER) amber++;
+        else red++;
+    }
+    log.info(format(L"actions: %d green / %d amber / %d red, %d boot=never (refused), %d dropped",
+                    green, amber, red, never, dropped));
+    log.info(format(L"AtlasKit %s (%s)", AK_VERSION, (int)sizeof(void*) == 8 ? L"x64" : L"x86"));
+    log.info(format(L"groups: %d, admin: %s", (int)m.groups.size(), isAdmin() ? L"yes" : L"NO"));
+    log.info(format(L"settings: %s (restorePoint=%s)", settingsPath().c_str(),
+                    settingGet(L"restorePoint", L"on").c_str()));
+    Engine e(log);
+    std::wstring detail;
+    bool re = e.winReAvailable(detail);
+    log.info(format(L"Windows Recovery Environment: %s", re ? L"available" : L"NOT available"));
+}
+
+// Shared tail of --apply / --apply-all: journal, restore point, loop, summary.
+int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool wantPoint,
+             bool wantTi, bool assumeYes, bool verbose, Engine& e, const LogFn& log) {
+    int okCount = 0, failCount = 0, skipCount = 0, notUndoableDone = 0;
+    // Say out loud what the red ones do, and make the unrecoverable ones a separate decision.
+    for (const Action* a : sel) {
+        if (a->tier != TIER_RED || a->boot == BOOT_NEVER) continue;
+        if (!expert) continue;
+        log.warn(format(L"RED  %-34s %s", a->id.c_str(),
+                        a->why.empty() ? a->title.c_str() : a->why.c_str()));
+        if (needsYesGate(*a) && !assumeYes)
+            log.warn(iStartsWith(a->id, L"bitlocker.")
+                         ? L"     needs --yes: back up the recovery key first "
+                           L"(manage-bde -protectors -get C:) — an encrypted volume without it is "
+                           L"unrecoverable"
+                         : L"     needs --yes: this changes the boot store — on a BitLocker "
+                           L"volume the next boot asks for the recovery key, and a wrong boot "
+                           L"entry means a rescue disk");
+    }
+
+    if (dry) {
+        int plain = 0;
+        for (const Action* a : sel) {
+            if (a->boot == BOOT_NEVER) {
+                log.warn(format(L"SKIP %-34s boot=never — refused by policy", a->id.c_str()));
+                ++skipCount;
+                continue;
+            }
+            if (a->tier == TIER_RED && !expert) {
+                log.warn(format(L"SKIP %-34s tier=red needs --include-red", a->id.c_str()));
+                ++skipCount;
+                continue;
+            }
+            if (needsYesGate(*a) && !assumeYes) {
+                log.warn(format(L"SKIP %-34s %s needs --yes", a->id.c_str(),
+                                iStartsWith(a->id, L"bitlocker.") ? L"BitLocker" : L"BCD"));
+                ++skipCount;
+                continue;
+            }
+            log.info(format(L"%s  [%s/%s]\n  %s", a->id.c_str(), tierName(a->tier), bootName(a->boot),
+                            e.preview(*a).c_str()));
+            if (verbose)
+                log.info(format(L"     [v] default=%s verify=%s", a->defaultOn ? L"on" : L"off",
+                                a->verify.empty() ? L"none" : a->verify.c_str()));
+            if (!isUndoable(*a)) ++plain;
+        }
+        log.info(format(L"dry-run: %d previewed, %d skipped", (int)sel.size() - skipCount, skipCount));
+        if (plain)
+            log.warn(format(L"%d of those cannot be undone (command/removal only) - see the '! NOT undoable' lines", plain));
+        return 0;
+    }
+
+    if (!isAdmin()) {
+        log.err(L"apply needs administrator rights (right-click > Run as administrator, or use the GUI)");
+        return 2;
+    }
+
+    std::wstring jdir = dataDir() + L"\\journal";
+    ensureDir(jdir);
+    std::wstring jpath = newJournalPath(jdir);
+    Journal j;
+    if (!j.open(jpath)) {
+        log.err(L"cannot create journal: " + jpath);
+        return 2;
+    }
+    log.info(L"journal: " + jpath);
+
+    if (wantPoint)
+        e.createRestorePoint(L"AtlasKit: before applying tweaks");
+    else
+        log.warn(L"restore point skipped (--no-restore-point or restorePoint=off) — "
+                 L"the journal still records every change");
+
+    // Borrow TrustedInstaller only for the mutation phase: the journal and the restore
+    // point must be created with the administrator token.
+    bool tiHeld = false;
+    if (wantTi) {
+        std::wstring detail;
+        if (acquireTrustedInstaller(detail)) {
+            tiHeld = true;
+            log.info(L"running as TrustedInstaller: " + detail);
+        } else {
+            log.warn(L"TrustedInstaller unavailable (" + detail + L") — continuing as administrator; protected keys fall back to taking ownership");
+        }
+    }
+
+    // Non-undoable actions are allowed on purpose (some tweaks only exist as a command),
+    // but the user gets told exactly which ones will not come back with --undo.
+    int notUndoableSel = 0;
+    for (const Action* a : sel)
+        if (!isUndoable(*a)) ++notUndoableSel;
+    if (notUndoableSel)
+        log.warn(format(L"%d of %d selected actions cannot be fully undone - the journal logs them, "
+                        L"--undo restores what it can", notUndoableSel, (int)sel.size()));
+
+    // --verbose: one line of detail per action and a progress bar. The bar is drawn only on a
+    // console (carriage returns in a redirected log are unreadable), so a scheduled task or the
+    // test harness gets one plain line per 10% instead.
+    // The denominator is the work that will actually run, the same rule the GUI bar uses. Using
+    // sel.size() meant a pass with skipped actions stopped at 4/8 and never filled.
+    int total = 0;
+    for (const Action* a : sel)
+        if (a->boot != BOOT_NEVER && !(a->tier == TIER_RED && !expert) &&
+            !(needsYesGate(*a) && !assumeYes))
+            ++total;
+    int step = 0;
+    int lastBand = -1;
+    ULONGLONG runStart = GetTickCount64();
+    DWORD cmode = 0;
+    const bool barOnConsole = verbose && GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &cmode);
+    // A log line printed while the bar is on screen would start in the middle of it, so the bar
+    // is rubbed out before anything is logged and drawn again after the action.
+    auto clearBar = [&]() {
+        if (!barOnConsole) return;
+        fwprintf(stdout, L"\r%-79ls\r", L"");
+        fflush(stdout);
+    };
+    auto progress = [&](int done) {
+        if (!verbose || total <= 0) return;
+        int pct = (int)((long long)done * 100 / total);
+        if (barOnConsole) {
+            std::wstring row = L"[";
+            int fill = (int)((long long)done * 28 / total);
+            for (int i = 0; i < 28; ++i) row += (i < fill ? L'#' : L'.');
+            row += format(L"] %d/%d (%d%%)", done, total, pct);
+            fwprintf(stdout, L"\r%-79ls", row.c_str());
+            fflush(stdout);
+        } else if (pct / 10 != lastBand) {
+            lastBand = pct / 10;
+            log.info(format(L"progress %d/%d (%d%%)", done, total, pct));
+        }
+    };
+
+    for (const Action* a : sel) {
+        clearBar();
+        if (a->boot == BOOT_NEVER) { log.warn(format(L"SKIP %-34s boot=never", a->id.c_str())); ++skipCount; continue; }
+        if (a->tier == TIER_RED && !expert) { log.warn(format(L"SKIP %-34s tier=red needs --include-red", a->id.c_str())); ++skipCount; continue; }
+        if (needsYesGate(*a) && !assumeYes) {
+            log.warn(format(L"SKIP %-34s %s needs --yes (%s)", a->id.c_str(),
+                            iStartsWith(a->id, L"bitlocker.") ? L"BitLocker" : L"BCD",
+                            iStartsWith(a->id, L"bitlocker.")
+                                ? L"recovery key backed up?"
+                                : L"boot store change — recovery key and a rescue disk ready?"));
+            ++skipCount;
+            continue;
+        }
+        if (a->boot == BOOT_RISKY) {
+            std::wstring d;
+            if (!e.winReAvailable(d)) {
+                log.warn(format(L"SKIP %-34s boot=risky and WinRE unavailable", a->id.c_str()));
+                ++skipCount;
+                continue;
+            }
+        }
+        // Read the link state before the action runs: afterwards the path is gone.
+        bool linkTarget = targetIsLink(*a);
+        std::wstring st;
+        ULONGLONG actionStart = GetTickCount64();
+        bool ok = e.apply(*a, j, st);
+        ULONGLONG took = GetTickCount64() - actionStart;
+        if (ok) {
+            ++okCount;
+            if (!isUndoable(*a)) ++notUndoableDone;
+            std::wstring note = undoNote(*a, linkTarget);
+            log.info(format(L"OK   %-34s%-17s %s", a->id.c_str(),
+                            note.empty() ? L"" : (L"(" + note + L")").c_str(), st.c_str()));
+        } else {
+            ++failCount;
+            log.err(format(L"FAIL %-34s %s", a->id.c_str(), st.c_str()));
+        }
+        if (verbose)
+            log.info(format(L"  [v] %-34s %-7s %5llu ms  verify=%s", a->id.c_str(),
+                            ok ? L"applied" : L"failed", took,
+                            a->verify.empty() ? L"none" : a->verify.c_str()));
+        progress(++step);
+    }
+    progress(total); // a boot=risky skip can leave step short; the pass is still over
+    clearBar();
+    if (verbose)
+        log.info(format(L"elapsed: %llu ms for %d action(s) (%llu ms each on average)",
+                        GetTickCount64() - runStart, total,
+                        total ? (GetTickCount64() - runStart) / (ULONGLONG)total : 0));
+    j.close();
+    if (tiHeld) {
+        releaseTrustedInstaller();
+        log.info(L"reverted to the administrator token");
+    }
+    if (dropEmptyJournal(jpath))
+        log.info(L"nothing was journalled — empty journal removed, 'undo last run' still points at the previous run");
+    log.info(format(L"applied=%d failed=%d skipped=%d", okCount, failCount, skipCount));
+    if (notUndoableDone)
+        log.warn(format(L"%d of the applied changes cannot be fully undone (folders come back "
+                        L"empty, links are gone) - the log says which", notUndoableDone));
+    return failCount == 0 ? 0 : 3;
+}
+
+// --cleanup: services that are already Disabled get removed, and their binaries with them
+// unless --keep-service-files is given. Windows-owned binaries need --delete-system-files.
+// Whatever still holds a binary open is reported, and --close-lockers / --force-close deal
+// with it; a file that stays locked is queued for deletion at the next boot.
+int runCleanup(bool dry, const CleanupOptions& opt, bool wantPoint, bool wantTi, bool verbose,
+               Engine& e, const LogFn& log) {
+    std::vector<DisabledService> items;
+    std::wstring status;
+    if (!listDisabledServices(items, status)) {
+        log.err(status);
+        return 2;
+    }
+    if (items.empty()) {
+        log.info(L"cleanup: no services are in the Disabled state — nothing to remove");
+        return 0;
+    }
+
+    int files_removable = 0, files_held = 0;
+    std::vector<std::wstring> targets;
+    for (const DisabledService& d : items) {
+        bool del = d.fileExists && !d.fileBusy &&
+                   (opt.files == CLEANUP_FILES_ALL ||
+                    (opt.files == CLEANUP_FILES_SAFE && !d.systemFile));
+        if (del) ++files_removable;
+        else if (d.fileExists) ++files_held;
+        if (del) targets.push_back(d.imageFile);
+        log.info(format(L"%-32s %s%s", d.name.c_str(),
+                        d.imageFile.empty() ? L"(no binary path)" : d.imageFile.c_str(),
+                        d.fileBusy ? L"  [shared, kept]"
+                                   : (del ? L"  [delete]" : (d.fileExists ? L"  [kept]" : L"  [binary gone]"))));
+    }
+
+    // Who is holding those binaries? Named up front, because closing an app is the user's
+    // call, not something a delete should do behind their back.
+    std::vector<Locker> lockers;
+    std::wstring lockStatus;
+    if (!targets.empty() && findLockers(targets, lockers, lockStatus) && !lockers.empty()) {
+        for (const Locker& l : lockers) {
+            bool refused = false;
+            std::wstring exe = lower(l.exe);
+            (void)exe;
+            log.info(format(L"cleanup: %s (pid %lu)%s holds one of those files%s",
+                            (l.app.empty() ? l.exe : l.app).c_str(), l.pid,
+                            l.critical ? L" [system process]" : L"",
+                            refused ? L"" : L""));
+        }
+        if (!opt.closeLockers && !opt.forceClose)
+            log.warn(L"cleanup: those hold their file open — add --close-lockers (ask) or "
+                     L"--force-close (terminate) to delete the files anyway");
+        else if (!opt.forceClose)
+            log.info(L"cleanup: they will be asked to close; add --force-close to terminate "
+                     L"whatever refuses");
+        else
+            log.info(L"cleanup: they will be asked to close, then terminated if they refuse");
+    }
+
+    log.info(format(L"cleanup: %d disabled service(s), %d binary file(s) %s, %d kept",
+                    (int)items.size(), files_removable, dry ? L"would be removed" : L"to remove",
+                    files_held));
+    if (files_removable == 0 && files_held > 0)
+        log.info(L"cleanup: Windows-owned binaries are held back — add --delete-system-files to "
+                 L"remove them too");
+    if (opt.deferReboot)
+        log.info(L"cleanup: a file that stays locked is queued for deletion at the next reboot "
+                 L"(--no-reboot-delete turns that off)");
+
+    if (dry) {
+        for (const DisabledService& d : items)
+            log.info(format(L"DRY  service %-28s delete", d.name.c_str()));
+        return 0;
+    }
+    if (!isAdmin()) {
+        log.err(L"cleanup needs administrator rights");
+        return 2;
+    }
+
+    std::wstring jdir = dataDir() + L"\\journal";
+    ensureDir(jdir);
+    std::wstring jpath = newJournalPath(jdir);
+    Journal j;
+    if (!j.open(jpath)) {
+        log.err(L"cannot create journal: " + jpath);
+        return 2;
+    }
+    log.info(L"journal: " + jpath);
+    if (wantPoint) e.createRestorePoint(L"AtlasKit: before removing disabled services");
+
+    bool tiHeld = false;
+    if (wantTi) {
+        std::wstring detail;
+        if (acquireTrustedInstaller(detail)) {
+            tiHeld = true;
+            log.info(L"running as TrustedInstaller: " + detail);
+        } else {
+            log.warn(L"TrustedInstaller unavailable (" + detail + L") — continuing as administrator; protected keys fall back to taking ownership");
+        }
+    }
+
+    CleanupStats st;
+    int lastPercent = -1;
+    e.deleteDisabledServices(j, opt, st, [&](int done, int total) {
+        if (!verbose || total <= 0) return;
+        int pct = done * 100 / total;
+        // lastPercent starts at -1; -1/10 is 0 in C++, which used to swallow the first band.
+        if (lastPercent >= 0 && pct / 10 == lastPercent / 10) return;
+        lastPercent = pct;
+        log.info(format(L"cleanup progress %d/%d (%d%%)", done, total, pct));
+    });
+    j.close();
+    if (tiHeld) {
+        releaseTrustedInstaller();
+        log.info(L"reverted to the administrator token");
+    }
+    log.info(format(L"cleanup done: services removed=%d failed=%d skipped=%d, files deleted=%d "
+                    L"kept=%d locked=%d deferred=%d, processes closed=%d",
+                    st.deleted, st.failed, st.skipped, st.filesDeleted, st.filesKept,
+                    st.filesLocked, st.filesDeferred, st.lockersClosed));
+    return st.failed == 0 ? 0 : 3;
+}
+
+// --cleanup-records: the repair half of --cleanup on its own. A Disabled service whose binary is
+// gone can never start, and Windows writes some of those records back after the binary was
+// deleted, so this is the one step that can be run again and again without touching a service
+// that still works.
+int runCleanupRecords(bool dry, const LogFn& log) {
+    CleanupStats st;
+    if (dry) {
+        Journal j; // never opened: a dry run writes nothing
+        if (repairDeadRecords(j, st, log, true) < 0) return 2;
+        return 0;
+    }
+    if (!isAdmin()) {
+        log.err(L"--cleanup-records needs administrator rights");
+        return 2;
+    }
+    std::wstring jdir = dataDir() + L"\\journal";
+    ensureDir(jdir);
+    std::wstring jpath = newJournalPath(jdir);
+    Journal j;
+    if (!j.open(jpath)) {
+        log.err(L"cannot create journal: " + jpath);
+        return 2;
+    }
+    log.info(L"journal: " + jpath);
+    int gone = repairDeadRecords(j, st, log, false);
+    j.close();
+    if (gone < 0) return 2;
+    if (gone == 0) log.info(L"records: no dead service records - nothing to do");
+    return 0;
+}
+
+} // namespace
+namespace ak {
+// --hold-file <path> <seconds>: the child side of --locktest. It opens the file with no
+// sharing, so it is a genuine locker, and goes away by itself.
+static int holdFile(const std::wstring& path, int seconds) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 1;
+    Sleep((DWORD)(seconds > 0 ? seconds * 1000 : 10000));
+    CloseHandle(h);
+    return 0;
+}
+
+int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
+    bool dry = hasFlag(argc, argv, L"--dry-run");
+    bool verbose = hasFlag(argc, argv, L"--verbose");
+    // Red-tier actions run only on an explicit opt-in: --include-red (--expert is the old
+    // spelling, kept so existing scripts keep working). Without a flag the saved preference
+    // from the GUI checkbox decides, which is what makes "Run everything" an opt-in there.
+    bool redFlag = hasFlag(argc, argv, L"--include-red") || hasFlag(argc, argv, L"--expert");
+    bool redFromSettings = false;
+    bool expert = redFlag;
+    if (!redFlag && lower(settingGet(L"includeRed", L"off")) == L"on") {
+        expert = true;
+        redFromSettings = true;
+    }
+    bool wantAll = hasFlag(argc, argv, L"--all");
+    bool applyAll = hasFlag(argc, argv, L"--apply-all") || hasFlag(argc, argv, L"--everything");
+    bool wantTi = hasFlag(argc, argv, L"--ti") || hasFlag(argc, argv, L"--trustedinstaller");
+    bool wantCleanup = hasFlag(argc, argv, L"--cleanup");
+    // The hard stop for changes that cannot be walked back (BitLocker today). Scripts opt in
+    // with --yes; a human in the GUI gets a Yes/No dialog instead.
+    bool assumeYes = hasFlag(argc, argv, L"--yes") || hasFlag(argc, argv, L"-y");
+    CleanupOptions cleanupOpt;
+    // --keep-service-files and --delete-system-files contradict each other; silently letting
+    // the later one win made "--cleanup --keep-service-files --delete-system-files" delete
+    // binaries the caller had just asked to keep.
+    bool keepFiles = hasFlag(argc, argv, L"--keep-service-files");
+    bool allFiles = hasFlag(argc, argv, L"--delete-system-files");
+    if (keepFiles && allFiles) {
+        log.err(L"--keep-service-files and --delete-system-files contradict each other "
+                L"(pick one; nothing was done)");
+        return 2;
+    }
+    if (keepFiles) cleanupOpt.files = CLEANUP_SERVICES_ONLY;
+    if (allFiles) cleanupOpt.files = CLEANUP_FILES_ALL;
+    // Force-closing an application is a bigger step than deleting a service, so it is its own
+    // switch and the preview always names the processes it would close.
+    cleanupOpt.forceClose = hasFlag(argc, argv, L"--force-close");
+    cleanupOpt.closeLockers = cleanupOpt.forceClose || hasFlag(argc, argv, L"--close-lockers");
+    cleanupOpt.deferReboot = !hasFlag(argc, argv, L"--no-reboot-delete");
+    if (hasFlag(argc, argv, L"--no-reboot-delete") && allFiles)
+        log.warn(L"--no-reboot-delete: a Windows-owned binary that stays locked is left in place");
+    std::vector<std::wstring> groups = flagValues(argc, argv, L"--group");
+    if (hasFlag(argc, argv, L"--disable-wrp")) groups.push_back(L"wrp");
+    if (hasFlag(argc, argv, L"--disable-wfp")) {
+        groups.push_back(L"wfp");
+        groups.push_back(L"firewall.svc.bfe");
+    }
+    if (hasFlag(argc, argv, L"--disable-firewall")) groups.push_back(L"firewall");
+
+    // Refuse unknown flags before anything runs. A typo used to fall through to the apply
+    // path and run the default set -- "--status" did exactly that once. Now an unrecognised
+    // token is an error and nothing is touched.
+    {
+        static const wchar_t* kKnown[] = {
+            L"--all", L"--all-apps", L"--apply", L"--apply-all", L"--cleanup", L"--cleanup-records",
+            L"--clear-standby", L"--close-lockers",
+            L"--delete-system-files", L"--diagnose",
+            L"--dio-8dot3", L"--dio-compression", L"--dio-defender", L"--dio-hags",
+            L"--dio-last-access", L"--dio-lock-memory", L"--dio-paging-exec", L"--dio-rss",
+            L"--dio-smb", L"--dio-sysmain", L"--dio-trim", L"--dio-vss", L"--dio-wsearch",
+            L"--directio-apply", L"--directio-audit", L"--directio-max", L"--directio-recommended",
+            L"--directio-restore", L"--directio-status",
+            L"--disable-firewall", L"--disable-restore",
+            L"--disable-wfp", L"--disable-wrp", L"--drift-check",
+            L"--dry-run", L"--enable-restore", L"--everything", L"--expert", L"--force-close",
+            L"--help", L"--history", L"--hold-file", L"--hwscan", L"--include-red", L"--json",
+            L"--keep-service-files", L"--list", L"--locktest", L"--no-audit", L"--no-reboot-delete",
+            L"--no-restore-point", L"--recommend", L"--report", L"--restore-point", L"--score",
+            L"--selftest", L"--snapshot", L"--soldier", L"--status", L"--ti",
+            L"--trustedinstaller", L"--ui-plan", L"--ui-probe", L"--undo", L"--verbose",
+            L"--version", L"--winold-fix-acl", L"--winold-restore", L"--winold-scan", L"--yes",
+            L"-h", L"-v", L"-y",
+        };
+        static const wchar_t* kValued[] = {
+            L"--group", L"--undo", L"--drift-check", L"--hold-file",
+            L"--winold", L"--winold-extract", L"--winold-target", L"--winold-regtest",
+            L"--user", L"--only", L"--app", L"--conflict",
+            L"--preset", L"--extract-profiles",
+            L"--scratch-drive", L"--skip",
+        };
+        for (int i = 1; i < argc; ++i) {
+            std::wstring t = argv[i];
+            if (t.size() < 2 || t[0] != L'-') continue;
+            bool known = false;
+            for (const wchar_t* k : kKnown) if (t == k) { known = true; break; }
+            bool valued = false;
+            for (const wchar_t* v : kValued) if (t == v) { valued = true; break; }
+            if (!known && !valued) {
+                log.err(L"unknown flag: " + t + L"  (--help lists every flag; nothing was done)");
+                return 2;
+            }
+            if (valued && i + 1 < argc && argv[i + 1][0] != L'-') ++i;
+        }
+    }
+
+    for (const auto& sel : groups) {
+        if (!knownSelector(m, sel)) {
+            log.err(L"unknown group or action: " + sel + L"  (--list prints every id; nothing was done)");
+            return 2;
+        }
+    }
+    Engine e(log);
+
+    // The GUI's "Run everything" button, headless: the same selection function, the same rule,
+    // and nothing touched. The suite runs this to prove a click cannot overwrite a curated value.
+    if (hasFlag(argc, argv, L"--ui-plan")) {
+        if (!groups.empty()) {
+            log.err(L"--ui-plan plans the whole manifest - that is what the button does. "
+                    L"Use --apply-all --group <id> for a subset (nothing was done)");
+            return 2;
+        }
+        std::wstring why;
+        RunAllPlan plan = planRunEverything(m, guiRunGates(expert, e.winReAvailable(why)));
+        for (const auto& h : plan.held) log.warn(conflictLine(h));
+        // Only on the explicit flag: a saved verbose=on must not turn a diagnostic into 1,500 lines.
+        if (hasFlag(argc, argv, L"--verbose"))
+            for (const Action* a : plan.actions)
+                log.info(format(L"SELECT %-34s [%s/%s]%s", a->id.c_str(), tierName(a->tier),
+                                bootName(a->boot), a->defaultOn ? L" default=on" : L""));
+        log.info(format(L"ui-plan: selected=%d total=%d held=%d red=%d never=%d curatedLost=%d",
+                        (int)plan.actions.size(), plan.total, (int)plan.held.size(), plan.redHeld,
+                        plan.neverHeld, plan.heldByImport));
+        if (plan.heldByImport)
+            log.err(format(L"ui-plan: %d curated action(s) would be overwritten by an import",
+                           plan.heldByImport));
+        return plan.heldByImport == 0 ? 0 : 3;
+    }
+
+    if (hasFlag(argc, argv, L"--ui-probe")) {
+        // Creates the real window, dumps every tooltip text, exits. Used by build\functest.ps1.
+        return runGui(GetModuleHandleW(nullptr), m, &log);
+    }
+
+    if (hasFlag(argc, argv, L"--version") || hasFlag(argc, argv, L"-v")) {
+        log.info(format(L"AtlasKit %s (%s)", AK_VERSION,
+                        (int)sizeof(void*) == 8 ? L"x64" : L"x86"));
+        return 0;
+    }
+
+    if (hasFlag(argc, argv, L"--help") || hasFlag(argc, argv, L"-h")) {
+        log.info(L"AtlasKit " AK_VERSION L" — Windows 11 AI removal and tweaks (no third-party dependencies)");
+        log.info(L"  --list                       print every action with its tier and boot class");
+        log.info(L"  --report                     counts plus which checks already pass (--status is the same)");
+        log.info(L"  --snapshot [--group G]       re-run every verify= check, print only the mismatches");
+        log.info(L"  --diagnose                   read-only: autostart services with a missing binary,");
+        log.info(L"                               failed starts, drivers that will not load, DCOM timeouts,");
+        log.info(L"                               and how far the manifest has drifted — change nothing");
+        log.info(L"  --drift-check on|off|HH:MM  install/remove a daily task that runs --snapshot into");
+        log.info(L"                               %ProgramData%\\AtlasKit\\drift.log (exit 3 = drift found)");
+        log.info(L"  --dry-run [--all|--group G]  show before/after for each action, change nothing");
+        log.info(L"  --apply [--all|--group G]    apply; journal always, restore point unless skipped");
+        log.info(L"  --apply-all                  everything at once; one writer per target, curated wins");
+        log.info(L"  --include-red                opt in to tier=red actions (--expert is the same flag)");
+        log.info(L"  --verbose                    per-action detail and a progress bar while applying");
+        log.info(L"  --yes                        also allow unrecoverable red actions (BitLocker,");
+        log.info(L"                               boot store / bcd.*) — read the warning first");
+        log.info(L"                               without it, red actions are skipped; the GUI checkbox");
+        log.info(L"                               'Run red-tier actions too' saves the same preference");
+        log.info(L"  --ti                         run the whole pass as TrustedInstaller");
+        log.info(L"  --cleanup                    delete services that are already Disabled (+ binaries)");
+        log.info(L"  --cleanup-records            remove Disabled service records whose binary is gone");
+        log.info(L"  --keep-service-files         with --cleanup: remove services, keep the files");
+        log.info(L"  --delete-system-files        with --cleanup: also delete Windows-owned binaries");
+    log.info(L"  --close-lockers              with --cleanup: ask programs holding a binary to close");
+    log.info(L"  --force-close                with --cleanup: terminate whatever refuses to close");
+    log.info(L"  --no-reboot-delete           with --cleanup: never queue a locked file for reboot");
+    log.info(L"  --locktest                   prove the locker handling with a child process holding a file");
+        log.info(L"  --no-restore-point           apply without creating a System Restore point");
+        log.info(L"  --restore-point              force a restore point even if settings say off");
+        log.info(L"  --undo [journal.tsv]         revert a journal (defaults to the newest)");
+        log.info(L"  --disable-restore            turn System Restore off (journaled, undoable)");
+        log.info(L"  --enable-restore             turn System Restore back on");
+        log.info(L"  --disable-wrp                disable WRP/TrustedInstaller/SFC (needs --include-red; --dry-run ok)");
+        log.info(L"  --disable-wfp                disable WFP stack + BFE (needs --include-red; leaves boot WFPLWFS safe)");
+        log.info(L"  --disable-firewall           disable Windows Firewall profiles, mpssvc & BFE (needs --include-red)");
+        log.info(L"  --selftest                   prove apply -> verify -> journal -> undo in HKCU");
+        log.info(L"  --version                    print the build version");
+        log.info(L"  --ui-probe                   create the GUI, dump the tooltip texts, exit");
+        log.info(L"  --ui-plan                    print what the GUI's Run everything would apply");
+        log.info(L"                               (same one-writer rule, nothing is changed)");
+        log.info(L"  --winold-scan [--winold P]   read-only scan of C:\\Windows.old (apps, hives, drivers, env)");
+        log.info(L"  --winold-fix-acl             repair stale ACLs/ownership on C:\\Windows.old");
+        log.info(L"  --winold-extract DEST        extract apps, AppData, .reg exports, shortcuts & OEM drivers");
+        log.info(L"  --winold-restore             migrate Windows.old apps/settings/drivers into live Windows");
+        log.info(L"  --soldier                    with --winold-restore: one-click ACL fix + restore all (backup conflicts)");
+        log.info(L"  --only LIST                  subset: apps,appdata,reg,shortcuts,env,drivers,services");
+        log.info(L"  --app LIST                   filter by app name(s) (comma-separated)");
+        log.info(L"  --conflict MODE              skip (default) | backup | overwrite");
+        log.info(L"  --hwscan                     hardware & OS snapshot (CPU, RAM, GPU, SSD, VBS/HAGS/UCPD)");
+        log.info(L"  --score                      0-100 optimization score across 5 categories");
+        log.info(L"  --recommend                  hardware-aware tweak recommendations");
+        log.info(L"  --preset NAME                starter | gaming | privacy | debloat (combine with --dry-run/--apply)");
+        log.info(L"  --clear-standby              flush standby memory list natively (NtSetSystemInformation)");
+        log.info(L"  --history                    list all active and undone change journals");
+        log.info(L"  --extract-profiles DIR       dump all embedded .conf profile files to DIR");
+        log.info(L"  --directio-status [--json]   inspect 13 live Direct I/O settings + fixed drives (read-only)");
+        log.info(L"  --directio-audit             run active minifilter audit (fltmc filters)");
+        log.info(L"  --directio-recommended       apply recommended Direct I/O tweaks (NTFS, SysMain, WSearch, HAGS,");
+        log.info(L"                               DisablePagingExecutive, SeLockMemoryPrivilege, SMB, RSS, fltmc)");
+        log.info(L"  --directio-max               apply all Direct I/O tweaks including VSS & Defender Real-Time");
+        log.info(L"  --directio-apply             apply explicitly selected --dio-* granular options");
+        log.info(L"  --directio-restore           restore Windows defaults for Direct I/O tweaks");
+        log.info(L"  --dio-*                      --dio-last-access, --dio-8dot3, --dio-compression, --dio-trim,");
+        log.info(L"                               --dio-sysmain, --dio-wsearch, --dio-vss, --dio-defender,");
+        log.info(L"                               --dio-hags, --dio-paging-exec, --dio-lock-memory, --dio-smb, --dio-rss");
+        log.info(L"  --scratch-drive D:           clear & cap VSS shadow storage to 401MB on D: (repeatable)");
+        log.info(L"  --skip NAME / --no-audit     exclude a Direct I/O tweak from --directio-recommended/--directio-max");
+        return 0;
+    }
+
+    bool wantPoint = !hasFlag(argc, argv, L"--no-restore-point");
+    if (!hasFlag(argc, argv, L"--restore-point") && lower(settingGet(L"restorePoint", L"on")) == L"off")
+        wantPoint = false;
+
+    if (hasFlag(argc, argv, L"--disable-restore") || hasFlag(argc, argv, L"--enable-restore")) {
+        Action a;
+        a.id = L"restore.toggle";
+        a.kind = K_RESTORE;
+        a.tier = TIER_AMBER;
+        a.boot = BOOT_SAFE;
+        a.regData = hasFlag(argc, argv, L"--enable-restore") ? L"on" : L"off";
+        if (dry) {
+            log.info(L"restore.toggle\n  " + e.preview(a));
+            return 0;
+        }
+        if (!isAdmin()) {
+            log.err(L"changing System Restore needs administrator rights");
+            return 2;
+        }
+        std::wstring jdir = dataDir() + L"\\journal";
+        ensureDir(jdir);
+        // undo- prefix: these journals record what an undo put back, and "undo last run"
+        // must never chase its own tail.
+        std::wstring jpath = newJournalPath(jdir, L"undo-");
+        Journal j;
+        if (!j.open(jpath)) {
+            log.err(L"cannot create journal: " + jpath);
+            return 2;
+        }
+        std::wstring st;
+        bool ok = e.apply(a, j, st);
+        j.close();
+        if (dropEmptyJournal(jpath)) jpath.clear();
+        log.info(format(L"%s (%s) — journal: %s", st.c_str(), ok ? L"ok" : L"FAILED",
+                        jpath.empty() ? L"none (nothing changed)" : jpath.c_str()));
+        return ok ? 0 : 3;
+    }
+
+    if (hasFlag(argc, argv, L"--selftest")) return selftest(log);
+
+    // ---- Native ElevateTweaks-style utilities ----
+    if (hasFlag(argc, argv, L"--hwscan")) {
+        HardwareInfo hw = scanHardware();
+        printHardwareScan(hw, log);
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--score")) {
+        OptScore sc = computeOptScore(m, e);
+        printOptScore(sc, log);
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--recommend")) {
+        HardwareInfo hw = scanHardware();
+        OptScore sc = computeOptScore(m, e);
+        printHardwareScan(hw, log);
+        printOptScore(sc, log);
+        auto recs = buildRecommendations(hw, m, e);
+        log.info(format(L"recommendations: %d item(s)", (int)recs.size()));
+        for (const auto& r : recs)
+            log.info(format(L"  [%-5s] %-28s %-18s %s", tierName(r.tier), r.target.c_str(),
+                            r.category.c_str(), r.reason.c_str()));
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--clear-standby")) {
+        ULONGLONG freed = 0;
+        std::wstring st;
+        bool ok = clearStandbyMemory(freed, st);
+        if (ok) log.info(L"standby: " + st);
+        else log.err(L"standby: " + st);
+        return ok ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--history")) {
+        auto hist = listChangeHistory();
+        log.info(format(L"history: %d journal(s) in %s\\journal", (int)hist.size(), dataDir().c_str()));
+        for (const auto& h : hist)
+            log.info(format(L"  %-32s %-8s %4d entries", h.fileName.c_str(),
+                            h.undone ? L"[undone]" : L"[active]", h.entries));
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--extract-profiles")) {
+        std::wstring outDir = trim(flagValue(argc, argv, L"--extract-profiles"));
+        if (outDir.empty()) {
+            log.err(L"--extract-profiles requires a destination directory");
+            return 2;
+        }
+        int cnt = 0;
+        std::wstring st;
+        bool ok = extractEmbeddedProfiles(outDir, cnt, st);
+        if (ok) log.info(L"extract-profiles: " + st);
+        else log.err(L"extract-profiles: " + st);
+        return ok ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--preset")) {
+        std::wstring pname = trim(flagValue(argc, argv, L"--preset"));
+        HardwareInfo hw = scanHardware();
+        std::wstring desc;
+        auto sel = selectPreset(m, pname, hw, expert, desc);
+        if (desc.empty()) {
+            log.err(L"unknown preset: " + pname + L" (use starter | gaming | privacy | debloat)");
+            return 2;
+        }
+        log.info(format(L"preset '%s': %s (%d action(s))", pname.c_str(), desc.c_str(),
+                        (int)sel.size()));
+        bool runDry = dry || !hasFlag(argc, argv, L"--apply");
+        return runApply(sel, runDry, expert, wantPoint, wantTi, assumeYes, verbose, e, log);
+    }
+
+    // ---- Native Direct I/O Optimizer (integrated from DirectIOOptimizer) ----
+    {
+        bool dioStatus = hasFlag(argc, argv, L"--directio-status");
+        bool dioAudit  = hasFlag(argc, argv, L"--directio-audit");
+        bool dioRec    = hasFlag(argc, argv, L"--directio-recommended");
+        bool dioMax    = hasFlag(argc, argv, L"--directio-max");
+        bool dioApply  = hasFlag(argc, argv, L"--directio-apply");
+        bool dioRest   = hasFlag(argc, argv, L"--directio-restore");
+
+        DirectIoOptions explicitDio;
+        bool anyDioFlag = false;
+        if (hasFlag(argc, argv, L"--dio-last-access"))  { explicitDio.ntfsLastAccess = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-8dot3"))        { explicitDio.ntfs8Dot3 = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-compression"))  { explicitDio.ntfsCompression = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-trim"))         { explicitDio.trimEnable = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-sysmain"))      { explicitDio.disableSysMain = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-wsearch"))      { explicitDio.disableWSearch = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-vss"))          { explicitDio.disableVssService = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-defender"))     { explicitDio.disableDefenderRealtime = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-hags"))         { explicitDio.enableHags = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-paging-exec"))  { explicitDio.disablePagingExecutive = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-lock-memory"))  { explicitDio.grantLockMemoryPrivilege = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-smb"))          { explicitDio.optimizeSmb = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-rss"))          { explicitDio.enableRss = true; anyDioFlag = true; }
+        auto scratches = flagValues(argc, argv, L"--scratch-drive");
+        for (const auto& sd : scratches) {
+            std::wstring nd = normalizeDriveSpec(sd);
+            if (nd.empty()) {
+                log.err(L"invalid --scratch-drive letter: " + sd);
+                return 2;
+            }
+            explicitDio.scratchDrives.push_back(nd);
+            anyDioFlag = true;
+        }
+
+        if (dioStatus) {
+            DirectIoStatus st = queryDirectIoStatus(true);
+            if (hasFlag(argc, argv, L"--json")) {
+                std::wstring js = formatDirectIoStatusJson(st);
+                fwprintf(stdout, L"%ls\n", js.c_str());
+                fflush(stdout);
+            } else {
+                printDirectIoStatus(st, log);
+            }
+            return 0;
+        }
+        if (dioAudit) {
+            return runDirectIoFilterAudit(log) == 0 ? 0 : 3;
+        }
+        if (dioRec || dioMax || dioApply || dioRest || anyDioFlag) {
+            DirectIoOptions opts;
+            if (dioMax) opts = DirectIoOptions::Maximum();
+            else if (dioRec) opts = DirectIoOptions::Recommended();
+            else if (dioRest && !anyDioFlag) {
+                opts = DirectIoOptions::Recommended();
+                opts.auditFilters = false;
+            }
+            if (explicitDio.ntfsLastAccess)           opts.ntfsLastAccess = true;
+            if (explicitDio.ntfs8Dot3)                opts.ntfs8Dot3 = true;
+            if (explicitDio.ntfsCompression)          opts.ntfsCompression = true;
+            if (explicitDio.trimEnable)               opts.trimEnable = true;
+            if (explicitDio.disableSysMain)           opts.disableSysMain = true;
+            if (explicitDio.disableWSearch)           opts.disableWSearch = true;
+            if (explicitDio.disableVssService)        opts.disableVssService = true;
+            if (explicitDio.disableDefenderRealtime)  opts.disableDefenderRealtime = true;
+            if (explicitDio.enableHags)               opts.enableHags = true;
+            if (explicitDio.disablePagingExecutive)   opts.disablePagingExecutive = true;
+            if (explicitDio.grantLockMemoryPrivilege) opts.grantLockMemoryPrivilege = true;
+            if (explicitDio.optimizeSmb)              opts.optimizeSmb = true;
+            if (explicitDio.enableRss)                opts.enableRss = true;
+            for (const auto& d : explicitDio.scratchDrives) opts.scratchDrives.push_back(d);
+            if (hasFlag(argc, argv, L"--no-audit")) opts.auditFilters = false;
+            opts.dryRun = dry;
+
+            auto skips = flagValues(argc, argv, L"--skip");
+            for (const auto& sk : skips) {
+                if (!applyDirectIoSkip(opts, sk)) {
+                    log.err(L"unknown --skip target: " + sk);
+                    return 2;
+                }
+            }
+            if (!opts.hasAnyAction()) {
+                log.warn(L"directio: no options selected");
+                return 2;
+            }
+            DirectIoSummary sum = dioRest ? restoreDirectIo(opts, log) : applyDirectIo(opts, log);
+            return sum.errors == 0 ? 0 : 3;
+        }
+    }
+
+    // ---- Windows.old scan / ACL fix / extract / restore ----
+    if (hasFlag(argc, argv, L"--winold-scan") || hasFlag(argc, argv, L"--winold-fix-acl") ||
+        hasFlag(argc, argv, L"--winold-extract") || hasFlag(argc, argv, L"--winold-restore")) {
+        WinOldOptions wo;
+        std::wstring src = trim(flagValue(argc, argv, L"--winold"));
+        if (!src.empty()) wo.sourceRoot = src;
+        wo.userName = trim(flagValue(argc, argv, L"--user"));
+        wo.targetRoot = trim(flagValue(argc, argv, L"--winold-target"));
+        wo.regTestRoot = trim(flagValue(argc, argv, L"--winold-regtest"));
+        wo.appFilter = flagValues(argc, argv, L"--app");
+        wo.soldierMode = hasFlag(argc, argv, L"--soldier");
+        wo.dryRun = dry;
+        wo.verbose = verbose;
+
+        std::wstring conf = lower(trim(flagValue(argc, argv, L"--conflict")));
+        if (conf == L"backup") wo.conflict = WO_BACKUP;
+        else if (conf == L"overwrite") wo.conflict = WO_OVERWRITE;
+        else if (!conf.empty() && conf != L"skip") {
+            log.err(L"unknown --conflict mode: " + conf + L" (use skip | backup | overwrite)");
+            return 2;
+        }
+
+        auto only = flagValues(argc, argv, L"--only");
+        if (!only.empty()) {
+            wo.wantApps = wo.wantAppData = wo.wantReg = wo.wantShortcuts = false;
+            wo.wantEnv = wo.wantDrivers = wo.wantServices = false;
+            for (const auto& o : only) {
+                std::wstring lo = lower(o);
+                if (lo == L"all") {
+                    wo.wantApps = wo.wantAppData = wo.wantReg = wo.wantShortcuts = true;
+                    wo.wantEnv = wo.wantDrivers = wo.wantServices = true;
+                } else if (lo == L"apps") wo.wantApps = true;
+                else if (lo == L"appdata") wo.wantAppData = true;
+                else if (lo == L"reg") wo.wantReg = true;
+                else if (lo == L"shortcuts") wo.wantShortcuts = true;
+                else if (lo == L"env") wo.wantEnv = true;
+                else if (lo == L"drivers") wo.wantDrivers = true;
+                else if (lo == L"services") wo.wantServices = true;
+                else {
+                    log.err(L"unknown --only item: " + o);
+                    return 2;
+                }
+            }
+        }
+
+        if (hasFlag(argc, argv, L"--winold-scan")) {
+            WinOldScan sc;
+            if (!scanWinOld(wo, sc, log)) return 3;
+            log.info(format(L"winold-scan: %s (user=%s) oldOS=%s build=%s hives=[SW:%s SYS:%s USR:%s]",
+                            sc.sourceRoot.c_str(), sc.userName.c_str(),
+                            sc.oldOsName.empty() ? L"?" : sc.oldOsName.c_str(),
+                            sc.oldOsBuild.empty() ? L"?" : sc.oldOsBuild.c_str(),
+                            sc.hasSoftwareHive ? L"ok" : L"no", sc.hasSystemHive ? L"ok" : L"no",
+                            sc.hasUserHive ? L"ok" : L"no"));
+            int missingDrv = 0, missingSvc = 0;
+            for (const auto& d : sc.drivers) if (!d.alreadyLive) ++missingDrv;
+            for (const auto& s : sc.services) if (!s.existsLive) ++missingSvc;
+            log.info(format(L"winold-scan: apps/appdata=%d shortcuts=%d envDiffs=%d drivers=%d (%d missing) "
+                            L"services=%d (%d missing) aclBlocked=%d",
+                            (int)sc.apps.size(), (int)sc.shortcuts.size(), (int)sc.envDiffs.size(),
+                            (int)sc.drivers.size(), missingDrv, (int)sc.services.size(), missingSvc,
+                            sc.aclBlockedDirs));
+            for (const auto& a : sc.apps)
+                log.info(format(L"  [%-19s] %-28s %6d files %7llu KB%s%s",
+                                a.sourceArea.c_str(), a.name.c_str(), a.files,
+                                (unsigned long long)(a.bytes / 1024),
+                                a.existsLive ? L" [live]" : L" [missing]",
+                                a.aclBlocked ? L" [ACL-BLOCKED]" : L""));
+            return 0;
+        }
+
+        if (hasFlag(argc, argv, L"--winold-fix-acl")) {
+            int fd = 0, ff = 0, fl = 0;
+            return fixWinOldAcls(wo.sourceRoot, wo.dryRun, fd, ff, fl, log) ? 0 : 3;
+        }
+
+        if (hasFlag(argc, argv, L"--winold-extract")) {
+            std::wstring dest = trim(flagValue(argc, argv, L"--winold-extract"));
+            if (dest.empty()) {
+                log.err(L"--winold-extract requires a destination folder");
+                return 2;
+            }
+            WinOldStats st;
+            return extractWinOld(wo, dest, st, log) ? 0 : 3;
+        }
+
+        // --winold-restore
+        Journal j;
+        std::wstring jpath;
+        if (!wo.dryRun) {
+            std::wstring jdir = dataDir() + L"\\journal";
+            ensureDir(jdir);
+            jpath = newJournalPath(jdir);
+            if (!j.open(jpath)) {
+                log.err(L"cannot create journal: " + jpath);
+                return 2;
+            }
+            log.info(L"journal: " + jpath);
+        }
+        WinOldStats st;
+        bool ok = restoreWinOld(wo, j, st, log);
+        if (!wo.dryRun) {
+            j.close();
+            if (dropEmptyJournal(jpath)) log.info(L"journal: empty (nothing changed)");
+        }
+        return ok ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--report") || hasFlag(argc, argv, L"--status")) {
+        printReport(m, log);
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--list")) {
+        for (const auto& g : m.groups) log.info(L"[" + g.id + L"] " + g.title);
+        for (const auto& a : m.actions) {
+            log.info(format(L"%-28s %-6s %-6s %s%s", a.id.c_str(), tierName(a.tier), bootName(a.boot),
+                            a.defaultOn ? L"on  " : L"off ",
+                            a.dropped.empty() ? a.title.c_str() : (L"DROPPED: " + a.dropped).c_str()));
+        }
+        return 0;
+    }
+
+    // --diagnose: what is actually costing this machine time. Read-only, no journal, so it is
+    // safe in a scheduled task or during a slow-morning investigation.
+    if (hasFlag(argc, argv, L"--diagnose")) {
+        int findings = runDiagnose(m, log);
+        return 0; // a report, not a verdict: findings are for reading
+    }
+
+    // --snapshot: re-run every verify= check in the manifest and print only the ones that do
+    // not hold. Quiet when the machine is in the expected state, so it works in a script.
+    if (hasFlag(argc, argv, L"--snapshot")) {
+        int ok = 0, bad = 0, unknown = 0;
+        for (const Action* a : selectActions(m, groups, true)) {
+            if (!a->verify.empty()) {
+                std::wstring st;
+                if (e.verify(*a, st)) {
+                    ++ok;
+                    continue;
+                }
+                ++bad;
+                log.warn(format(L"MISMATCH %-28s [%s/%s] %s\n    want %s", a->id.c_str(),
+                                tierName(a->tier), bootName(a->boot), st.c_str(), a->verify.c_str()));
+                if (!a->why.empty()) log.info(L"    why: " + a->why);
+                continue;
+            }
+            if (a->kind == K_TASK || a->kind == K_APPX || a->kind == K_APPX_PROV || a->kind == K_RUN ||
+                a->kind == K_PROC)
+                ++unknown;
+        }
+        log.info(format(L"snapshot: %d check(s) hold, %d mismatch, %d without a check", ok, bad, unknown));
+        return bad == 0 ? 0 : 3;
+    }
+
+    // Drift check: install or remove the daily --snapshot task. Never part of a run - it is
+    // housekeeping for AtlasKit itself, not a change to the OS.
+    if (hasFlag(argc, argv, L"--drift-check")) {
+        std::wstring v = lower(trim(flagValue(argc, argv, L"--drift-check")));
+        std::wstring when;
+        bool on = true;
+        if (v == L"off" || v == L"remove" || v == L"delete") on = false;
+        else if (v.empty() || v == L"on" || v == L"install") on = true;
+        else if (v.find(L':') != std::wstring::npos) when = v; // "--drift-check 07:30"
+        else {
+            log.err(L"--drift-check takes on|off (or a daily time like 07:30), not \"" + v + L"\"");
+            return 2;
+        }
+        std::wstring status;
+        if (!installDriftCheck(on, when, status)) {
+            log.err(status);
+            return 3;
+        }
+        log.info(status);
+        return 0;
+    }
+
+    if (hasFlag(argc, argv, L"--undo")) {
+        std::wstring jp = flagValue(argc, argv, L"--undo");
+        if (jp.empty()) jp = Journal::latestPath();
+        if (jp.empty()) {
+            log.err(L"no journal found");
+            return 2;
+        }
+        if (GetFileAttributesW(jp.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            log.err(L"no such journal: " + jp + L"  (nothing was undone)");
+            return 2;
+        }
+        int restored = 0, failed = 0, irr = 0;
+        bool ok = e.undo(jp, restored, failed, irr);
+        log.info(format(L"undo %s: restored=%d failed=%d irreversible=%d", ok ? L"ok" : L"incomplete",
+                        restored, failed, irr));
+        return ok ? 0 : 3;
+    }
+
+    // TrustedInstaller is borrowed inside runApply/runCleanup, after the journal exists.
+    if (hasFlag(argc, argv, L"--cleanup-records")) return runCleanupRecords(dry, log);
+    if (wantCleanup) return runCleanup(dry, cleanupOpt, wantPoint, wantTi, verbose, e, log);
+    if (hasFlag(argc, argv, L"--locktest"))
+        return runLockTest(log, !hasFlag(argc, argv, L"--close-lockers"));
+    {
+        std::vector<std::wstring> hp = flagValues(argc, argv, L"--hold-file");
+        if (hp.size() >= 1) return holdFile(hp[0], hp.size() > 1 ? _wtoi(hp[1].c_str()) : 10);
+    }
+
+    // Naming a group (or a single action id) is an explicit request: include the actions
+    // that are not on by default, otherwise "--group anc-ntfs" would select nothing at all.
+    // Several --group flags (or a comma list) select the union, which is how a run of two
+    // or three related groups is asked for.
+    std::vector<const Action*> sel =
+        selectActions(m, groups, applyAll || wantAll || !groups.empty());
+
+    // --apply-all used to run an imported action and the curated one it contradicts; the later
+    // manifest entry won. Hold the loser back and name it, instead of arguing with it later.
+    if (applyAll) {
+        // A boot=risky action is skipped when WinRE is missing, so it must not take a target
+        // from a writer that will run. Ask once, and only if a risky action is in the set.
+        RunGates gates;
+        gates.redAllowed = expert;
+        gates.assumeYes = assumeYes;
+        for (const Action* a : sel) {
+            if (a->boot == BOOT_RISKY) {
+                std::wstring why;
+                gates.winreOk = e.winReAvailable(why);
+                break;
+            }
+        }
+        std::vector<HeldBack> held;
+        sel = arbitrateByTarget(sel, held, gates);
+        for (const auto& h : held) log.warn(conflictLine(h));
+        if (!held.empty()) log.info(L"apply-all: " + conflictSummary((int)held.size()));
+    }
+    if (sel.empty()) {
+        log.warn(L"nothing selected (try --all or --group <id>)");
+        return 1;
+    }
+
+    if (applyAll)
+        log.info(format(L"apply-all: %d action(s) across %d group(s)%s", (int)sel.size(),
+                        (int)m.groups.size(),
+                        expert ? (redFromSettings ? L" (red included: opt-in from settings)"
+                                                  : L" (red included: opt-in)")
+                               : L" (red held back: no opt-in)"));
+    else if (redFromSettings)
+        log.info(L"red opt-in is on in settings — tier=red actions are allowed for this run");
+
+    return runApply(sel, dry, expert, wantPoint, wantTi, assumeYes, verbose, e, log);
+}
+
+} // namespace ak
+
+
+
+
+

@@ -1,0 +1,37 @@
+#include <windows.h>
+#include "version_gen.h"
+// The application icon: one group at id 1, built from res\atlas-kit.png by build\make-icon.ps1.
+// Explorer reads it from the exe, and ui_main.cpp loads the same group for the window class.
+// (C-style comments: windres does not accept the ';' that .ini-style files use.)
+1 ICON "atlas-kit.ico"
+1 24 "atlas-kit.manifest"
+PROFILEMANIFEST RCDATA "manifest.all.conf"
+
+VS_VERSION_INFO VERSIONINFO
+    FILEVERSION AK_VERSION_RC
+    PRODUCTVERSION AK_VERSION_RC
+    FILEFLAGSMASK 0x3fL
+    FILEFLAGS 0x0L
+    FILEOS VOS_NT_WINDOWS32
+    FILETYPE VFT_APP
+    FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "AtlasKit"
+            VALUE "FileDescription", "AtlasKit - Windows 11 AI removal and tweaks"
+            VALUE "FileVersion", AK_VERSION_STR
+            VALUE "InternalName", "AtlasKit"
+            VALUE "OriginalFilename", "AtlasKit.exe"
+            VALUE "ProductName", "AtlasKit"
+            VALUE "ProductVersion", AK_VERSION_STR
+            VALUE "LegalCopyright", "No warranty. Use at your own risk."
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

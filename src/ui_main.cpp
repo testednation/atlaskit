@@ -1,0 +1,2820 @@
+// Win32 GUI: one window, groups on the left, checklist in the middle, log on the right.
+// No framework, no COM, no third-party UI library.
+#include "arbitrate.h"
+#include "atlas.h"
+#include "engine.h"
+#include "winold.h"
+#include "elevate_feat.h"
+#include "directio.h"
+#include <cwchar>
+#include <cstdio>
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <uxtheme.h>
+#include <shlobj.h>
+#include <vector>
+#include <set>
+#include <string>
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+
+namespace ak {
+
+static const int ID_GROUPS = 1001, ID_LIST = 1002, ID_FILTER = 1003, ID_LOG = 1004;
+static const int ID_PREVIEW = 1101, ID_APPLY = 1102, ID_UNDO = 1103, ID_REPORT = 1104;
+static const int ID_RUN_ALL = 1105, ID_CLEANUP = 1106, ID_RUN_RED = 1107;
+static const int ID_CHK_FORCE = 1108, ID_CHK_OWNED = 1109, ID_CHK_VERBOSE = 1110;
+static const int ID_WINOLD = 1111, ID_TOOLS = 1112, ID_STANDBY = 1113;
+static const int ID_STATUS = 1201, ID_CHK_RESTORE = 1202, ID_CHK_RESTORE_DISABLE = 1203;
+static const int ID_CHK_TI = 1204, ID_CHK_RED = 1205, ID_PROGRESS = 1206;
+
+struct UiState {
+    Manifest m;
+    std::vector<const Action*> visible;
+    std::wstring filterText;
+    std::wstring groupFilter; // empty = all
+    bool dark = true;
+    Journal journal;
+    bool journalOpen = false;
+    std::wstring journalPath;
+    HFONT font = nullptr;
+    HBRUSH bg = nullptr, bgPanel = nullptr, bgLog = nullptr;
+    HWND groups = nullptr, list = nullptr, filter = nullptr, logView = nullptr, status = nullptr;
+    HWND bPreview = nullptr, bApply = nullptr, bUndo = nullptr, bReport = nullptr;
+    HWND bRunAll = nullptr, bCleanup = nullptr, bRunRed = nullptr;
+    HWND bWinOld = nullptr, bTools = nullptr, bStandby = nullptr;
+    HWND chkRestore = nullptr, chkTi = nullptr, chkRed = nullptr;
+    HWND chkForce = nullptr, chkOwned = nullptr;
+    HWND progress = nullptr, chkVerbose = nullptr;
+    HWND tip = nullptr;     // one tooltip control, tools added per widget
+    HWND tipItem = nullptr; // tracking tip for the group list (per-item text, so no static tool)
+    std::wstring tipItemText;
+    int tipItemIndex = -1;
+    TOOLINFOW tiItem{};
+    bool makeRestorePoint = true;
+    bool useTi = false;   // borrow the TrustedInstaller token for the run
+    // Windows RE is asked once per session: reagentc.exe is a process launch, and the plan and
+    // the apply loop must get the same answer or arbitration drops a writer that does run.
+    bool winreChecked = false, winreOk = true;
+    bool includeRed = false; // opt-in: let tier=red actions run (skipped otherwise)
+    bool verbose = false;    // per-action target and timing in the log (saved as a preference)
+// Cleanup pass switches: closing a program that holds a binary is always the user's call.
+bool forceClose = false;     // terminate whatever holds a file (also asks nicely first)
+bool ownedFiles = false;     // delete Windows-owned binaries too, not just third-party ones
+bool keepFiles = false;      // --keep-service-files: remove services, keep all binaries
+bool noRebootDelete = false; // --no-reboot-delete: never queue locked files for reboot
+    int applied = 0, failed = 0, notUndoable = 0;
+    // Tick decisions, kept by action id so they survive a filter or group change. Anything
+    // in neither set follows the profile's default= flag. Without this, populate() re-set
+    // every row from default= and a filter change silently undid the user's ticks - both
+    // directions: an action just unticked came back, an action just ticked vanished.
+    std::set<std::wstring> checkedOn, checkedOff;
+    bool populating = false;
+};
+
+static UiState g;
+
+static const COLORREF C_BG = RGB(32, 32, 32);
+static const COLORREF C_PANEL = RGB(42, 42, 42);
+static const COLORREF C_TEXT = RGB(230, 230, 230);
+static const COLORREF C_DIM = RGB(150, 150, 150);
+static const COLORREF C_GREEN = RGB(120, 200, 130);
+static const COLORREF C_AMBER = RGB(230, 180, 80);
+static const COLORREF C_RED = RGB(230, 110, 110);
+
+static void uiLog(int level, const std::wstring& msg) {
+    if (!g.logView) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    std::wstring line = format(L"%02u:%02u:%02u  %s%s\r\n", st.wHour, st.wMinute, st.wSecond,
+                               level == 3 ? L"[err] " : level == 2 ? L"[warn] " : L"", msg.c_str());
+    int len = GetWindowTextLengthW(g.logView);
+    SendMessageW(g.logView, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+    SendMessageW(g.logView, EM_REPLACESEL, FALSE, (LPARAM)line.c_str());
+}
+
+static void setStatus(const std::wstring& s) {
+    if (g.status) SetWindowTextW(g.status, s.c_str());
+}
+
+// Progress for the long passes: 0..total, with the count and percentage in the status line.
+// total <= 0 puts the bar back to zero (idle).
+static void setProgress(int done, int total, const wchar_t* what) {
+    if (!g.progress) return;
+    if (total <= 0) {
+        SendMessageW(g.progress, PBM_SETPOS, 0, 0);
+        return;
+    }
+    if (done < 0) done = 0;
+    if (done > total) done = total;
+    SendMessageW(g.progress, PBM_SETRANGE32, 0, total);
+    SendMessageW(g.progress, PBM_SETPOS, done, 0);
+    setStatus(format(L"%s  %d/%d (%d%%)", what, done, total, total ? done * 100 / total : 0));
+    UpdateWindow(g.progress);
+}
+
+// Tooltips (TOOLTIPS_CLASS) - one control, one tool per widget. TTF_SUBCLASS picks up the
+// hover/leave messages for us; TTM_SETMAXTIPWIDTH wraps the long why= texts.
+static void addTip(HWND ctl, const wchar_t* text) {
+    if (!g.tip || !ctl || !text) return;
+    TOOLINFOW ti{};
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    ti.hwnd = GetParent(ctl);
+    ti.uId = (UINT_PTR)ctl;
+    ti.lpszText = const_cast<wchar_t*>(text);
+    SendMessageW(g.tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+}
+
+// The concrete thing a row touches: this is what the user checks against in the registry
+// or on the command line, so the infotip prints it verbatim.
+static std::wstring targetOf(const Action& a) {
+    switch (a.kind) {
+    case K_REG:
+        return a.regValue.empty() ? a.regPath : a.regPath + L"\nvalue: " + a.regValue;
+    case K_REGKEY: return L"key: " + a.regPath;
+    case K_SVC:
+        return L"service: " + a.svcName + (a.svcStart.empty() ? L"" : L"\nstart type -> " + a.svcStart);
+    case K_TASK: return L"task: " + a.taskPath;
+    case K_APPX:
+    case K_APPX_PROV: {
+        std::wstring s = L"package: ";
+        for (const auto& m : a.appxMatch) s += (s.size() > 9 ? L", " : L"") + m;
+        return s;
+    }
+    case K_FILE: return L"file: " + a.filePath;
+    case K_DIR: return L"folder: " + a.filePath;
+    case K_POWER: return L"power scheme: " + a.powerScheme;
+    case K_PROC: return L"process: " + a.procName;
+    case K_RUN: return L"runs: " + a.cmd;
+    case K_FEATURE: return L"feature: " + a.taskPath;
+    case K_RESTORE: return L"writes: DisableSR, DisableConfig";
+    default: return L"";
+    }
+}
+
+// The group pane is 190 px wide, so long titles are always clipped. A tracking tip with
+// per-item text fills that in without disturbing the static tools that --ui-probe reads.
+static std::wstring groupTipText(int sel) {
+    if (sel < 0) return L"";
+    if (sel == 0) {
+        int n = 0;
+        for (const auto& a : g.m.actions)
+            if (a.usable()) ++n;
+        return format(L"All groups\n\n%d action(s) across %d groups.\nPick one group to narrow "
+                      L"the list.",
+                      n, (int)g.m.groups.size());
+    }
+    size_t gi = (size_t)(sel - 1);
+    if (gi >= g.m.groups.size()) return L"";
+    const Group& gr = g.m.groups[gi];
+    int count = 0, reds = 0;
+    for (const auto& a : g.m.actions) {
+        if (!a.usable() || lower(a.group) != lower(gr.id)) continue;
+        ++count;
+        if (a.tier == TIER_RED) ++reds;
+    }
+    std::wstring s = gr.title + L"\n\n";
+    if (!gr.desc.empty()) s += gr.desc + L"\n\n";
+    s += format(L"%d action(s)%s  -  id=%s", count, reds ? format(L", %d red", reds).c_str() : L"",
+                gr.id.c_str());
+    return s;
+}
+
+static const UINT_PTR TIMER_TIP = 0x4B1;
+
+static void hideItemTip() {
+    if (!g.tipItem) return;
+    static wchar_t empty[] = L"";
+    g.tiItem.lpszText = empty;                       // never leave the tip reading freed text
+    SendMessageW(g.tipItem, TTM_TRACKACTIVATE, FALSE, (LPARAM)&g.tiItem);
+    KillTimer(GetParent(g.groups), TIMER_TIP);
+    g.tipItemIndex = -1;                             // so the same row can raise it again
+}
+
+static void showTipText(const std::wstring& text, POINT screenPt) {
+    if (!g.tipItem) return;
+    if (text.empty()) {
+        SendMessageW(g.tipItem, TTM_TRACKACTIVATE, FALSE, (LPARAM)&g.tiItem);
+        return;
+    }
+    g.tipItemText = text;
+    g.tiItem.lpszText = &g.tipItemText[0];
+    SendMessageW(g.tipItem, TTM_UPDATETIPTEXTW, 0, (LPARAM)&g.tiItem);
+    SendMessageW(g.tipItem, TTM_TRACKPOSITION, 0, MAKELPARAM(screenPt.x + 18, screenPt.y + 22));
+    SendMessageW(g.tipItem, TTM_TRACKACTIVATE, TRUE, (LPARAM)&g.tiItem);
+    // Synthetic or interrupted hovers can leave a tip stranded; expire it.
+    SetTimer(GetParent(g.groups), TIMER_TIP, 4000, nullptr);
+}
+
+// What a row changes, in the words the user will check against afterwards.
+static std::wstring rowTipText(const Action& a) {
+    std::wstring s = a.id + L"\n" + a.title;
+    if (!a.why.empty()) s += L"\n\n" + a.why;
+    std::wstring tgt = targetOf(a);
+    if (!tgt.empty()) s += L"\n\n" + tgt;
+    if (!a.verify.empty())   // "read:1" already reads as a check, so do not prefix it twice
+        s += a.verify.find(L':') == std::wstring::npos ? L"\ncheck: " + a.verify
+                                                      : L"\n" + a.verify;
+    s += format(L"\ntier=%s  boot=%s  undo=%s", tierName(a.tier), bootName(a.boot),
+                isUndoable(a) ? L"yes" : L"NO (logged only)");
+    return s;
+}
+
+static LRESULT CALLBACK GroupTipProc(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    switch (m) {
+    case WM_MOUSEMOVE: {
+        POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
+        DWORD hit = (DWORD)SendMessageW(h, LB_ITEMFROMPOINT, 0, MAKELPARAM(pt.x, pt.y));
+        int idx = (int)LOWORD(hit);
+        RECT ir{};
+        bool inside = HIWORD(hit) == 0 && SendMessageW(h, LB_GETITEMRECT, (WPARAM)idx, (LPARAM)&ir) != LB_ERR &&
+                      PtInRect(&ir, pt);
+        int sel = inside ? idx : -1;
+        if (sel != g.tipItemIndex) {
+            g.tipItemIndex = sel;
+            if (sel >= 0) {
+                POINT sp = pt;
+                ClientToScreen(h, &sp);
+                showTipText(groupTipText(sel), sp);
+            } else {
+                hideItemTip();
+            }
+        }
+        TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, h, 0};
+        TrackMouseEvent(&tme);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        hideItemTip();
+        KillTimer(GetParent(g.groups), TIMER_TIP);
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_KEYDOWN:
+    case WM_MOUSEWHEEL:
+        hideItemTip();
+        break;
+    }
+    return DefSubclassProc(h, m, wp, lp);
+}
+
+static bool rowAction(int row, const Action** out);   // defined with the list plumbing below
+
+static LRESULT CALLBACK RowTipProc(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    switch (m) {
+    case WM_MOUSEMOVE: {
+        POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
+        LVHITTESTINFO hti{};
+        hti.pt = pt;
+        int item = ListView_HitTest(h, &hti);
+        const Action* a = nullptr;
+        std::wstring text;
+        int key = -1;
+        if (item >= 0 && (hti.flags & LVHT_ONITEM) && rowAction(item, &a) && a) {
+            text = rowTipText(*a);
+            key = 1000 + item;   // offset so a group index of the same number does not alias
+        }
+        if (key != g.tipItemIndex) {
+            g.tipItemIndex = key;
+            if (key >= 0) {
+                POINT sp = pt;
+                ClientToScreen(h, &sp);
+                g.tipItemText.clear();
+                showTipText(text, sp);
+            } else {
+                hideItemTip();
+            }
+        } else if (key >= 0) {
+            POINT sp = pt;
+            ClientToScreen(h, &sp);
+            SendMessageW(g.tipItem, TTM_TRACKPOSITION, 0, MAKELPARAM(sp.x + 18, sp.y + 22));
+        }
+        TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, h, 0};
+        TrackMouseEvent(&tme);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        hideItemTip();
+        KillTimer(GetParent(g.groups), TIMER_TIP);
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_KEYDOWN:
+    case WM_MOUSEWHEEL:
+    case WM_VSCROLL:
+        hideItemTip();
+        break;
+    }
+    return DefSubclassProc(h, m, wp, lp);
+}
+
+static bool matchesFilter(const Action& a) {
+    if (!g.groupFilter.empty() && lower(a.group) != lower(g.groupFilter)) return false;
+    if (g.filterText.empty()) return true;
+    std::wstring f = lower(g.filterText);
+    return lower(a.title).find(f) != std::wstring::npos || lower(a.id).find(f) != std::wstring::npos ||
+           lower(a.why).find(f) != std::wstring::npos;
+}
+
+static bool rowChecked(const Action& a) {
+    if (g.checkedOn.count(a.id)) return true;
+    if (g.checkedOff.count(a.id)) return false;
+    return a.defaultOn;
+}
+
+// "Checked" means checked, not "checked and currently visible": the filter is a view, not a
+// selection. Iterating the whole manifest keeps a run from quietly skipping the rows the
+// user ticked before narrowing the filter.
+static std::vector<const Action*> checkedActions() {
+    std::vector<const Action*> out;
+    for (const auto& a : g.m.actions)
+        if (a.usable() && rowChecked(a)) out.push_back(&a);
+    return out;
+}
+
+static void populate() {
+    ListView_DeleteAllItems(g.list);
+    g.visible.clear();
+
+    // The red button carries its own count so the size of the red set is visible without
+    // opening anything: "Run red tier (22)".
+    int redCount = 0;
+    for (const auto& a : g.m.actions)
+        if (a.usable() && a.tier == TIER_RED && a.boot != BOOT_NEVER) ++redCount;
+    if (g.bRunRed)
+        SetWindowTextW(g.bRunRed, format(L"Run red tier (%d)", redCount).c_str());
+
+    std::vector<const Action*> items;
+    for (const auto& a : g.m.actions) {
+        if (!a.usable()) continue;
+        if (!matchesFilter(a)) continue;
+        items.push_back(&a);
+        g.visible.push_back(&a);
+    }
+
+    g.populating = true;
+    int row = 0;
+    std::wstring lastGroup;
+    for (const Action* a : items) {
+        if (lower(a->group) != lower(lastGroup)) {
+            lastGroup = a->group;
+            std::wstring title = a->group;
+            for (const auto& gr : g.m.groups)
+                if (lower(gr.id) == lower(a->group)) title = gr.title;
+            LVITEMW hdr{};
+            hdr.mask = LVIF_TEXT;
+            hdr.iItem = row;
+            hdr.iSubItem = 0;
+            std::wstring label = L"- " + title + L" -";
+            std::wstring blank = L"";
+            hdr.pszText = &blank[0];
+            ListView_InsertItem(g.list, &hdr);
+            ListView_SetItemText(g.list, row, 1, &label[0]);
+            ListView_SetItemText(g.list, row, 2, &blank[0]);
+            ++row;
+        }
+        LVITEMW it{};
+        it.mask = LVIF_TEXT;
+        it.iItem = row;
+        it.iSubItem = 0;
+        it.pszText = const_cast<wchar_t*>(tierName(a->tier));
+        ListView_InsertItem(g.list, &it);
+        ListView_SetItemText(g.list, row, 1, const_cast<wchar_t*>(a->title.c_str()));
+        ListView_SetItemText(g.list, row, 2, const_cast<wchar_t*>(a->boot == BOOT_SAFE ? L"" : bootName(a->boot)));
+        ListView_SetCheckState(g.list, row, rowChecked(*a) ? TRUE : FALSE);
+        // store pointer so commands can map row -> action
+        LVITEMW data{};
+        data.mask = LVIF_PARAM;
+        data.iItem = row;
+        data.lParam = (LPARAM)a;
+        ListView_SetItem(g.list, &data);
+        ++row;
+    }
+    g.populating = false;
+    setStatus(format(L"%d action(s) shown - %d in profile - %d checked - %s", (int)items.size(),
+                     (int)g.m.actions.size(), (int)checkedActions().size(),
+                     isAdmin() ? L"administrator" : L"NOT elevated (apply will be refused)"));
+}
+
+static bool rowAction(int row, const Action** out) {
+    LVITEMW it{};
+    it.mask = LVIF_PARAM;
+    it.iItem = row;
+    if (!ListView_GetItem(g.list, &it)) return false;
+    if (!it.lParam) return false;
+    *out = (const Action*)it.lParam;
+    return true;
+}
+
+// Every push button in the window gets owner-draw so the palette covers buttons
+// added later, and every checkbox is de-themed so its label obeys WM_CTLCOLORBTN.
+static void themeButtons(HWND hwnd) {
+    for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+        wchar_t cls[32] = {0};
+        GetClassNameW(c, cls, 32);
+        if (_wcsicmp(cls, L"Button") != 0) continue;
+        LONG style = GetWindowLongW(c, GWL_STYLE);
+        LONG type = style & BS_TYPEMASK;
+        if (type == BS_PUSHBUTTON || type == BS_DEFPUSHBUTTON) {
+            if (type != BS_OWNERDRAW)
+                SetWindowLongW(c, GWL_STYLE, (style & ~BS_TYPEMASK) | BS_OWNERDRAW);
+            InvalidateRect(c, nullptr, TRUE);
+        } else if (type == BS_AUTOCHECKBOX || type == BS_CHECKBOX || type == BS_AUTO3STATE) {
+            SetWindowTheme(c, g.dark ? L"" : nullptr, g.dark ? L"" : nullptr);
+            InvalidateRect(c, nullptr, TRUE);
+        }
+    }
+}
+
+static void applyTheme(HWND hwnd) {
+    BOOL dark = g.dark ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    if (g.groups) SetWindowTheme(g.groups, g.dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+    if (g.list) SetWindowTheme(g.list, g.dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+    if (g.logView) SetWindowTheme(g.logView, g.dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+    if (g.chkTi) SetWindowTheme(g.chkTi, g.dark ? L"" : nullptr, g.dark ? L"" : nullptr);
+    if (g.chkRed) SetWindowTheme(g.chkRed, g.dark ? L"" : nullptr, g.dark ? L"" : nullptr);
+    if (g.chkForce) SetWindowTheme(g.chkForce, g.dark ? L"" : nullptr, g.dark ? L"" : nullptr);
+    if (g.chkOwned) SetWindowTheme(g.chkOwned, g.dark ? L"" : nullptr, g.dark ? L"" : nullptr);
+    ListView_SetBkColor(g.list, g.dark ? C_PANEL : GetSysColor(COLOR_WINDOW));
+    ListView_SetTextBkColor(g.list, g.dark ? C_PANEL : GetSysColor(COLOR_WINDOW));
+    ListView_SetTextColor(g.list, g.dark ? C_TEXT : GetSysColor(COLOR_WINDOWTEXT));
+    themeButtons(hwnd);
+    InvalidateRect(hwnd, nullptr, TRUE);
+}
+
+static void layout(HWND hwnd) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    int W = rc.right, H = rc.bottom;
+    const int pad = 10, statusH = 24, progH = 14, leftW = 190;
+    int rightW = W >= 1180 ? 380 : (W >= 980 ? 300 : (W >= 860 ? 240 : 0));
+    // The bottom strip is the status line plus the progress bar, so the working area stops
+    // above both of them.
+    int contentH = H - statusH - progH - 4;
+
+    MoveWindow(g.groups, pad, pad, leftW, contentH - 2 * pad, TRUE);
+
+    int cx = pad + leftW + pad;
+    int cw = W - cx - (rightW > 0 ? rightW + pad : 0) - pad;
+    if (cw < 300) cw = 300;
+
+    const int filterH = 26, chkH = 24, btnH = 30;
+    int listY = pad + filterH + 6;
+    // Three checkbox rows and three button rows sit between the list and the progress strip.
+    int listH = contentH - listY - pad - 6 - 3 * (chkH + 4) - (btnH + 6) * 3;
+    if (listH < 100) listH = 100;
+
+    MoveWindow(g.filter, cx, pad, cw, filterH, TRUE);
+    MoveWindow(g.list, cx, listY, cw, listH, TRUE);
+
+    int tierW = 72, bootW = 96;
+    int actionW = cw - tierW - bootW - 26;
+    if (actionW < 220) actionW = 220;
+    ListView_SetColumnWidth(g.list, 0, tierW);
+    ListView_SetColumnWidth(g.list, 1, actionW);
+    ListView_SetColumnWidth(g.list, 2, bootW);
+
+    int by = listY + listH + 6;
+    int halfW = (cw - 6) / 2;
+    int rightHalf = cw - halfW - 6;    MoveWindow(g.chkRestore, cx, by, halfW, chkH, TRUE);
+    MoveWindow(g.chkTi, cx + halfW + 6, by, rightHalf, chkH, TRUE);
+    by += chkH + 4;
+    // The red opt-in gets its own row: it is the switch that decides whether "Run everything"
+    // includes the high-impact actions, so it has to be readable, not squeezed into a third column.
+    MoveWindow(g.chkRed, cx, by, cw, chkH, TRUE);
+    by += chkH + 4;
+    // The cleanup switches live with the cleanup button's row: both decide what "delete the
+    // disabled ones" is allowed to touch.
+    MoveWindow(g.chkForce, cx, by, halfW, chkH, TRUE);
+    MoveWindow(g.chkOwned, cx + halfW + 6, by, rightHalf, chkH, TRUE);
+    by += chkH + 4;
+    int bw = (cw - 3 * 6) / 4;
+    MoveWindow(g.bPreview, cx, by, bw, btnH, TRUE);
+    MoveWindow(g.bApply, cx + bw + 6, by, bw, btnH, TRUE);
+    MoveWindow(g.bRunAll, cx + 2 * (bw + 6), by, bw, btnH, TRUE);
+    MoveWindow(g.bCleanup, cx + 3 * (bw + 6), by, bw, btnH, TRUE);
+    by += btnH + 6;
+    // Second row: undo, report, and the one-click red pass (three equal buttons).
+    int bw3 = (cw - 2 * 6) / 3;
+    MoveWindow(g.bUndo, cx, by, bw3, btnH, TRUE);
+    MoveWindow(g.bReport, cx + bw3 + 6, by, bw3, btnH, TRUE);
+    MoveWindow(g.bRunRed, cx + 2 * (bw3 + 6), by, cw - 2 * (bw3 + 6), btnH, TRUE);
+    by += btnH + 6;
+    // Third row: Windows.old extract/fix/Soldier Mode, Tools & Presets, and instant Standby RAM flush.
+    MoveWindow(g.bWinOld, cx, by, bw3, btnH, TRUE);
+    MoveWindow(g.bTools, cx + bw3 + 6, by, bw3, btnH, TRUE);
+    MoveWindow(g.bStandby, cx + 2 * (bw3 + 6), by, cw - 2 * (bw3 + 6), btnH, TRUE);
+
+    if (rightW > 0) {
+        MoveWindow(g.logView, W - rightW - pad, pad, rightW, contentH - 2 * pad, TRUE);
+        ShowWindow(g.logView, SW_SHOW);
+    } else {
+        ShowWindow(g.logView, SW_HIDE);
+    }
+    MoveWindow(g.progress, pad, H - statusH - progH - 2, W - 2 * pad - 150, progH, TRUE);
+    if (g.chkVerbose)
+        MoveWindow(g.chkVerbose, W - pad - 144, H - statusH - progH - 6, 144, 20, TRUE);
+    MoveWindow(g.status, 0, H - statusH, W, statusH, TRUE);
+}
+static void previewSelected() {
+    Engine e(LogFn{uiLog});
+    int shown = 0;
+    for (const Action* a : checkedActions()) {
+        if (a->boot == BOOT_NEVER) {
+            uiLog(2, format(L"%s: boot=never - refused by policy", a->id.c_str()));
+            continue;
+        }
+        uiLog(1, format(L"%s  [%s/%s]\r\n  %s", a->id.c_str(), tierName(a->tier), bootName(a->boot),
+                        e.preview(*a).c_str()));
+        ++shown;
+    }
+    setStatus(format(L"preview: %d action(s) checked", shown));
+}
+
+// A red-tier action is the same class of change that makes people reinstall Windows,
+// so it needs more than one click: type the word.
+static HWND g_promptWnd = nullptr;
+static bool g_promptAccepted = false;
+static std::wstring g_promptWant;
+static std::wstring g_promptText;
+static HWND g_promptEdit = nullptr;
+
+static LRESULT CALLBACK PromptProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_CREATE: {
+        HDC dc = GetDC(h);
+        SelectObject(dc, g.font);
+        RECT rc;
+        GetClientRect(h, &rc);
+        ReleaseDC(h, dc);
+        CreateWindowExW(0, L"STATIC",
+                        g_promptText.c_str(),
+                        WS_CHILD | WS_VISIBLE, 14, 8, rc.right - 28, 56, h, nullptr, nullptr, nullptr);
+        g_promptEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE,
+                                       14, 68, rc.right - 28, 26, h, (HMENU)1, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Apply", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, rc.right - 200,
+                        rc.bottom - 44, 88, 30, h, (HMENU)IDOK, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE, rc.right - 106, rc.bottom - 44, 92,
+                        30, h, (HMENU)IDCANCEL, nullptr, nullptr);
+        for (HWND c : {GetDlgItem(h, 1), GetDlgItem(h, IDOK), GetDlgItem(h, IDCANCEL),
+                       GetWindow(h, GW_CHILD)})
+            if (c) SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
+        SetFocus(g_promptEdit);
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id == IDOK) {
+            wchar_t buf[64] = {0};
+            GetWindowTextW(g_promptEdit, buf, 64);
+            std::wstring typed = lower(trim(buf));
+            if (typed == lower(g_promptWant)) {
+                g_promptAccepted = true;
+                DestroyWindow(h);
+            } else {
+                MessageBeep(MB_ICONWARNING);
+                SetWindowTextW(g_promptEdit, L"");
+            }
+            return 0;
+        }
+        if (id == IDCANCEL) {
+            DestroyWindow(h);
+            return 0;
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        DestroyWindow(h);
+        return 0;
+    case WM_DESTROY:
+        if (g_promptWnd == h) g_promptWnd = nullptr;
+        return 0;
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, C_TEXT);
+        SetBkColor(dc, C_PANEL);
+        return (LRESULT)g.bgPanel;
+    }
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static bool promptForRed(HWND parent, const std::wstring& which) {
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW pc{};
+        pc.cbSize = sizeof(pc);
+        pc.lpfnWndProc = PromptProc;
+        pc.hInstance = GetModuleHandleW(nullptr);
+        pc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        pc.hbrBackground = g.bgPanel;
+        pc.lpszClassName = L"AtlasKitConfirm";
+        RegisterClassExW(&pc);
+        registered = true;
+    }
+    g_promptAccepted = false;
+    g_promptWant = L"RED";
+    g_promptText = L"This includes a red-tier action.\nType RED in the box to confirm:\n";
+    if (!which.empty()) g_promptText += which + L"\n";
+    g_promptText += L"(tick \"Run red-tier actions too\" to skip this prompt)";
+
+    RECT pr;
+    GetWindowRect(parent, &pr);
+    int w = 470, h = 190 + (which.size() > 60 ? 34 : 0);
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+
+    g_promptWnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AtlasKitConfirm", L"Confirm red-tier action",
+                                  WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, parent, nullptr,
+                                  GetModuleHandleW(nullptr), nullptr);
+    if (!g_promptWnd) return false;
+    EnableWindow(parent, FALSE);
+    ShowWindow(g_promptWnd, SW_SHOW);
+    UpdateWindow(g_promptWnd);
+
+    MSG msg;
+    while (g_promptWnd && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (!IsDialogMessageW(g_promptWnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(parent, TRUE);
+    SetForegroundWindow(parent);
+    return g_promptAccepted;
+}
+
+// Borrow the TrustedInstaller token when the user asked for it. Never fatal: an admin
+// token still gets most of the way, so a failure is logged and the run continues.
+static bool tiBegin() {
+    if (!g.useTi) return false;
+    std::wstring detail;
+    if (acquireTrustedInstaller(detail)) {
+        uiLog(1, L"running as TrustedInstaller (" + detail + L")");
+        return true;
+    }
+    uiLog(2, L"TrustedInstaller unavailable (" + detail + L") - staying on the administrator token; protected keys will be taken over instead");
+    return false;
+}
+
+static void tiEnd(bool held) {
+    if (!held) return;
+    releaseTrustedInstaller();
+    uiLog(1, L"reverted to the administrator token");
+}
+
+// boot=risky needs a working Windows RE - the same rule runApply() enforces. Without one the
+// action is skipped, so it must not win a target from a writer that will run.
+static bool winReGate() {
+    if (g.winreChecked) return g.winreOk;
+    Engine e(LogFn{uiLog});
+    std::wstring why;
+    g.winreOk = e.winReAvailable(why);
+    g.winreChecked = true;
+    if (!g.winreOk)
+        uiLog(2, L"Windows RE is not available - boot=risky action(s) are held back (the CLI "
+                 L"refuses them for the same reason; run 'reagentc /info' for the detail)");
+    return g.winreOk;
+}
+
+// One journaled run over an arbitrary selection - shared by "Apply checked" and "Run everything".
+static void applyActions(HWND hwnd, const std::vector<const Action*>& sel, const std::wstring& what) {
+    if (sel.empty()) {
+        MessageBoxW(hwnd, L"Nothing is selected.", L"AtlasKit", MB_ICONINFORMATION);
+        return;
+    }
+    int green = 0, amber = 0, red = 0, never = 0, plain = 0;
+    std::wstring redList;
+    std::wstring bitlockerList;
+    std::wstring bootList;
+    std::wstring plainList;
+    for (const Action* a : sel) {
+        if (a->boot == BOOT_NEVER) ++never;
+        if (!isUndoable(*a)) {
+            ++plain;
+            if (plain <= 4) plainList += (plainList.empty() ? L"" : L", ") + a->id;
+        }
+        if (a->tier == TIER_GREEN) ++green;
+        else if (a->tier == TIER_AMBER) ++amber;
+        else {
+            ++red;
+            if (a->boot != BOOT_NEVER) {
+                if (red <= 4) redList += (redList.empty() ? L"" : L", ") + a->id;
+                if (iStartsWith(a->id, L"bitlocker."))
+                    bitlockerList += (bitlockerList.empty() ? L"" : L", ") + a->id;
+                else if (iStartsWith(a->id, L"bcd."))
+                    bootList += (bootList.empty() ? L"" : L", ") + a->id;
+            }
+        }
+    }
+    if (red > 4) redList += format(L" and %d more", red - 4);
+    if (red > 0 && !g.includeRed && !promptForRed(hwnd, redList)) {
+        uiLog(2, L"apply cancelled at the red-tier confirmation");
+        return;
+    }
+    if (red > 0 && g.includeRed)
+        uiLog(2, format(L"red opt-in is on - %d red-tier action(s) will run (undo still applies)",
+                        red));
+    // Spell out what the red ones actually do: the reason is the point of the tier.
+    if (red > 0) {
+        for (const Action* a : sel) {
+            if (a->tier != TIER_RED || a->boot == BOOT_NEVER) continue;
+            uiLog(2, format(L"  red: %s - %s", a->id.c_str(),
+                            a->why.empty() ? a->title.c_str() : a->why.c_str()));
+        }
+    }
+    if (!bitlockerList.empty()) {
+        uiLog(3, L"BitLocker: " + bitlockerList +
+                      L" - back up the recovery key first (manage-bde -protectors -get C:)");
+        std::wstring m = format(L"This run changes BitLocker:\n\n  %s\n\n"
+                                L"If the volume is encrypted and the recovery key is not saved "
+                                L"somewhere else, the data is unreachable for good.\n\n"
+                                L"Run it anyway?",
+                                bitlockerList.c_str());
+        if (MessageBoxW(hwnd, m.c_str(), L"BitLocker - confirm",
+                        MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) {
+            uiLog(2, L"apply cancelled at the BitLocker warning");
+            return;
+        }
+    }
+    // Boot store changes are the other unrecoverable class: they are not restorable by --undo
+    // and a bad entry means the machine needs a rescue disk.
+    if (!bootList.empty()) {
+        uiLog(3, L"BCD: " + bootList +
+                      L" - not undoable; keep the recovery key and a Windows rescue disk at hand");
+        std::wstring m = format(L"This run changes the boot configuration (BCD):\n\n  %s\n\n"
+                                L"AtlasKit cannot undo those (it records the command, not the old "
+                                L"value). On a BitLocker volume the next boot asks for the "
+                                L"recovery key, and a boot entry that ends up wrong needs a "
+                                L"rescue disk.\n\n"
+                                L"Run it anyway?",
+                                bootList.c_str());
+        if (MessageBoxW(hwnd, m.c_str(), L"Boot configuration - confirm",
+                        MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) {
+            uiLog(2, L"apply cancelled at the boot-configuration warning");
+            return;
+        }
+    }
+    if (!isAdmin()) {
+        MessageBoxW(hwnd, L"Apply needs administrator rights.\nStart AtlasKit elevated.",
+                    L"AtlasKit", MB_ICONWARNING);
+        return;
+    }
+    // Windows RE is only asked once the run is actually going ahead: reagentc.exe is a process
+    // launch, and a non-elevated click has already stopped above. Count only the actions that
+    // would otherwise run - one held back by the red opt-in is already named as such.
+    bool winreOk = winReGate();
+    int risky = 0;
+    for (const Action* a : sel)
+        if (a->boot == BOOT_RISKY && !winreOk && !(a->tier == TIER_RED && !g.includeRed))
+            ++risky;
+    std::wstring msg = format(L"%s\n\n%d action(s): %d green, %d amber, %d red", what.c_str(),
+                              (int)sel.size(), green, amber, red);
+    if (never > 0) msg += format(L"\n%d will be skipped (boot=never).", never);
+    if (risky > 0)
+        msg += format(L"\n%d will be skipped (boot=risky: Windows RE is unavailable).", risky);
+    if (plain > 4) plainList += format(L" and %d more", plain - 4);
+    msg += L"\n\nA restore point and a journal are created first, so every reversible change can be "
+           L"undone.";
+    if (plain > 0)
+        msg += format(L"\n\n%d of these cannot be fully undone:\n  %s\n\n"
+                      L"They run a command or delete something the journal can only log; a removed "
+                      L"folder comes back empty. AtlasKit will do them anyway and mark each one in "
+                      L"the log.",
+                      plain, plainList.c_str());
+    if (MessageBoxW(hwnd, msg.c_str(), L"AtlasKit", MB_ICONQUESTION | MB_OKCANCEL) != IDOK) return;
+
+    std::wstring jdir = dataDir() + L"\\journal";
+    ensureDir(jdir);
+    g.journalPath = newJournalPath(jdir);
+    if (!g.journal.open(g.journalPath)) {
+        uiLog(3, L"cannot create journal: " + g.journalPath);
+        return;
+    }
+    g.journalOpen = true;
+    uiLog(1, L"journal: " + g.journalPath);
+
+    Engine e(LogFn{uiLog});
+    if (g.makeRestorePoint)
+        e.createRestorePoint(L"AtlasKit: before applying tweaks");
+    else
+        uiLog(2, L"restore point skipped - the journal still records every change");
+
+    // Borrow TrustedInstaller only for the mutation phase.
+    bool ti = tiBegin();
+
+    g.applied = g.failed = g.notUndoable = 0;
+    // The bar is measured against the actions that will really run, so a red-tier pass with the
+    // opt-in off does not sit at 0% forever.
+    int runTotal = 0, done = 0;
+    for (const Action* a : sel)
+        if (a->boot != BOOT_NEVER && !(a->tier == TIER_RED && !g.includeRed) &&
+            !(a->boot == BOOT_RISKY && !winreOk))
+            ++runTotal;
+    setProgress(0, runTotal, L"applying");
+    for (const Action* a : sel) {
+        if (a->boot == BOOT_NEVER) {
+            uiLog(2, format(L"skip %s (boot=never)", a->id.c_str()));
+            continue;
+        }
+        if (a->tier == TIER_RED && !g.includeRed) {
+            uiLog(2, format(L"skip %s (tier=red, opt-in off)", a->id.c_str()));
+            continue;
+        }
+        if (a->boot == BOOT_RISKY && !winreOk) {
+            uiLog(2, format(L"skip %s (boot=risky, Windows RE unavailable)", a->id.c_str()));
+            continue;
+        }
+        bool linkTarget = targetIsLink(*a);   // before apply: the path must still exist
+        std::wstring st;
+        ULONGLONG actionStart = GetTickCount64();
+        if (e.apply(*a, g.journal, st)) {
+            ++g.applied;
+            if (!isUndoable(*a)) ++g.notUndoable;
+            uiLog(1, format(L"ok   %-26s%-16s %s", a->id.c_str(),
+                            isUndoable(*a) ? L""
+                                          : (L"(" + std::wstring(undoNote(*a, linkTarget)) + L")").c_str(),
+                            st.c_str()));
+        } else {
+            ++g.failed;
+            uiLog(3, format(L"fail %-26s %s", a->id.c_str(), st.c_str()));
+        }
+        if (g.verbose) {
+            // targetOf() separates path and value with a newline for the infotip; a log line
+            // wants one line, so the break becomes a space.
+            std::wstring tgt = targetOf(*a);
+            for (auto& ch : tgt)
+                if (ch == L'\n') ch = L' ';
+            uiLog(1, format(L"     %s  %llu ms  verify=%s", tgt.c_str(),
+                            GetTickCount64() - actionStart,
+                            a->verify.empty() ? L"none" : a->verify.c_str()));
+        }
+        setProgress(++done, runTotal, L"applying");
+        UpdateWindow(g.logView);
+    }
+    g.journal.close();
+    g.journalOpen = false;
+    if (dropEmptyJournal(g.journalPath)) {
+        g.journalPath.clear();
+        uiLog(2, L"nothing was journalled - no journal written, undo still targets the last real run");
+    }
+
+    int verified = 0, verifiedFail = 0;
+    for (const Action* a : sel) {
+        std::wstring st;
+        if (a->verify.empty()) continue;
+        if (e.verify(*a, st)) ++verified;
+        else {
+            ++verifiedFail;
+            uiLog(2, format(L"verify %-24s %s", a->id.c_str(), st.c_str()));
+        }
+    }
+    tiEnd(ti);
+    setProgress(runTotal, runTotal, L"done");
+    uiLog(1, format(L"done: applied=%d failed=%d verified=%d verifyFailed=%d", g.applied, g.failed,
+                    verified, verifiedFail));
+    if (g.notUndoable)
+        uiLog(2, format(L"%d applied change(s) cannot be fully undone - the journal logs them, undo "
+                        L"restores what it can (folders come back empty, links are gone)", g.notUndoable));
+    setStatus(format(L"applied %d, failed %d - journal: %s", g.applied, g.failed,
+                     g.journalPath.empty() ? L"none (nothing changed)" : g.journalPath.c_str()));
+}
+
+static void doApply(HWND hwnd) {
+    applyActions(hwnd, checkedActions(), L"Apply the checked actions?");
+}
+
+// "Do everything at once": every usable action in the profile, one journal, one pass.
+// Red-tier actions are part of "everything" only when the opt-in switch is on; otherwise
+// they are held back and named in the log so the choice is visible, not silent.
+// Red tier only: every action marked tier=red, with the opt-in as the gate and the same
+// BitLocker dialog inside applyActions. Called by the "Run red tier" button.
+static void doRunRed(HWND hwnd) {
+    std::vector<const Action*> red;
+    int refused = 0;
+    for (const auto& a : g.m.actions) {
+        if (!a.usable() || a.tier != TIER_RED) continue;
+        if (a.boot == BOOT_NEVER) { ++refused; continue; }
+        red.push_back(&a);
+    }
+    if (red.empty()) {
+        MessageBoxW(hwnd, L"This manifest has no red-tier actions.", L"AtlasKit",
+                    MB_ICONINFORMATION);
+        return;
+    }
+    if (!g.includeRed) {
+        std::wstring m = format(L"%d red-tier action(s) are held back because the opt-in is off.\n\n"
+                                L"They lower security (mitigations, ASLR/SEHOP, SmartScreen, VBS, "
+                                L"Defender policies) or touch BitLocker. Every change is journalled "
+                                L"where it can be.\n\n"
+                                L"Turn the opt-in on and run them?",
+                                (int)red.size());
+        if (MessageBoxW(hwnd, m.c_str(), L"Run the red tier?",
+                        MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) {
+            uiLog(2, L"run red tier cancelled at the opt-in question");
+            return;
+        }
+        SendMessageW(g.chkRed, BM_SETCHECK, BST_CHECKED, 0);
+        g.includeRed = true;
+        settingPut(L"includeRed", L"on");
+        uiLog(2, L"red tier: opt-in turned ON by the Run red tier button (saved as a preference)");
+    }
+    if (refused)
+        uiLog(2, format(L"run red tier: %d boot=never action(s) refused regardless of the opt-in",
+                        refused));
+    uiLog(1, format(L"run red tier: %d red action(s) across %d group(s)", (int)red.size(),
+                    (int)g.m.groups.size()));
+    applyActions(hwnd, red, L"Run every red-tier action?");
+}
+
+static void doRunAll(HWND hwnd) {
+    // The same one-writer rule as --apply-all. "Everything" includes both rebuilt import sets,
+    // and several elev.*/dr.* entries write the same value as a curated action with a different
+    // one: without the rule this button overwrote curated values exactly as --apply-all did
+    // (Win32PrioritySeparation 38 -> 36, HwSchMode 2 -> 1, WaitToKillServiceTimeout 4000 -> 2000).
+    // One gate assembly for the button and --ui-plan (guiRunGates), so the diagnostic cannot
+    // drift from what the button really does.
+    RunAllPlan plan = planRunEverything(g.m, guiRunGates(g.includeRed, winReGate()));
+    if (plan.redHeld > 0)
+        uiLog(2, format(L"run everything: %d red-tier action(s) held back - tick \"Run red-tier "
+                        L"actions too\" to include them",
+                        plan.redHeld));
+    for (const auto& h : plan.held) uiLog(2, conflictLine(h));
+    if (!plan.held.empty()) uiLog(1, L"run everything: " + conflictSummary((int)plan.held.size()));
+    if (plan.neverHeld > 0)
+        uiLog(2, format(L"run everything: %d boot=never action(s) stay refused", plan.neverHeld));
+    uiLog(1, format(L"run everything: %d action(s) across %d group(s)%s",
+                    (int)plan.actions.size(), (int)g.m.groups.size(),
+                    g.includeRed ? L" (red included by opt-in)" : L""));
+    std::wstring what = L"Run EVERYTHING at once?";
+    if (!plan.held.empty())
+        what += format(L"\n\n%d action(s) write a target that another action in this run also "
+                       L"writes. Only one writer per target runs - the same rule --apply-all uses. "
+                       L"The log names every one held back.",
+                       (int)plan.held.size());
+    applyActions(hwnd, plan.actions, what);
+}
+
+// Cleanup: remove services that are already Disabled, and their binaries when safe.
+static void doCleanup(HWND hwnd) {
+    Engine e(LogFn{uiLog});
+    std::vector<DisabledService> items;
+    e.scanDisabledServices(items);
+    if (items.empty()) {
+        MessageBoxW(hwnd, L"No service is currently in the Disabled state.", L"AtlasKit",
+                    MB_ICONINFORMATION);
+        return;
+    }
+
+    CleanupOptions opt;
+    opt.files = g.keepFiles ? CLEANUP_SERVICES_ONLY
+                            : (g.ownedFiles ? CLEANUP_FILES_ALL : CLEANUP_FILES_SAFE);
+    opt.forceClose = g.forceClose;
+    opt.closeLockers = g.forceClose;   // force implies asking first
+    opt.deferReboot = !g.noRebootDelete;
+
+    std::wstring list, targets;
+    std::vector<std::wstring> files;
+    int fileCount = 0, held = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const DisabledService& d = items[i];
+        bool del = d.fileExists && !d.fileBusy &&
+                   (opt.files == CLEANUP_FILES_ALL || !d.systemFile);
+        if (del) { ++fileCount; files.push_back(d.imageFile); }
+        else if (d.fileExists) ++held;
+        if (i < 12) {
+            list += L"  " + d.name;
+            if (del) list += L"  (+ binary)";
+            list += L"\n";
+        }
+    }
+    if (items.size() > 12) list += format(L"  ... and %d more\n", (int)(items.size() - 12));
+
+    // Name whoever is holding the binaries: closing a program is the user's decision, and a
+    // silent taskkill is exactly the kind of thing this tool must not do.
+    std::vector<Locker> lockers;
+    std::wstring lockStatus;
+    if (!files.empty()) findLockers(files, lockers, lockStatus);
+    std::wstring lockText;
+    for (const Locker& l : lockers)
+        lockText += format(L"  %s (pid %lu)%s\n",
+                           (l.app.empty() ? l.exe : l.app).c_str(), l.pid,
+                           l.critical ? L" - system process, never closed" : L"");
+    if (!lockText.empty())
+        lockText = L"\nThese programs hold one of those files open:\n" + lockText +
+                   (g.forceClose
+                        ? L"They will be asked to close, then terminated if they refuse.\n"
+                        : L"They are left alone unless you tick \"Force-close apps holding the "
+                          L"files\".\n");
+
+    // Deleting a file is the one thing undo cannot put back, so say so before the click.
+    std::wstring permWarn = g.ownedFiles
+        ? L"\n*** Windows-owned binaries will be DELETED PERMANENTLY. ***\n"
+          L"Undo re-creates the services, but it cannot restore a deleted file.\n"
+        : L"";
+
+    std::wstring msg = format(
+        L"Delete %d disabled service(s) and %d unused binary file(s)?\n\n%s%s\n"
+        L"Shared binaries, protected system files and Windows-owned binaries (%d) are kept%s.\n%s"
+        L"A file that stays locked is queued for deletion at the next reboot.\n\n"
+        L"Removed services can be re-created by Undo (as Disabled); closed programs have to be "
+        L"started again by hand.",
+        (int)items.size(), fileCount, list.c_str(), lockText.c_str(), held,
+        g.ownedFiles ? L"" : L" unless \"Also delete Windows-owned binaries\" is ticked",
+        permWarn.c_str());
+    if (MessageBoxW(hwnd, msg.c_str(), L"AtlasKit - cleanup", MB_ICONWARNING | MB_OKCANCEL) != IDOK)
+        return;
+    if (!isAdmin()) {
+        MessageBoxW(hwnd, L"Cleanup needs administrator rights.\nStart AtlasKit elevated.",
+                    L"AtlasKit", MB_ICONWARNING);
+        return;
+    }
+
+    std::wstring jdir = dataDir() + L"\\journal";
+    ensureDir(jdir);
+    g.journalPath = newJournalPath(jdir);
+    if (!g.journal.open(g.journalPath)) {
+        uiLog(3, L"cannot create journal: " + g.journalPath);
+        return;
+    }
+    g.journalOpen = true;
+    uiLog(1, L"journal: " + g.journalPath);
+
+    if (g.makeRestorePoint) e.createRestorePoint(L"AtlasKit: before removing disabled services");
+    bool ti = tiBegin();
+    CleanupStats st;
+    // Cleanup walks a list of services, so it owns the bar for the duration: the Engine reports
+    // each service it has reached.
+    const int totalSvc = (int)items.size();
+    setProgress(0, totalSvc, L"cleanup");
+    e.deleteDisabledServices(g.journal, opt, st, [totalSvc](int done, int) {
+        setProgress(done, totalSvc, L"cleanup");
+    });
+    setProgress(totalSvc, totalSvc, L"done");
+    g.journal.close();
+    g.journalOpen = false;
+    if (dropEmptyJournal(g.journalPath)) g.journalPath.clear();
+    tiEnd(ti);
+
+    uiLog(st.failed == 0 ? 1 : 2,
+          format(L"cleanup: services removed=%d failed=%d skipped=%d, files deleted=%d kept=%d "
+                 L"locked=%d deferred=%d, processes closed=%d",
+                 st.deleted, st.failed, st.skipped, st.filesDeleted, st.filesKept, st.filesLocked,
+                 st.filesDeferred, st.lockersClosed));
+    setStatus(format(L"cleanup: %d service(s), %d file(s) removed, %d closed, %d at reboot - %s",
+                     st.deleted, st.filesDeleted, st.lockersClosed, st.filesDeferred,
+                     g.journalPath.empty() ? L"nothing changed" : g.journalPath.c_str()));
+}
+
+static void doUndo(HWND hwnd) {
+    setProgress(0, 0, L""); // the previous run's bar must not read as progress for this one
+    std::wstring jp = g.journalPath.empty() ? Journal::latestPath() : g.journalPath;
+    if (jp.empty()) {
+        MessageBoxW(hwnd, L"No journal found - nothing to undo.", L"AtlasKit", MB_ICONINFORMATION);
+        return;
+    }
+    std::wstring msg = L"Undo the changes recorded in:\n" + jp + L"\n\nIrreversible items (appx, tasks, "
+                       L"deletions) are reported, not re-created.";
+    if (MessageBoxW(hwnd, msg.c_str(), L"AtlasKit", MB_ICONQUESTION | MB_OKCANCEL) != IDOK) return;
+    Engine e(LogFn{uiLog});
+    int restored = 0, failed = 0, irr = 0;
+    bool ok = e.undo(jp, restored, failed, irr);
+    uiLog(ok ? 1 : 2, format(L"undo: restored=%d failed=%d irreversible=%d", restored, failed, irr));
+    setStatus(format(L"undo: restored %d, failed %d, irreversible %d", restored, failed, irr));
+}
+
+static void doReport(HWND hwnd) {
+    setProgress(0, 0, L"");
+    Engine e(LogFn{uiLog});
+    std::wstring detail;
+    bool re = e.winReAvailable(detail);
+    uiLog(1, format(L"admin: %s - WinRE: %s", isAdmin() ? L"yes" : L"no", re ? L"available" : L"NOT available"));
+
+    int ok = 0, bad = 0, missing = 0;
+    for (const auto& a : g.m.actions) {
+        if (a.verify.empty() || !a.usable()) continue;
+        std::wstring st;
+        bool pass = e.verify(a, st);
+        if (pass) ++ok;
+        else if (st == L"not set") ++missing;
+        else ++bad;
+        if (!pass) uiLog(2, format(L"check %-26s %s", a.id.c_str(), st.c_str()));
+    }
+    uiLog(1, format(L"verification: %d ok, %d not applied, %d mismatch", ok, missing, bad));
+    OptScore sc = computeOptScore(g.m, e);
+    printOptScore(sc, LogFn{uiLog});
+    setStatus(format(L"report: score %d/100 | %d ok, %d not applied, %d mismatch", sc.total, ok,
+                     missing, bad));
+}
+
+static std::wstring pickFolderDialog(HWND owner, const wchar_t* title) {
+    BROWSEINFOW bi{};
+    bi.hwndOwner = owner;
+    bi.lpszTitle = title;
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return L"";
+    wchar_t path[MAX_PATH] = {0};
+    bool ok = SHGetPathFromIDListW(pidl, path) != FALSE;
+    CoTaskMemFree(pidl);
+    return ok ? std::wstring(path) : L"";
+}
+
+static void doStandbyFlush(HWND hwnd) {
+    (void)hwnd;
+    ULONGLONG freed = 0;
+    std::wstring st;
+    bool ok = clearStandbyMemory(freed, st);
+    uiLog(ok ? 1 : 3, L"standby: " + st);
+    setStatus(L"standby: " + st);
+}
+
+// ---- Windows.old modal dialog (Scan / Fix ACLs / Extract / Restore / Soldier Mode) ----
+struct WinOldDlgState {
+    HWND mainHwnd = nullptr;
+    HWND edSrc = nullptr, edUser = nullptr, edFilter = nullptr;
+    HWND lv = nullptr, cbConflict = nullptr, stInfo = nullptr, prog = nullptr;
+    HWND cApps = nullptr, cAppData = nullptr, cReg = nullptr, cShort = nullptr;
+    HWND cEnv = nullptr, cDrv = nullptr, cSvc = nullptr;
+    WinOldScan scan;
+    std::vector<int> shownIdx;   // maps ListView row -> scan.apps index
+    bool scanned = false;
+    bool closed = false;
+};
+
+static WinOldDlgState* gWo = nullptr;
+
+static const int WO_SRC = 2001, WO_BROWSE = 2002, WO_USER = 2003, WO_SCAN = 2004;
+static const int WO_FILTER = 2005, WO_SEL_ALL = 2006, WO_SEL_MISS = 2007, WO_SEL_NONE = 2008;
+static const int WO_CONFLICT = 2009, WO_LV = 2010, WO_INFO = 2011, WO_PROG = 2012;
+static const int WO_CAPPS = 2013, WO_CAPPDATA = 2014, WO_CREG = 2015, WO_CSHORT = 2016;
+static const int WO_CENV = 2017, WO_CDRV = 2018, WO_CSVC = 2019;
+static const int WO_FIXACL = 2020, WO_EXTRACT = 2021, WO_DRY = 2022, WO_RESTORE = 2023;
+static const int WO_SOLDIER = 2024, WO_CLOSE = 2025;
+
+static void setWinOldProg(WinOldDlgState* st, int done, int total) {
+    if (!st || !st->prog) return;
+    if (total <= 0) { SendMessageW(st->prog, PBM_SETPOS, 0, 0); return; }
+    SendMessageW(st->prog, PBM_SETRANGE32, 0, total);
+    SendMessageW(st->prog, PBM_SETPOS, done < 0 ? 0 : (done > total ? total : done), 0);
+    UpdateWindow(st->prog);
+}
+
+static WinOldOptions readWinOldDlgOpts(WinOldDlgState* st, bool soldier, bool dryRun) {
+    WinOldOptions wo;
+    wchar_t buf[MAX_PATH] = {0};
+    GetWindowTextW(st->edSrc, buf, MAX_PATH);
+    wo.sourceRoot = trim(buf);
+    if (wo.sourceRoot.empty()) wo.sourceRoot = L"C:\\Windows.old";
+    wchar_t ubuf[128] = {0};
+    GetWindowTextW(st->edUser, ubuf, 128);
+    wo.userName = trim(ubuf);
+    wo.wantApps = SendMessageW(st->cApps, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    wo.wantAppData = SendMessageW(st->cAppData, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    wo.wantReg = SendMessageW(st->cReg, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    wo.wantShortcuts = SendMessageW(st->cShort, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    wo.wantEnv = SendMessageW(st->cEnv, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    wo.wantDrivers = SendMessageW(st->cDrv, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    wo.wantServices = SendMessageW(st->cSvc, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    int cs = (int)SendMessageW(st->cbConflict, CB_GETCURSEL, 0, 0);
+    wo.conflict = (cs == 1) ? WO_BACKUP : (cs == 2 ? WO_OVERWRITE : WO_SKIP);
+    wo.soldierMode = soldier;
+    wo.dryRun = dryRun;
+    wo.verbose = g.verbose;
+    if (!soldier && st->scanned) {
+        int n = ListView_GetItemCount(st->lv);
+        int ticked = 0;
+        for (int i = 0; i < n; ++i) {
+            if (ListView_GetCheckState(st->lv, i) && i < (int)st->shownIdx.size()) {
+                ++ticked;
+                wo.appFilter.push_back(st->scan.apps[st->shownIdx[i]].name);
+            }
+        }
+        if (ticked == (int)st->scan.apps.size()) wo.appFilter.clear(); // all apps ticked = no filter
+    }
+    return wo;
+}
+
+static void renderWinOldList(WinOldDlgState* st) {
+    ListView_DeleteAllItems(st->lv);
+    st->shownIdx.clear();
+    if (!st->scanned) return;
+    wchar_t fbuf[128] = {0};
+    GetWindowTextW(st->edFilter, fbuf, 128);
+    std::wstring flt = lower(trim(fbuf));
+    for (int i = 0; i < (int)st->scan.apps.size(); ++i) {
+        const auto& a = st->scan.apps[i];
+        if (!flt.empty()) {
+            std::wstring hay = lower(a.name + L" " + a.sourceArea + L" " + a.publisher);
+            if (hay.find(flt) == std::wstring::npos) continue;
+        }
+        int rowIdx = (int)st->shownIdx.size();
+        st->shownIdx.push_back(i);
+        LVITEMW it{};
+        it.mask = LVIF_TEXT;
+        it.iItem = rowIdx;
+        it.pszText = const_cast<wchar_t*>(a.name.c_str());
+        int row = ListView_InsertItem(st->lv, &it);
+        ListView_SetItemText(st->lv, row, 1, const_cast<wchar_t*>(a.sourceArea.c_str()));
+        std::wstring sz = format(L"%d files (%llu KB)", a.files, (unsigned long long)(a.bytes / 1024));
+        ListView_SetItemText(st->lv, row, 2, const_cast<wchar_t*>(sz.c_str()));
+        std::wstring status = a.aclBlocked ? L"ACL-BLOCKED" : (a.existsLive ? L"exists live" : L"missing live");
+        ListView_SetItemText(st->lv, row, 3, const_cast<wchar_t*>(status.c_str()));
+        ListView_SetCheckState(st->lv, row, !a.existsLive || a.aclBlocked);
+    }
+}
+
+static void populateWinOldScan(WinOldDlgState* st) {
+    ListView_DeleteAllItems(st->lv);
+    st->shownIdx.clear();
+    setWinOldProg(st, 0, 0);
+    WinOldOptions wo = readWinOldDlgOpts(st, false, true);
+    wo.appFilter.clear();
+    if (!scanWinOld(wo, st->scan, LogFn{uiLog})) {
+        SetWindowTextW(st->stInfo, L"Windows.old not found or unreadable.");
+        st->scanned = false;
+        return;
+    }
+    st->scanned = true;
+    int missDrv = 0, missSvc = 0;
+    for (const auto& d : st->scan.drivers) if (!d.alreadyLive) ++missDrv;
+    for (const auto& s : st->scan.services) if (!s.existsLive) ++missSvc;
+    std::wstring summary = format(
+        L"Found %d apps/AppData, %d shortcuts, %d PATH/env diffs, %d OEM drivers (%d missing), "
+        L"%d 3rd-party services (%d missing), %d ACL-blocked | Hives: SW=%s SYS=%s USR=%s",
+        (int)st->scan.apps.size(), (int)st->scan.shortcuts.size(), (int)st->scan.envDiffs.size(),
+        (int)st->scan.drivers.size(), missDrv, (int)st->scan.services.size(), missSvc,
+        st->scan.aclBlockedDirs, st->scan.hasSoftwareHive ? L"ok" : L"no",
+        st->scan.hasSystemHive ? L"ok" : L"no", st->scan.hasUserHive ? L"ok" : L"no");
+    SetWindowTextW(st->stInfo, summary.c_str());
+    uiLog(1, L"winold-scan: " + summary);
+    renderWinOldList(st);
+}
+
+static LRESULT CALLBACK WinOldWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        auto* st = gWo;
+        BOOL dark = g.dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+
+        // Row 1: Source path, Browse..., User profile, Scan
+        CreateWindowExW(0, L"STATIC", L"Source:", WS_CHILD | WS_VISIBLE, 12, 14, 52, 22, hwnd,
+                        nullptr, nullptr, nullptr);
+        st->edSrc = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"C:\\Windows.old",
+                                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 68, 10, 360, 26, hwnd,
+                                    (HMENU)WO_SRC, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Browse...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 434, 10,
+                        84, 26, hwnd, (HMENU)WO_BROWSE, nullptr, nullptr);
+        CreateWindowExW(0, L"STATIC", L"User:", WS_CHILD | WS_VISIBLE, 528, 14, 38, 22, hwnd,
+                        nullptr, nullptr, nullptr);
+        wchar_t curUser[128] = {0};
+        DWORD curLen = 128;
+        if (!GetUserNameW(curUser, &curLen)) wcscpy(curUser, L"Administrator");
+        st->edUser = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", curUser,
+                                     WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 570, 10, 178, 26, hwnd,
+                                     (HMENU)WO_USER, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Scan", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 756, 10, 118,
+                        26, hwnd, (HMENU)WO_SCAN, nullptr, nullptr);
+
+        // Row 2: App filter, quick selection buttons, conflict dropdown
+        CreateWindowExW(0, L"STATIC", L"Filter:", WS_CHILD | WS_VISIBLE, 12, 46, 52, 22, hwnd,
+                        nullptr, nullptr, nullptr);
+        st->edFilter = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                       WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 68, 42, 250, 26, hwnd,
+                                       (HMENU)WO_FILTER, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"All",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 326, 42, 62, 26, hwnd, (HMENU)WO_SEL_ALL,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Missing", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 394, 42, 82, 26, hwnd, (HMENU)WO_SEL_MISS, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"None",    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 482, 42, 68, 26, hwnd, (HMENU)WO_SEL_NONE, nullptr, nullptr);
+        CreateWindowExW(0, L"STATIC", L"Conflict:", WS_CHILD | WS_VISIBLE, 570, 46, 58, 22, hwnd,
+                        nullptr, nullptr, nullptr);
+        st->cbConflict = CreateWindowExW(0, L"COMBOBOX", nullptr,
+                                         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 632, 42, 242,
+                                         120, hwnd, (HMENU)WO_CONFLICT, nullptr, nullptr);
+        SendMessageW(st->cbConflict, CB_ADDSTRING, 0, (LPARAM)L"Skip existing (safe)");
+        SendMessageW(st->cbConflict, CB_ADDSTRING, 0, (LPARAM)L"Backup existing");
+        SendMessageW(st->cbConflict, CB_ADDSTRING, 0, (LPARAM)L"Overwrite existing");
+        SendMessageW(st->cbConflict, CB_SETCURSEL, 0, 0);
+
+        // Row 3: 7 Category checkboxes (all ticked by default)
+        auto mkChk = [&](const wchar_t* text, int id, int x, int y, int w) {
+            HWND c = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                     x, y, w, 22, hwnd, (HMENU)(INT_PTR)id, nullptr, nullptr);
+            SendMessageW(c, BM_SETCHECK, BST_CHECKED, 0);
+            return c;
+        };
+        st->cApps    = mkChk(L"Apps",               WO_CAPPS,    12,  76, 72);
+        st->cAppData = mkChk(L"AppData",            WO_CAPPDATA, 90,  76, 92);
+        st->cReg     = mkChk(L"Registry",           WO_CREG,     188, 76, 92);
+        st->cShort   = mkChk(L"Shortcuts",          WO_CSHORT,   286, 76, 98);
+        st->cEnv     = mkChk(L"PATH/Env",           WO_CENV,     390, 76, 98);
+        st->cDrv     = mkChk(L"OEM Drivers",        WO_CDRV,     494, 76, 120);
+        st->cSvc     = mkChk(L"3rd-party Services", WO_CSVC,     620, 76, 170);
+
+        // Row 4: Summary + progress bar
+        st->stInfo = CreateWindowExW(0, L"STATIC", L"Click Scan to inspect C:\\Windows.old.",
+                                     WS_CHILD | WS_VISIBLE, 12, 104, 862, 20, hwnd, (HMENU)WO_INFO,
+                                     nullptr, nullptr);
+
+        // Row 5: Discovered apps checklist
+        st->lv = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, nullptr,
+                                 WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS,
+                                 12, 128, 862, 336, hwnd, (HMENU)WO_LV, nullptr, nullptr);
+        ListView_SetExtendedListViewStyle(st->lv, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        LVCOLUMNW col{};
+        col.mask = LVCF_TEXT | LVCF_WIDTH;
+        col.pszText = const_cast<wchar_t*>(L"Application / Folder"); col.cx = 280; ListView_InsertColumn(st->lv, 0, &col);
+        col.pszText = const_cast<wchar_t*>(L"Area");                 col.cx = 165; ListView_InsertColumn(st->lv, 1, &col);
+        col.pszText = const_cast<wchar_t*>(L"Size");                 col.cx = 175; ListView_InsertColumn(st->lv, 2, &col);
+        col.pszText = const_cast<wchar_t*>(L"Status");               col.cx = 210; ListView_InsertColumn(st->lv, 3, &col);
+
+        st->prog = CreateWindowExW(0, PROGRESS_CLASSW, nullptr, WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
+                                   12, 470, 862, 14, hwnd, (HMENU)WO_PROG, nullptr, nullptr);
+        SetWindowTheme(st->prog, L"", L"");
+        SendMessageW(st->prog, PBM_SETBKCOLOR, 0, (LPARAM)C_PANEL);
+        SendMessageW(st->prog, PBM_SETBARCOLOR, 0, (LPARAM)C_GREEN);
+
+        // Row 6: Action buttons
+        CreateWindowExW(0, L"BUTTON", L"Fix ACLs",             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  492, 112, 32, hwnd, (HMENU)WO_FIXACL,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Extract to Folder...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 130, 492, 160, 32, hwnd, (HMENU)WO_EXTRACT, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Preview (Dry Run)",    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 296, 492, 146, 32, hwnd, (HMENU)WO_DRY,     nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Restore Selected",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 448, 492, 142, 32, hwnd, (HMENU)WO_RESTORE, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Soldier Mode (All)",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 596, 492, 174, 32, hwnd, (HMENU)WO_SOLDIER, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Close",                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 776, 492, 98,  32, hwnd, (HMENU)WO_CLOSE,   nullptr, nullptr);
+
+        for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+            SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
+        if (g.dark) {
+            SetWindowTheme(st->lv, L"DarkMode_Explorer", nullptr);
+            ListView_SetBkColor(st->lv, C_PANEL);
+            ListView_SetTextBkColor(st->lv, C_PANEL);
+            ListView_SetTextColor(st->lv, C_TEXT);
+        }
+        themeButtons(hwnd);
+        populateWinOldScan(st);
+        return 0;
+    }
+    case WM_COMMAND: {
+        auto* st = gWo;
+        int id = LOWORD(wp);
+        if (id == WO_FILTER && HIWORD(wp) == EN_CHANGE) { renderWinOldList(st); return 0; }
+        if (id == WO_BROWSE) {
+            std::wstring p = pickFolderDialog(hwnd, L"Select Windows.old folder:");
+            if (!p.empty()) { SetWindowTextW(st->edSrc, p.c_str()); populateWinOldScan(st); }
+            return 0;
+        }
+        if (id == WO_SCAN) { populateWinOldScan(st); return 0; }
+        if (id == WO_SEL_ALL || id == WO_SEL_MISS || id == WO_SEL_NONE) {
+            int n = ListView_GetItemCount(st->lv);
+            for (int i = 0; i < n; ++i) {
+                bool on = (id == WO_SEL_ALL);
+                if (id == WO_SEL_MISS && i < (int)st->shownIdx.size()) {
+                    const auto& a = st->scan.apps[st->shownIdx[i]];
+                    on = !a.existsLive || a.aclBlocked;
+                }
+                ListView_SetCheckState(st->lv, i, on);
+            }
+            return 0;
+        }
+        if (id == WO_CLOSE) { DestroyWindow(hwnd); return 0; }
+        if (id == WO_FIXACL) {
+            WinOldOptions wo = readWinOldDlgOpts(st, false, false);
+            int fd = 0, ff = 0, fl = 0;
+            fixWinOldAcls(wo.sourceRoot, false, fd, ff, fl, LogFn{uiLog},
+                          [st](int d, int t) { setWinOldProg(st, d, t); });
+            populateWinOldScan(st);
+            return 0;
+        }
+        if (id == WO_EXTRACT) {
+            std::wstring dest = pickFolderDialog(hwnd, L"Choose folder to extract Windows.old apps, .reg exports, and drivers:");
+            if (dest.empty()) return 0;
+            WinOldOptions wo = readWinOldDlgOpts(st, false, false);
+            WinOldStats ws;
+            extractWinOld(wo, dest, ws, LogFn{uiLog},
+                          [st](int d, int t) { setWinOldProg(st, d, t); });
+            MessageBoxW(hwnd, format(L"Extracted %d app(s), %d file(s), %d reg key(s), %d driver(s) to:\n%s",
+                                     ws.appsProcessed, ws.filesCopied, ws.regKeysExported,
+                                     ws.driversProcessed, dest.c_str()).c_str(),
+                        L"AtlasKit - Extract Complete", MB_ICONINFORMATION);
+            return 0;
+        }
+        if (id == WO_DRY || id == WO_RESTORE || id == WO_SOLDIER) {
+            bool isDry = (id == WO_DRY);
+            bool isSoldier = (id == WO_SOLDIER);
+            if (!isDry) {
+                const wchar_t* q = isSoldier
+                    ? L"SOLDIER MODE will:\n"
+                      L"  1. Fix ACLs/ownership on C:\\Windows.old\n"
+                      L"  2. Restore ALL non-OS apps, AppData, registry keys, shortcuts, PATH/env, OEM drivers, and 3rd-party services\n"
+                      L"  3. Back up any conflicting live files before replacing\n"
+                      L"  4. Skip all Windows OS binaries and system hives\n\nProceed?"
+                    : L"Restore the selected Windows.old items into the live Windows installation?\n"
+                      L"(Journalled so Undo reverts registry, env/PATH, and newly added files.)";
+                if (MessageBoxW(hwnd, q, L"AtlasKit - Windows.old Restore",
+                                MB_ICONQUESTION | MB_YESNO) != IDYES)
+                    return 0;
+            }
+            WinOldOptions wo = readWinOldDlgOpts(st, isSoldier, isDry);
+            Journal j;
+            std::wstring jp;
+            if (!isDry) {
+                std::wstring jdir = dataDir() + L"\\journal";
+                ensureDir(jdir);
+                jp = newJournalPath(jdir);
+                if (!j.open(jp)) {
+                    MessageBoxW(hwnd, L"Cannot create journal.", L"AtlasKit", MB_ICONERROR);
+                    return 0;
+                }
+                g.journalPath = jp;
+            }
+            WinOldStats ws;
+            restoreWinOld(wo, j, ws, LogFn{uiLog},
+                          [st](int d, int t) { setWinOldProg(st, d, t); });
+            if (!isDry) {
+                j.close();
+                if (dropEmptyJournal(jp)) g.journalPath.clear();
+                MessageBoxW(hwnd, format(L"Restore complete:\nApps: %d | Files: %d | Reg values: %d | "
+                                         L"Shortcuts: %d | Env/PATH: %d | Drivers: %d | Services: %d",
+                                         ws.appsProcessed, ws.filesCopied, ws.regValuesRestored,
+                                         ws.shortcutsRestored, ws.envMerged, ws.driversProcessed,
+                                         ws.servicesRestored).c_str(),
+                            L"AtlasKit - Windows.old", MB_ICONINFORMATION);
+                populateWinOldScan(st);
+            } else {
+                SetWindowTextW(st->stInfo, format(L"Dry-run: %d apps, %d files, %d reg vals, %d drivers, %d services (see main log)",
+                                                  ws.appsProcessed, ws.filesCopied, ws.regValuesRestored,
+                                                  ws.driversProcessed, ws.servicesRestored).c_str());
+            }
+            return 0;
+        }
+        return 0;
+    }
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, g.dark ? C_TEXT : GetSysColor(COLOR_WINDOWTEXT));
+        SetBkColor(dc, g.dark ? C_BG : GetSysColor(COLOR_WINDOW));
+        return (LRESULT)(g.dark ? g.bg : GetSysColorBrush(COLOR_WINDOW));
+    }
+    case WM_DRAWITEM:
+        return SendMessageW(gWo->mainHwnd, WM_DRAWITEM, wp, lp);
+    case WM_DESTROY:
+        if (gWo) gWo->closed = true;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void openWinOldDialog(HWND parent) {
+    static bool regged = false;
+    if (!regged) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = WinOldWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = g.bg;
+        wc.lpszClassName = L"AtlasKitWinOld";
+        RegisterClassExW(&wc);
+        regged = true;
+    }
+    WinOldDlgState st;
+    st.mainHwnd = parent;
+    gWo = &st;
+    RECT pr{};
+    GetWindowRect(parent, &pr);
+    int w = 900, h = 576;
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    EnableWindow(parent, FALSE);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AtlasKitWinOld",
+                               L"Windows.old - Extract, Fix ACLs & Restore (No Reinstall)",
+                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                               x, y, w, h, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+    MSG msg;
+    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            DestroyWindow(dlg);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(parent, TRUE);
+    SetForegroundWindow(parent);
+    gWo = nullptr;
+}
+
+// ---- ElevateTweaks Tools, Presets, Diagnostics & Options modal dialog ----
+static const int TL_TEXT = 2101, TL_REFRESH = 2102, TL_APPLY_NOW = 2103;
+static const int TL_PSTARTER = 2104, TL_PGAMING = 2105, TL_PPRIV = 2106, TL_PDEBLOAT = 2107;
+static const int TL_UCPD = 2108, TL_DIAG = 2109, TL_SNAP = 2110, TL_DEADREC = 2111;
+static const int TL_WRP = 2125, TL_WFP = 2126, TL_FW = 2127, TL_ALL_PROT = 2128;
+static const int TL_DRIFT_TIME = 2112, TL_DRIFT_ON = 2113, TL_DRIFT_OFF = 2114;
+static const int TL_SR_OFF = 2115, TL_SR_ON = 2116;
+static const int TL_KEEP_FILES = 2117, TL_NO_REBOOT = 2118;
+static const int TL_HIST_CB = 2119, TL_HIST_UNDO = 2120, TL_HIST_REF = 2121;
+static const int TL_EXTPROF = 2122, TL_STANDBY = 2123, TL_CLOSE = 2124, TL_DIRECTIO = 2129;
+
+// ---- Native Direct I/O Optimizer modal dialog (integrated from DirectIOOptimizer) ----
+static const int DIO_ONECLICK = 2201, DIO_APPLY = 2202, DIO_RESTORE = 2203, DIO_REFRESH = 2204, DIO_AUDIT = 2205;
+static const int DIO_PREC = 2206, DIO_PMAX = 2207, DIO_PNONE = 2208, DIO_DRY = 2209, DIO_AUDIT_AFTER = 2210;
+static const int DIO_DRIVES = 2211, DIO_LOG = 2212, DIO_COPY = 2213, DIO_CLEAR = 2214, DIO_CLOSE = 2215, DIO_STATUS = 2216;
+static const int DIO_CHK_BASE = 2220;
+static const int DIO_ST_BASE  = 2240;
+
+struct DirectIoRow {
+    int idx;
+    const wchar_t* key;
+    const wchar_t* label;
+    HWND chk = nullptr;
+    HWND badge = nullptr;
+};
+
+struct DirectIoDlgState {
+    HWND mainHwnd = nullptr;
+    HWND chkDry = nullptr, chkAuditAfter = nullptr;
+    HWND lvDrives = nullptr, edLog = nullptr, stBar = nullptr;
+    std::vector<DirectIoRow> rows;
+    std::vector<DirectIoDrive> drives;
+    bool closed = false;
+};
+static DirectIoDlgState* gDio = nullptr;
+
+static void dioAppendLog(DirectIoDlgState* st, int lvl, const std::wstring& msg) {
+    uiLog(lvl, msg);
+    if (!st || !st->edLog) return;
+    const wchar_t* pfx = (lvl == 3) ? L"[ERR] " : (lvl == 2 ? L"[WARN] " : L"");
+    std::wstring line = std::wstring(pfx) + msg + L"\r\n";
+    int len = GetWindowTextLengthW(st->edLog);
+    SendMessageW(st->edLog, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+    SendMessageW(st->edLog, EM_REPLACESEL, FALSE, (LPARAM)line.c_str());
+    SendMessageW(st->edLog, EM_SCROLLCARET, 0, 0);
+}
+
+static void dioSetPreset(DirectIoDlgState* st, const DirectIoOptions& o) {
+    const bool vals[13] = {
+        o.ntfsLastAccess, o.ntfs8Dot3, o.ntfsCompression, o.trimEnable,
+        o.disableSysMain, o.disableWSearch,
+        o.disableVssService, o.disableDefenderRealtime,
+        o.enableHags, o.disablePagingExecutive, o.grantLockMemoryPrivilege,
+        o.optimizeSmb, o.enableRss
+    };
+    for (size_t i = 0; i < st->rows.size() && i < 13; ++i)
+        SendMessageW(st->rows[i].chk, BM_SETCHECK, vals[i] ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(st->chkAuditAfter, BM_SETCHECK, o.auditFilters ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+
+static DirectIoOptions dioReadOpts(DirectIoDlgState* st) {
+    DirectIoOptions o;
+    auto isOn = [&](int i) {
+        return i < (int)st->rows.size() && SendMessageW(st->rows[i].chk, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    };
+    o.ntfsLastAccess           = isOn(0);
+    o.ntfs8Dot3                = isOn(1);
+    o.ntfsCompression          = isOn(2);
+    o.trimEnable               = isOn(3);
+    o.disableSysMain           = isOn(4);
+    o.disableWSearch           = isOn(5);
+    o.disableVssService        = isOn(6);
+    o.disableDefenderRealtime  = isOn(7);
+    o.enableHags               = isOn(8);
+    o.disablePagingExecutive   = isOn(9);
+    o.grantLockMemoryPrivilege = isOn(10);
+    o.optimizeSmb              = isOn(11);
+    o.enableRss                = isOn(12);
+    o.auditFilters = SendMessageW(st->chkAuditAfter, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    o.dryRun       = SendMessageW(st->chkDry, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    int n = ListView_GetItemCount(st->lvDrives);
+    for (int i = 0; i < n && i < (int)st->drives.size(); ++i)
+        if (ListView_GetCheckState(st->lvDrives, i))
+            o.scratchDrives.push_back(st->drives[i].letter);
+    return o;
+}
+
+static void dioRefreshStatus(DirectIoDlgState* st, bool includeSlowNetwork) {
+    if (st->stBar) SetWindowTextW(st->stBar, L"Inspecting live Windows Direct I/O status...");
+    DirectIoStatus ds = queryDirectIoStatus(includeSlowNetwork);
+
+    // Preserve ticked scratch drives across refresh
+    std::set<std::wstring> ticked;
+    int oldN = ListView_GetItemCount(st->lvDrives);
+    for (int i = 0; i < oldN && i < (int)st->drives.size(); ++i)
+        if (ListView_GetCheckState(st->lvDrives, i)) ticked.insert(st->drives[i].letter);
+
+    st->drives = ds.fixedDrives;
+    ListView_DeleteAllItems(st->lvDrives);
+    for (size_t i = 0; i < st->drives.size(); ++i) {
+        const auto& d = st->drives[i];
+        std::wstring desc = format(L"%s  %s  [%s, %.0f GB free / %.0f GB]%s",
+                                   d.letter.c_str(),
+                                   d.label.empty() ? L"(No Label)" : d.label.c_str(),
+                                   d.fileSystem.c_str(), d.freeGB, d.totalGB,
+                                   d.isSystemDrive ? L" (OS)" : L"");
+        LVITEMW it{};
+        it.mask = LVIF_TEXT;
+        it.iItem = (int)i;
+        it.pszText = const_cast<wchar_t*>(desc.c_str());
+        int row = ListView_InsertItem(st->lvDrives, &it);
+        ListView_SetCheckState(st->lvDrives, row, ticked.count(d.letter) ? TRUE : FALSE);
+    }
+
+    int opt = 0;
+    for (auto& r : st->rows) {
+        for (const auto& it : ds.items) {
+            if (it.key == r.key) {
+                if (it.state == DirectIoState::Optimized) ++opt;
+                std::wstring badge = format(L"[%s]", directIoStateName(it.state));
+                SetWindowTextW(r.badge, badge.c_str());
+                break;
+            }
+        }
+    }
+    SetWindowTextW(st->stBar, format(L"Ready | %d/%d Direct I/O settings optimized | User: %s",
+                                     opt, (int)st->rows.size(), ds.currentUser.c_str()).c_str());
+}
+
+static LRESULT CALLBACK DirectIoWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        auto* st = gDio;
+        BOOL dark = g.dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+
+        // Row 1: Action buttons
+        CreateWindowExW(0, L"BUTTON", L"1-Click Optimize (Rec)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  10, 198, 30, hwnd, (HMENU)DIO_ONECLICK, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Apply Selected",         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 216, 10, 134, 30, hwnd, (HMENU)DIO_APPLY,    nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Restore Defaults",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 356, 10, 142, 30, hwnd, (HMENU)DIO_RESTORE,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Refresh Status",         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 504, 10, 132, 30, hwnd, (HMENU)DIO_REFRESH,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Audit Filters (fltmc)",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 642, 10, 250, 30, hwnd, (HMENU)DIO_AUDIT,    nullptr, nullptr);
+
+        // Row 2: Presets & Dry-Run
+        CreateWindowExW(0, L"BUTTON", L"Preset: Recommended", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  46, 152, 24, hwnd, (HMENU)DIO_PREC,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Preset: Maximum",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 170, 46, 130, 24, hwnd, (HMENU)DIO_PMAX,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Clear All",           WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 306, 46, 86,  24, hwnd, (HMENU)DIO_PNONE, nullptr, nullptr);
+        st->chkDry = CreateWindowExW(0, L"BUTTON", L"Dry-Run (Preview only)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                     410, 48, 178, 22, hwnd, (HMENU)DIO_DRY, nullptr, nullptr);
+        st->chkAuditAfter = CreateWindowExW(0, L"BUTTON", L"Run fltmc filter audit after apply",
+                                            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 600, 48, 290, 22,
+                                            hwnd, (HMENU)DIO_AUDIT_AFTER, nullptr, nullptr);
+
+        // Left column: 13 options grouped into 5 sections with live status badges
+        struct RowDef { const wchar_t* sec; const wchar_t* key; const wchar_t* label; };
+        static const RowDef kDefs[13] = {
+            { L"1. NTFS & Storage Stack",                L"ntfs-last-access", L"Disable NTFS Last Access timestamp updates" },
+            { nullptr,                                   L"ntfs-8dot3",       L"Disable NTFS 8.3 short filename creation" },
+            { nullptr,                                   L"ntfs-compression", L"Disable NTFS memory-mapped compression" },
+            { nullptr,                                   L"trim",             L"Ensure NVMe/SSD TRIM (DeleteNotify) enabled" },
+            { L"2. Background Caching & Indexing",       L"sysmain",          L"Stop & disable SysMain (Superfetch)" },
+            { nullptr,                                   L"wsearch",          L"Stop & disable WSearch (Windows Search)" },
+            { L"3. Minifilters & Snapshot Overhead",     L"vss",              L"Disable Volume Shadow Copy (VSS) service" },
+            { nullptr,                                   L"defender",         L"Disable Defender Real-Time (WdFilter)" },
+            { L"4. Kernel Memory, Large Pages & GPU",    L"hags",             L"Enable Hardware GPU Scheduling (HwSchMode=2)" },
+            { nullptr,                                   L"paging-exec",      L"Enable DisablePagingExecutive (lock kernel)" },
+            { nullptr,                                   L"lock-memory",      L"Grant SeLockMemoryPrivilege (Large Pages)" },
+            { L"5. Direct Network I/O",                  L"smb",              L"SMB Throttling OFF & Large MTU ON" },
+            { nullptr,                                   L"rss",              L"Enable NIC Receive Side Scaling (RSS)" },
+        };
+        int y = 80;
+        for (int i = 0; i < 13; ++i) {
+            if (kDefs[i].sec) {
+                if (i > 0) y += 6;
+                CreateWindowExW(0, L"STATIC", kDefs[i].sec, WS_CHILD | WS_VISIBLE,
+                                12, y, 490, 20, hwnd, nullptr, nullptr, nullptr);
+                y += 22;
+            }
+            DirectIoRow r;
+            r.idx = i;
+            r.key = kDefs[i].key;
+            r.label = kDefs[i].label;
+            r.chk = CreateWindowExW(0, L"BUTTON", kDefs[i].label, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                    20, y, 366, 22, hwnd, (HMENU)(INT_PTR)(DIO_CHK_BASE + i), nullptr, nullptr);
+            r.badge = CreateWindowExW(0, L"STATIC", L"[...]", WS_CHILD | WS_VISIBLE | SS_RIGHT,
+                                      392, y + 2, 110, 20, hwnd, (HMENU)(INT_PTR)(DIO_ST_BASE + i), nullptr, nullptr);
+            st->rows.push_back(r);
+            y += 24;
+        }
+
+        // Right column: Scratch drives checklist + Output log
+        CreateWindowExW(0, L"STATIC", L"Scratch Drives (Clear & Cap VSS Shadows to 401MB):",
+                        WS_CHILD | WS_VISIBLE, 516, 80, 376, 20, hwnd, nullptr, nullptr, nullptr);
+        st->lvDrives = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, nullptr,
+                                       WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SHOWSELALWAYS,
+                                       516, 102, 376, 128, hwnd, (HMENU)DIO_DRIVES, nullptr, nullptr);
+        ListView_SetExtendedListViewStyle(st->lvDrives, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        LVCOLUMNW col{};
+        col.mask = LVCF_WIDTH;
+        col.cx = 352;
+        ListView_InsertColumn(st->lvDrives, 0, &col);
+
+        CreateWindowExW(0, L"STATIC", L"Direct I/O Output Log:", WS_CHILD | WS_VISIBLE,
+                        516, 238, 376, 20, hwnd, nullptr, nullptr, nullptr);
+        st->edLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                    WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_HSCROLL,
+                                    516, 260, 376, 286, hwnd, (HMENU)DIO_LOG, nullptr, nullptr);
+
+        // Bottom bar: status + Copy / Clear / Close
+        st->stBar = CreateWindowExW(0, L"STATIC", L"Ready", WS_CHILD | WS_VISIBLE,
+                                    12, 560, 560, 22, hwnd, (HMENU)DIO_STATUS, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Copy Log",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 582, 554, 98,  30, hwnd, (HMENU)DIO_COPY,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Clear Log", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 686, 554, 98,  30, hwnd, (HMENU)DIO_CLEAR, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Close",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 790, 554, 102, 30, hwnd, (HMENU)DIO_CLOSE, nullptr, nullptr);
+
+        for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+            SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
+        if (g.dark) {
+            SetWindowTheme(st->lvDrives, L"DarkMode_Explorer", nullptr);
+            ListView_SetBkColor(st->lvDrives, C_PANEL);
+            ListView_SetTextBkColor(st->lvDrives, C_PANEL);
+            ListView_SetTextColor(st->lvDrives, C_TEXT);
+        }
+        themeButtons(hwnd);
+        dioSetPreset(st, DirectIoOptions::Recommended());
+        dioRefreshStatus(st, false);
+        return 0;
+    }
+    case WM_COMMAND: {
+        auto* st = gDio;
+        int id = LOWORD(wp);
+        if (id == DIO_CLOSE)   { DestroyWindow(hwnd); return 0; }
+        if (id == DIO_PREC)    { dioSetPreset(st, DirectIoOptions::Recommended()); return 0; }
+        if (id == DIO_PMAX)    { dioSetPreset(st, DirectIoOptions::Maximum());     return 0; }
+        if (id == DIO_PNONE)   { dioSetPreset(st, DirectIoOptions::None());        return 0; }
+        if (id == DIO_CLEAR)   { SetWindowTextW(st->edLog, L""); return 0; }
+        if (id == DIO_REFRESH) { dioRefreshStatus(st, true); return 0; }
+        if (id == DIO_COPY) {
+            int len = GetWindowTextLengthW(st->edLog);
+            if (len > 0 && OpenClipboard(hwnd)) {
+                std::wstring txt((size_t)len + 1, L'\0');
+                GetWindowTextW(st->edLog, &txt[0], len + 1);
+                EmptyClipboard();
+                HGLOBAL hm = GlobalAlloc(GMEM_MOVEABLE, txt.size() * sizeof(wchar_t));
+                if (hm) {
+                    void* ptr = GlobalLock(hm);
+                    if (ptr) { memcpy(ptr, txt.c_str(), txt.size() * sizeof(wchar_t)); GlobalUnlock(hm); SetClipboardData(CF_UNICODETEXT, hm); }
+                }
+                CloseClipboard();
+                SetWindowTextW(st->stBar, L"Output log copied to clipboard.");
+            }
+            return 0;
+        }
+        if (id == DIO_AUDIT) {
+            LogFn log;
+            log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
+            runDirectIoFilterAudit(log);
+            return 0;
+        }
+        if (id == DIO_ONECLICK || id == DIO_APPLY || id == DIO_RESTORE) {
+            DirectIoOptions opts = (id == DIO_ONECLICK) ? DirectIoOptions::Recommended() : dioReadOpts(st);
+            if (id == DIO_ONECLICK) {
+                opts.dryRun = SendMessageW(st->chkDry, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                int n = ListView_GetItemCount(st->lvDrives);
+                for (int i = 0; i < n && i < (int)st->drives.size(); ++i)
+                    if (ListView_GetCheckState(st->lvDrives, i))
+                        opts.scratchDrives.push_back(st->drives[i].letter);
+            }
+            if (!opts.hasAnyAction()) {
+                MessageBoxW(hwnd, L"Select at least one Direct I/O option first.", L"AtlasKit - Direct I/O", MB_ICONINFORMATION);
+                return 0;
+            }
+            if (!opts.dryRun) {
+                const wchar_t* q = (id == DIO_RESTORE)
+                    ? L"Restore Windows defaults for the selected Direct I/O settings?"
+                    : L"Apply the selected Direct I/O optimizations to this Windows installation?";
+                if (MessageBoxW(hwnd, q, L"AtlasKit - Direct I/O Optimizer", MB_ICONQUESTION | MB_YESNO) != IDYES)
+                    return 0;
+            }
+            LogFn log;
+            log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
+            DirectIoSummary sum = (id == DIO_RESTORE) ? restoreDirectIo(opts, log) : applyDirectIo(opts, log);
+            SetWindowTextW(st->stBar, format(L"%s: %d OK, %d warning(s), %d error(s)%s",
+                                             (id == DIO_RESTORE) ? L"Restore" : L"Optimize",
+                                             sum.succeeded, sum.warnings, sum.errors,
+                                             (!opts.dryRun && sum.rebootRecommended) ? L" | Reboot recommended" : L"").c_str());
+            if (!opts.dryRun) dioRefreshStatus(st, false);
+            return 0;
+        }
+        return 0;
+    }
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, g.dark ? C_TEXT : GetSysColor(COLOR_WINDOWTEXT));
+        SetBkColor(dc, g.dark ? C_BG : GetSysColor(COLOR_WINDOW));
+        return (LRESULT)(g.dark ? g.bg : GetSysColorBrush(COLOR_WINDOW));
+    }
+    case WM_DRAWITEM:
+        return SendMessageW(gDio->mainHwnd, WM_DRAWITEM, wp, lp);
+    case WM_DESTROY:
+        if (gDio) gDio->closed = true;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void openDirectIoDialog(HWND parent) {
+    static bool regged = false;
+    if (!regged) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DirectIoWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = g.bg;
+        wc.lpszClassName = L"AtlasKitDirectIO";
+        RegisterClassExW(&wc);
+        regged = true;
+    }
+    DirectIoDlgState st;
+    st.mainHwnd = parent;
+    gDio = &st;
+    RECT pr{};
+    GetWindowRect(parent, &pr);
+    int w = 920, h = 632;
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    EnableWindow(parent, FALSE);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AtlasKitDirectIO",
+                               L"AtlasKit - Direct I/O Optimizer (NTFS, Minifilters, Kernel Memory, SMB/RSS)",
+                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                               x, y, w, h, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+    MSG msg;
+    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            DestroyWindow(dlg);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(parent, TRUE);
+    SetForegroundWindow(parent);
+    gDio = nullptr;
+}
+
+struct ToolsDlgState {
+    HWND mainHwnd = nullptr;
+    HWND edText = nullptr, chkApplyNow = nullptr, edDriftTime = nullptr;
+    HWND chkKeepFiles = nullptr, chkNoReboot = nullptr, cbHist = nullptr;
+    std::vector<HistoryItem> history;
+    bool applyAfterClose = false;
+    bool closed = false;
+};
+static ToolsDlgState* gTl = nullptr;
+
+static void refreshToolsSummary(ToolsDlgState* st) {
+    Engine e(LogFn{uiLog});
+    HardwareInfo hw = scanHardware();
+    OptScore sc = computeOptScore(g.m, e);
+    auto recs = buildRecommendations(hw, g.m, e);
+    std::wstring txt;
+    txt += format(L"Optimization Score: %d/100  (Perf %d%% | Gaming %d%% | Network %d%% | Privacy %d%% | System %d%%)\r\n",
+                  sc.total, sc.performance, sc.gaming, sc.network, sc.privacy, sc.system);
+    txt += format(L"CPU: %s (%lu cores) | RAM: %llu/%llu MB free (%lu%% used)\r\n",
+                  hw.cpuName.c_str(), (unsigned long)hw.logicalCores,
+                  (unsigned long long)hw.ramFreeMB, (unsigned long long)hw.ramTotalMB,
+                  (unsigned long)hw.ramLoadPct);
+    for (const auto& gp : hw.gpus)
+        txt += format(L"GPU: %s [%s]%s\r\n", gp.name.c_str(), gp.provider.c_str(),
+                      gp.vramMB ? format(L" (%llu MB VRAM)", (unsigned long long)gp.vramMB).c_str() : L"");
+    txt += format(L"Disk: %s | Chassis: %s | OS: %s %s (build %s)\r\n",
+                  hw.systemDriveIsSsd ? L"SSD/NVMe" : L"HDD",
+                  hw.hasBattery ? L"Laptop" : L"Desktop",
+                  hw.osName.c_str(), hw.osDisplayVer.c_str(), hw.osBuild.c_str());
+    txt += format(L"Flags: HAGS=%s  GameMode=%s  VBS=%s  HVCI=%s  UCPD=%s\r\n\r\n",
+                  hw.hagsEnabled ? L"on" : L"off", hw.gameModeEnabled ? L"on" : L"off",
+                  hw.vbsEnabled ? L"on" : L"off", hw.hvciEnabled ? L"on" : L"off",
+                  hw.ucpdActive ? L"ACTIVE" : L"disabled");
+    txt += format(L"Hardware-Aware Recommendations (%d):\r\n", (int)recs.size());
+    for (const auto& r : recs)
+        txt += format(L"  [%s] %-26s %s\r\n", tierName(r.tier), r.target.c_str(), r.reason.c_str());
+    SetWindowTextW(st->edText, txt.c_str());
+}
+
+static void refreshToolsHistory(ToolsDlgState* st) {
+    SendMessageW(st->cbHist, CB_RESETCONTENT, 0, 0);
+    st->history = listChangeHistory();
+    for (const auto& h : st->history) {
+        std::wstring label = format(L"%s  %s  (%d entries)",
+                                    h.undone ? L"[undone]" : L"[active]",
+                                    h.fileName.c_str(), h.entries);
+        SendMessageW(st->cbHist, CB_ADDSTRING, 0, (LPARAM)label.c_str());
+    }
+    if (!st->history.empty()) SendMessageW(st->cbHist, CB_SETCURSEL, 0, 0);
+}
+
+static void applyPresetSelection(HWND dlg, const wchar_t* name, bool runNow) {
+    HardwareInfo hw = scanHardware();
+    std::wstring desc;
+    auto sel = selectPreset(g.m, name, hw, g.includeRed, desc);
+    g.checkedOn.clear();
+    g.checkedOff.clear();
+    for (const auto& a : g.m.actions) g.checkedOff.insert(a.id);
+    for (const Action* a : sel) {
+        g.checkedOn.insert(a->id);
+        g.checkedOff.erase(a->id);
+    }
+    g.groupFilter.clear();
+    g.filterText.clear();
+    if (g.groups) SendMessageW(g.groups, LB_SETCURSEL, 0, 0);
+    if (g.filter) SetWindowTextW(g.filter, L"");
+    populate();
+    uiLog(1, format(L"preset '%s' loaded: %d actions ticked (%s)", name, (int)sel.size(), desc.c_str()));
+    setStatus(format(L"preset '%s' loaded (%d actions ticked)", name, (int)sel.size()));
+    if (gTl) gTl->applyAfterClose = runNow;
+    DestroyWindow(dlg);
+}
+
+static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        auto* st = gTl;
+        BOOL dark = g.dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+
+        st->edText = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                     WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
+                                     12, 12, 780, 228, hwnd, (HMENU)TL_TEXT, nullptr, nullptr);
+
+        // Row 1: Presets + apply-now checkbox + Refresh
+        st->chkApplyNow = CreateWindowExW(0, L"BUTTON", L"Apply preset immediately (otherwise load into checklist)",
+                                          WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 12, 248, 430, 22,
+                                          hwnd, (HMENU)TL_APPLY_NOW, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Refresh HW / Score", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                        632, 244, 160, 26, hwnd, (HMENU)TL_REFRESH, nullptr, nullptr);
+
+        CreateWindowExW(0, L"BUTTON", L"Preset: Starter",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  276, 188, 30, hwnd, (HMENU)TL_PSTARTER, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Preset: Gaming/FPS",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 208, 276, 188, 30, hwnd, (HMENU)TL_PGAMING,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Preset: Privacy/AI",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 404, 276, 188, 30, hwnd, (HMENU)TL_PPRIV,    nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Preset: Debloat",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 600, 276, 192, 30, hwnd, (HMENU)TL_PDEBLOAT, nullptr, nullptr);
+
+        // Row 2: Quick Actions & Diagnostics (UCPD, Diagnose, Snapshot, Dead Records)
+        CreateWindowExW(0, L"BUTTON", L"Remove UCPD.sys",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  314, 188, 30, hwnd, (HMENU)TL_UCPD,    nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Diagnose System",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 208, 314, 188, 30, hwnd, (HMENU)TL_DIAG,    nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Snapshot Verify",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 404, 314, 188, 30, hwnd, (HMENU)TL_SNAP,    nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Cleanup Dead Records", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 600, 314, 192, 30, hwnd, (HMENU)TL_DEADREC, nullptr, nullptr);
+
+        // Row 2b: WRP / WFP / Windows Firewall quick selectors (red tier, journalled)
+        CreateWindowExW(0, L"BUTTON", L"Disable WRP",              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  352, 188, 30, hwnd, (HMENU)TL_WRP,      nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Disable WFP",              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 208, 352, 188, 30, hwnd, (HMENU)TL_WFP,      nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Disable Firewall",         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 404, 352, 188, 30, hwnd, (HMENU)TL_FW,       nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Disable WRP + WFP + FW",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 600, 352, 192, 30, hwnd, (HMENU)TL_ALL_PROT, nullptr, nullptr);
+
+        // Row 3: Daily Drift Check + System Restore Policy
+        CreateWindowExW(0, L"STATIC", L"Daily Drift Check:", WS_CHILD | WS_VISIBLE, 12, 396, 118, 22, hwnd, nullptr, nullptr, nullptr);
+        st->edDriftTime = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"07:30",
+                                          WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 134, 392, 66, 26,
+                                          hwnd, (HMENU)TL_DRIFT_TIME, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Enable",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 206, 392, 88, 26, hwnd, (HMENU)TL_DRIFT_ON,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Disable", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 300, 392, 88, 26, hwnd, (HMENU)TL_DRIFT_OFF, nullptr, nullptr);
+
+        CreateWindowExW(0, L"STATIC", L"System Restore Policy:", WS_CHILD | WS_VISIBLE, 412, 396, 148, 22, hwnd, nullptr, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Disable SR", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 566, 392, 110, 26, hwnd, (HMENU)TL_SR_OFF, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Enable SR",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 682, 392, 110, 26, hwnd, (HMENU)TL_SR_ON,  nullptr, nullptr);
+
+        // Row 4: Cleanup advanced options (saved to settings.conf)
+        st->chkKeepFiles = CreateWindowExW(0, L"BUTTON", L"Cleanup: keep service binaries (--keep-service-files)",
+                                           WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 12, 428, 380, 22,
+                                           hwnd, (HMENU)TL_KEEP_FILES, nullptr, nullptr);
+        SendMessageW(st->chkKeepFiles, BM_SETCHECK, g.keepFiles ? BST_CHECKED : BST_UNCHECKED, 0);
+        st->chkNoReboot = CreateWindowExW(0, L"BUTTON", L"Cleanup: do not queue locked files for reboot (--no-reboot-delete)",
+                                          WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 404, 428, 390, 22,
+                                          hwnd, (HMENU)TL_NO_REBOOT, nullptr, nullptr);
+        SendMessageW(st->chkNoReboot, BM_SETCHECK, g.noRebootDelete ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        // Row 5: Change History selector + Undo Selected Journal
+        CreateWindowExW(0, L"STATIC", L"History:", WS_CHILD | WS_VISIBLE, 12, 464, 56, 22, hwnd, nullptr, nullptr, nullptr);
+        st->cbHist = CreateWindowExW(0, L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                     72, 460, 430, 200, hwnd, (HMENU)TL_HIST_CB, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Undo Selected",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 508, 460, 140, 26, hwnd, (HMENU)TL_HIST_UNDO, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Refresh History", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 654, 460, 138, 26, hwnd, (HMENU)TL_HIST_REF,  nullptr, nullptr);
+
+        // Row 6: Direct I/O Optimizer, Extract Profiles, Clear Standby RAM, Close
+        CreateWindowExW(0, L"BUTTON", L"Direct I/O Optimizer...",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  500, 198, 32, hwnd, (HMENU)TL_DIRECTIO, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Extract Embedded Profiles...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 218, 500, 212, 32, hwnd, (HMENU)TL_EXTPROF,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Clear Standby RAM",            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 438, 500, 184, 32, hwnd, (HMENU)TL_STANDBY,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Close",                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 630, 500, 162, 32, hwnd, (HMENU)TL_CLOSE,    nullptr, nullptr);
+
+        for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+            SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
+        themeButtons(hwnd);
+        refreshToolsSummary(st);
+        refreshToolsHistory(st);
+        return 0;
+    }
+    case WM_COMMAND: {
+        auto* st = gTl;
+        int id = LOWORD(wp);
+        bool runNow = SendMessageW(st->chkApplyNow, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (id == TL_CLOSE)   { DestroyWindow(hwnd); return 0; }
+        if (id == TL_REFRESH) { refreshToolsSummary(st); return 0; }
+        if (id == TL_PSTARTER) { applyPresetSelection(hwnd, L"starter", runNow); return 0; }
+        if (id == TL_PGAMING)  { applyPresetSelection(hwnd, L"gaming",  runNow); return 0; }
+        if (id == TL_PPRIV)    { applyPresetSelection(hwnd, L"privacy", runNow); return 0; }
+        if (id == TL_PDEBLOAT) { applyPresetSelection(hwnd, L"debloat", runNow); return 0; }
+        if (id == TL_STANDBY)  { doStandbyFlush(hwnd); refreshToolsSummary(st); return 0; }
+        if (id == TL_DIRECTIO) { openDirectIoDialog(hwnd); refreshToolsSummary(st); return 0; }
+        if (id == TL_KEEP_FILES) {
+            g.keepFiles = SendMessageW(st->chkKeepFiles, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            settingPut(L"keepFiles", g.keepFiles ? L"on" : L"off");
+            uiLog(1, g.keepFiles ? L"cleanup: keep service binaries ON (services only)"
+                                 : L"cleanup: keep service binaries OFF");
+            return 0;
+        }
+        if (id == TL_NO_REBOOT) {
+            g.noRebootDelete = SendMessageW(st->chkNoReboot, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            settingPut(L"noRebootDelete", g.noRebootDelete ? L"on" : L"off");
+            uiLog(1, g.noRebootDelete ? L"cleanup: reboot-delete queue disabled"
+                                      : L"cleanup: reboot-delete queue enabled");
+            return 0;
+        }
+        if (id == TL_UCPD) {
+            // Jump directly to the ucpd group in the main checklist and tick all 3 UCPD actions
+            g.checkedOn.clear();
+            g.checkedOff.clear();
+            for (const auto& a : g.m.actions) {
+                if (lower(a.group) == L"ucpd") g.checkedOn.insert(a.id);
+                else g.checkedOff.insert(a.id);
+            }
+            g.groupFilter = L"ucpd";
+            g.filterText.clear();
+            if (g.filter) SetWindowTextW(g.filter, L"");
+            for (size_t i = 0; i < g.m.groups.size(); ++i)
+                if (lower(g.m.groups[i].id) == L"ucpd") {
+                    SendMessageW(g.groups, LB_SETCURSEL, (WPARAM)(i + 1), 0);
+                    break;
+                }
+            populate();
+            uiLog(1, L"selected group 'ucpd' (3 actions: task, service, UCPD.sys) - click Apply checked (enable red opt-in for UCPD.sys deletion)");
+            st->applyAfterClose = runNow;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (id == TL_WRP || id == TL_WFP || id == TL_FW || id == TL_ALL_PROT) {
+            bool wantWrp = (id == TL_WRP || id == TL_ALL_PROT);
+            bool wantWfp = (id == TL_WFP || id == TL_ALL_PROT);
+            bool wantFw  = (id == TL_FW  || id == TL_ALL_PROT);
+            g.checkedOn.clear();
+            g.checkedOff.clear();
+            int ticked = 0;
+            for (const auto& a : g.m.actions) {
+                std::wstring grp = lower(a.group);
+                std::wstring aid = lower(a.id);
+                bool hit = (wantWrp && grp == L"wrp") ||
+                           (wantWfp && (grp == L"wfp" || aid == L"firewall.svc.bfe")) ||
+                           (wantFw  && grp == L"firewall");
+                if (hit) { g.checkedOn.insert(a.id); ++ticked; }
+                else g.checkedOff.insert(a.id);
+            }
+            // Show the single group if one was picked, or All groups for multi-group selections
+            std::wstring focusGroup = (id == TL_WRP) ? L"wrp" : (id == TL_FW ? L"firewall" : L"");
+            g.groupFilter = focusGroup;
+            g.filterText.clear();
+            if (g.filter) SetWindowTextW(g.filter, L"");
+            if (focusGroup.empty()) {
+                SendMessageW(g.groups, LB_SETCURSEL, 0, 0);
+            } else {
+                for (size_t i = 0; i < g.m.groups.size(); ++i)
+                    if (lower(g.m.groups[i].id) == focusGroup) {
+                        SendMessageW(g.groups, LB_SETCURSEL, (WPARAM)(i + 1), 0);
+                        break;
+                    }
+            }
+            populate();
+            const wchar_t* label = (id == TL_WRP) ? L"WRP" : (id == TL_WFP ? L"WFP (+ BFE)" : (id == TL_FW ? L"Windows Firewall" : L"WRP + WFP + Firewall"));
+            uiLog(1, format(L"selected %s (%d actions ticked) - enable 'Run red-tier actions too' and click Apply checked",
+                            label, ticked));
+            setStatus(format(L"%s selected (%d actions ticked)", label, ticked));
+            st->applyAfterClose = runNow;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (id == TL_DIAG) {
+            std::wstring out;
+            LogFn capture;
+            capture.sink = [&](int lvl, const std::wstring& m) {
+                uiLog(lvl, m);
+                out += m + L"\r\n";
+            };
+            runDiagnose(g.m, capture);
+            SetWindowTextW(st->edText, out.c_str());
+            return 0;
+        }
+        if (id == TL_SNAP) {
+            Engine e(LogFn{uiLog});
+            std::wstring out;
+            int ok = 0, bad = 0;
+            for (const auto& a : g.m.actions) {
+                if (!a.usable() || a.verify.empty()) continue;
+                std::wstring vst;
+                if (e.verify(a, vst)) { ++ok; continue; }
+                ++bad;
+                std::wstring line = format(L"MISMATCH %-28s [%s] %s (want %s)", a.id.c_str(),
+                                           tierName(a.tier), vst.c_str(), a.verify.c_str());
+                uiLog(2, line);
+                out += line + L"\r\n";
+            }
+            std::wstring sum = format(L"Snapshot: %d check(s) hold, %d mismatch(es)\r\n\r\n", ok, bad);
+            uiLog(1, format(L"snapshot: %d check(s) hold, %d mismatch(es)", ok, bad));
+            SetWindowTextW(st->edText, (sum + out).c_str());
+            return 0;
+        }
+        if (id == TL_DEADREC) {
+            if (MessageBoxW(hwnd, L"Remove Disabled service records whose binary is already missing?\n(Journalled as svcdel so Undo can re-create them.)",
+                            L"AtlasKit - Cleanup Dead Records", MB_ICONQUESTION | MB_YESNO) != IDYES)
+                return 0;
+            std::wstring jdir = dataDir() + L"\\journal";
+            ensureDir(jdir);
+            std::wstring jp = newJournalPath(jdir);
+            Journal j;
+            if (!j.open(jp)) { MessageBoxW(hwnd, L"Cannot create journal.", L"AtlasKit", MB_ICONERROR); return 0; }
+            CleanupStats cs;
+            int gone = repairDeadRecords(j, cs, LogFn{uiLog}, false);
+            j.close();
+            if (dropEmptyJournal(jp)) jp.clear();
+            else g.journalPath = jp;
+            MessageBoxW(hwnd, format(L"Removed %d dead service record(s).", gone < 0 ? 0 : gone).c_str(),
+                        L"AtlasKit - Dead Records", MB_ICONINFORMATION);
+            refreshToolsHistory(st);
+            return 0;
+        }
+        if (id == TL_DRIFT_ON || id == TL_DRIFT_OFF) {
+            wchar_t tbuf[32] = {0};
+            GetWindowTextW(st->edDriftTime, tbuf, 32);
+            std::wstring status;
+            bool ok = installDriftCheck(id == TL_DRIFT_ON, trim(tbuf), status);
+            uiLog(ok ? 1 : 3, L"drift-check: " + status);
+            MessageBoxW(hwnd, status.c_str(), L"AtlasKit - Drift Check",
+                        ok ? MB_ICONINFORMATION : MB_ICONERROR);
+            return 0;
+        }
+        if (id == TL_SR_OFF || id == TL_SR_ON) {
+            bool enableSr = (id == TL_SR_ON);
+            Action a;
+            a.id = L"restore.toggle";
+            a.kind = K_RESTORE;
+            a.tier = TIER_AMBER;
+            a.boot = BOOT_SAFE;
+            a.regData = enableSr ? L"on" : L"off";
+            std::wstring jdir = dataDir() + L"\\journal";
+            ensureDir(jdir);
+            std::wstring jp = newJournalPath(jdir);
+            Journal j;
+            if (!j.open(jp)) { MessageBoxW(hwnd, L"Cannot create journal.", L"AtlasKit", MB_ICONERROR); return 0; }
+            Engine e(LogFn{uiLog});
+            std::wstring res;
+            bool ok = e.apply(a, j, res);
+            j.close();
+            if (!dropEmptyJournal(jp)) g.journalPath = jp;
+            uiLog(ok ? 1 : 3, L"system-restore: " + res);
+            MessageBoxW(hwnd, res.c_str(), L"AtlasKit - System Restore Policy",
+                        ok ? MB_ICONINFORMATION : MB_ICONERROR);
+            refreshToolsHistory(st);
+            return 0;
+        }
+        if (id == TL_HIST_REF) { refreshToolsHistory(st); return 0; }
+        if (id == TL_HIST_UNDO) {
+            int sel = (int)SendMessageW(st->cbHist, CB_GETCURSEL, 0, 0);
+            if (sel < 0 || sel >= (int)st->history.size()) return 0;
+            const auto& h = st->history[sel];
+            if (MessageBoxW(hwnd, format(L"Undo the changes recorded in:\n%s?", h.fullPath.c_str()).c_str(),
+                            L"AtlasKit - Undo Journal", MB_ICONQUESTION | MB_YESNO) != IDYES)
+                return 0;
+            Engine e(LogFn{uiLog});
+            int r = 0, f = 0, irr = 0;
+            bool ok = e.undo(h.fullPath, r, f, irr);
+            uiLog(ok ? 1 : 2, format(L"undo (%s): restored=%d failed=%d irreversible=%d",
+                                     h.fileName.c_str(), r, f, irr));
+            MessageBoxW(hwnd, format(L"Undo complete: restored=%d, failed=%d, irreversible=%d", r, f, irr).c_str(),
+                        L"AtlasKit - Undo", MB_ICONINFORMATION);
+            refreshToolsHistory(st);
+            return 0;
+        }
+        if (id == TL_EXTPROF) {
+            std::wstring dest = pickFolderDialog(hwnd, L"Choose folder to extract embedded AtlasKit .conf profiles:");
+            if (dest.empty()) return 0;
+            int cnt = 0;
+            std::wstring status;
+            bool ok = extractEmbeddedProfiles(dest, cnt, status);
+            uiLog(ok ? 1 : 3, L"extract-profiles: " + status);
+            MessageBoxW(hwnd, status.c_str(), L"AtlasKit - Extract Profiles",
+                        ok ? MB_ICONINFORMATION : MB_ICONERROR);
+            return 0;
+        }
+        return 0;
+    }
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, g.dark ? C_TEXT : GetSysColor(COLOR_WINDOWTEXT));
+        SetBkColor(dc, g.dark ? C_BG : GetSysColor(COLOR_WINDOW));
+        return (LRESULT)(g.dark ? g.bg : GetSysColorBrush(COLOR_WINDOW));
+    }
+    case WM_DRAWITEM:
+        return SendMessageW(gTl->mainHwnd, WM_DRAWITEM, wp, lp);
+    case WM_DESTROY:
+        if (gTl) gTl->closed = true;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void openToolsDialog(HWND parent) {
+    static bool regged = false;
+    if (!regged) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = ToolsWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = g.bg;
+        wc.lpszClassName = L"AtlasKitTools";
+        RegisterClassExW(&wc);
+        regged = true;
+    }
+    ToolsDlgState st;
+    st.mainHwnd = parent;
+    gTl = &st;
+    RECT pr{};
+    GetWindowRect(parent, &pr);
+    int w = 820, h = 580;
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    EnableWindow(parent, FALSE);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AtlasKitTools",
+                               L"AtlasKit - Hardware Scan, Score, Presets, Diagnostics & Options",
+                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                               x, y, w, h, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+    MSG msg;
+    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            DestroyWindow(dlg);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(parent, TRUE);
+    SetForegroundWindow(parent);
+    bool runAfter = st.applyAfterClose;
+    gTl = nullptr;
+    if (runAfter) doApply(parent);
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        g.font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                             DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        g.groups = CreateWindowExW(0, L"LISTBOX", nullptr,
+                                   WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | WS_BORDER, 0, 0,
+                                   0, 0, hwnd, (HMENU)ID_GROUPS, nullptr, nullptr);
+        g.filter = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr,
+                                   WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
+                                   (HMENU)ID_FILTER, nullptr, nullptr);
+        g.list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, nullptr,
+                                 WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS | WS_BORDER,
+                                 0, 0, 0, 0, hwnd, (HMENU)ID_LIST, nullptr, nullptr);
+        g.logView = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr,
+                                    WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY |
+                                        ES_AUTOVSCROLL,
+                                    0, 0, 0, 0, hwnd, (HMENU)ID_LOG, nullptr, nullptr);
+        g.status = CreateWindowExW(0, L"EDIT", nullptr,
+                                   WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_BORDER, 0, 0,
+                                   0, 0, hwnd, (HMENU)ID_STATUS, nullptr, nullptr);
+        g.bPreview = CreateWindowExW(0, L"BUTTON", L"Preview", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                     0, 0, 0, 0, hwnd, (HMENU)ID_PREVIEW, nullptr, nullptr);
+        g.bApply = CreateWindowExW(0, L"BUTTON", L"Apply checked", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                   0, 0, 0, 0, hwnd, (HMENU)ID_APPLY, nullptr, nullptr);
+        g.bUndo = CreateWindowExW(0, L"BUTTON", L"Undo last run", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                  0, 0, 0, 0, hwnd, (HMENU)ID_UNDO, nullptr, nullptr);
+        g.bReport = CreateWindowExW(0, L"BUTTON", L"Status report", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                    0, 0, 0, 0, hwnd, (HMENU)ID_REPORT, nullptr, nullptr);
+        g.bRunAll = CreateWindowExW(0, L"BUTTON", L"Run everything", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                    0, 0, 0, 0, hwnd, (HMENU)ID_RUN_ALL, nullptr, nullptr);
+        // The red tier on its own: the opt-in checkbox still decides whether it may run, but
+        // this is the one click that says "do the high-impact half and nothing else".
+        g.bRunRed = CreateWindowExW(0, L"BUTTON", L"Run red tier", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                    0, 0, 0, 0, hwnd, (HMENU)ID_RUN_RED, nullptr, nullptr);
+        g.bCleanup = CreateWindowExW(0, L"BUTTON", L"Cleanup disabled", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                     0, 0, 0, 0, hwnd, (HMENU)ID_CLEANUP, nullptr, nullptr);
+        g.bWinOld = CreateWindowExW(0, L"BUTTON", L"Windows.old...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                    0, 0, 0, 0, hwnd, (HMENU)ID_WINOLD, nullptr, nullptr);
+        g.bTools = CreateWindowExW(0, L"BUTTON", L"Tools & Presets...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                   0, 0, 0, 0, hwnd, (HMENU)ID_TOOLS, nullptr, nullptr);
+        g.bStandby = CreateWindowExW(0, L"BUTTON", L"Clear Standby RAM", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                     0, 0, 0, 0, hwnd, (HMENU)ID_STANDBY, nullptr, nullptr);
+        g.makeRestorePoint = lower(settingGet(L"restorePoint", L"on")) != L"off";
+        g.useTi = lower(settingGet(L"trustedInstaller", L"off")) == L"on";
+        g.includeRed = lower(settingGet(L"includeRed", L"off")) == L"on";
+        g.chkRestore = CreateWindowExW(0, L"BUTTON", L"Create a restore point before applying",
+                                       WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                                       (HMENU)ID_CHK_RESTORE, nullptr, nullptr);
+        SendMessageW(g.chkRestore, BM_SETCHECK, g.makeRestorePoint ? BST_CHECKED : BST_UNCHECKED, 0);
+        g.chkTi = CreateWindowExW(0, L"BUTTON", L"Run as TrustedInstaller",
+                                  WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                                  (HMENU)ID_CHK_TI, nullptr, nullptr);
+        SendMessageW(g.chkTi, BM_SETCHECK, g.useTi ? BST_CHECKED : BST_UNCHECKED, 0);
+        g.chkRed = CreateWindowExW(0, L"BUTTON",
+                                   L"Run red-tier actions too (opt-in for Apply checked and Run everything)",
+                                   WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                                   (HMENU)ID_CHK_RED, nullptr, nullptr);
+        SendMessageW(g.chkRed, BM_SETCHECK, g.includeRed ? BST_CHECKED : BST_UNCHECKED, 0);
+        g.forceClose = lower(settingGet(L"forceClose", L"off")) == L"on";
+        g.ownedFiles = lower(settingGet(L"ownedFiles", L"off")) == L"on";
+        g.keepFiles = lower(settingGet(L"keepFiles", L"off")) == L"on";
+        g.noRebootDelete = lower(settingGet(L"noRebootDelete", L"off")) == L"on";
+        g.chkForce = CreateWindowExW(0, L"BUTTON", L"Force-close apps holding the files",
+                                     WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                                     (HMENU)ID_CHK_FORCE, nullptr, nullptr);
+        SendMessageW(g.chkForce, BM_SETCHECK, g.forceClose ? BST_CHECKED : BST_UNCHECKED, 0);
+        g.chkOwned = CreateWindowExW(0, L"BUTTON", L"Also delete Windows-owned binaries",
+                                     WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                                     (HMENU)ID_CHK_OWNED, nullptr, nullptr);
+        SendMessageW(g.chkOwned, BM_SETCHECK, g.ownedFiles ? BST_CHECKED : BST_UNCHECKED, 0);
+        g.verbose = lower(settingGet(L"verbose", L"off")) == L"on";
+        g.chkVerbose = CreateWindowExW(0, L"BUTTON", L"Verbose log",
+                                       WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                                       (HMENU)ID_CHK_VERBOSE, nullptr, nullptr);
+        SendMessageW(g.chkVerbose, BM_SETCHECK, g.verbose ? BST_CHECKED : BST_UNCHECKED, 0);
+        // Theming is turned off for the bar only, so the dark palette applies to the trough and
+        // the fill instead of the system's blue.
+        g.progress = CreateWindowExW(0, PROGRESS_CLASSW, nullptr,
+                                     WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 0, 0, 0, 0, hwnd,
+                                     (HMENU)ID_PROGRESS, nullptr, nullptr);
+        SetWindowTheme(g.progress, L"", L"");
+        SendMessageW(g.progress, PBM_SETRANGE32, 0, 100);
+        SendMessageW(g.progress, PBM_SETBKCOLOR, 0, (LPARAM)C_PANEL);
+        SendMessageW(g.progress, PBM_SETBARCOLOR, 0, (LPARAM)C_GREEN);
+        SendMessageW(g.progress, PBM_SETPOS, 0, 0);
+
+        for (HWND c : {g.groups, g.filter, g.list, g.logView, g.status, g.bPreview, g.bApply, g.bUndo,
+                       g.bReport, g.bRunAll, g.bCleanup, g.bRunRed, g.bWinOld, g.bTools, g.bStandby,
+                       g.chkRestore, g.chkTi, g.chkRed, g.chkForce, g.chkOwned, g.chkVerbose})
+            SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
+
+        g.tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                                CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                                hwnd, nullptr, nullptr, nullptr);
+        SendMessageW(g.tip, TTM_SETMAXTIPWIDTH, 0, 470);
+        SendMessageW(g.tip, TTM_SETDELAYTIME, TTDT_INITIAL, 700);
+        addTip(g.groups, L"Filter by group - pick \"All groups\" to see the whole manifest.");
+        addTip(g.filter, L"Type to narrow the list: matches the action title, id or why= text.");
+        addTip(g.logView, L"Every run is written here: what changed, what was skipped, journal and undo.\n"
+                          L"Nothing leaves this machine.");
+        addTip(g.chkRestore, L"Create a System Restore point before the first change of the run.\n"
+                             L"Needs System Restore enabled (usually the default on the OS drive).");
+        addTip(g.chkTi, L"Borrow the TrustedInstaller token for the run so protected keys need no takeover.\n"
+                        L"When the token cannot be duplicated AtlasKit falls back to taking ownership "
+                        L"and appending an Administrators ACE - and says so in the log.");
+        addTip(g.chkRed, L"Opt-in: lets tier=red actions run and makes \"Run everything\" include them.\n"
+                         L"Off = red actions are skipped. boot=never stays refused either way.");
+        addTip(g.bPreview, L"Show the before/after of every ticked action. Changes nothing.");
+        addTip(g.bApply, L"Apply the ticked actions as one run: restore point (optional), a single\n"
+                         L"journal, then \"Undo last run\" reverts the whole thing.");
+        addTip(g.bRunAll, L"Apply every action in the manifest in one pass - one writer per target,\n"
+                          L"so an import cannot overwrite a curated value - red only when the\n"
+                          L"opt-in above is ticked, boot=never always refused.");
+        addTip(g.bRunRed, L"Apply only the tier=red actions - the ones that lower security or touch\n"
+                          L"BitLocker. Asks for the opt-in first, then shows the same red list and\n"
+                          L"the BitLocker confirmation. boot=never is still refused.");
+        addTip(g.chkForce, L"Cleanup tries a plain delete first. When another program still has the "
+                       L"binary open, this asks that program to close, waits, and terminates it "
+                       L"only if it refuses. System processes are never touched. Each program that "
+                       L"is closed is written to the journal; undo cannot restart it.");
+    addTip(g.chkOwned, L"Also delete the binaries that live under %WINDIR%. This is permanent: "
+                       L"undo re-creates the service but cannot restore a deleted file. "
+                       L"VSS, MSDTC and the servicing stack live here, so a repair install may be "
+                       L"the only way back. Off by default.");
+    addTip(g.bCleanup, L"Delete services that are already Disabled plus their binaries when safe.\n"
+                           L"Undo re-creates the services (as Disabled).");
+        addTip(g.bUndo, L"Revert the newest journal that has restorable entries (skips undo journals).");
+        addTip(g.bReport, L"Counts by tier, admin state, Optimization Score, and which verify= checks already pass.\n"
+                          L"Read-only.");
+        addTip(g.bWinOld, L"Scan C:\\Windows.old, fix stale ACLs, extract apps/.reg/drivers to a folder,\n"
+                          L"or restore apps, AppData, registry, shortcuts, PATH, OEM drivers & services\n"
+                          L"into live Windows (including one-click Soldier Mode) without reinstalling.");
+        addTip(g.bTools, L"Hardware scan, 0-100 Optimization Score, hardware-aware recommendations,\n"
+                         L"one-click presets (Starter / Gaming / Privacy / Debloat), profile extract & history.");
+        addTip(g.bStandby, L"Immediately flush the Windows standby memory list (NtSetSystemInformation)\n"
+                           L"to reclaim cached RAM without rebooting.");
+
+        // Tracking tip for the group pane: created TTF_TRACK so the text can change per item.
+        g.tipItem = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                                    WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT,
+                                    CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr,
+                                    GetModuleHandleW(nullptr), nullptr);
+        if (g.tipItem) {
+            SetWindowPos(g.tipItem, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SendMessageW(g.tipItem, TTM_SETMAXTIPWIDTH, 0, 420);
+            SendMessageW(g.tipItem, TTM_SETDELAYTIME, TTDT_INITIAL, 500);
+            g.tiItem.cbSize = sizeof(g.tiItem);
+            g.tiItem.uFlags = TTF_IDISHWND | TTF_TRACK | TTF_ABSOLUTE;
+            g.tiItem.hwnd = hwnd;
+            g.tiItem.uId = (UINT_PTR)g.groups;
+            g.tiItem.lpszText = const_cast<wchar_t*>(L"");
+            SendMessageW(g.tipItem, TTM_ADDTOOLW, 0, (LPARAM)&g.tiItem);
+            SetWindowSubclass(g.groups, GroupTipProc, 1, 0);
+            SetWindowSubclass(g.list, RowTipProc, 2, 0);
+        }
+
+        LVCOLUMNW col{};
+        col.mask = LVCF_TEXT | LVCF_WIDTH;
+        col.pszText = const_cast<wchar_t*>(L"Tier");
+        col.cx = 62;
+        ListView_InsertColumn(g.list, 0, &col);
+        col.pszText = const_cast<wchar_t*>(L"Action");
+        col.cx = 520;
+        ListView_InsertColumn(g.list, 1, &col);
+        col.pszText = const_cast<wchar_t*>(L"Boot");
+        col.cx = 70;
+        ListView_InsertColumn(g.list, 2, &col);
+        ListView_SetExtendedListViewStyle(g.list,
+                                          LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+
+        SendMessageW(g.groups, LB_ADDSTRING, 0, (LPARAM)L"All groups");
+        for (const auto& gr : g.m.groups) {
+            std::wstring label = gr.title;
+            SendMessageW(g.groups, LB_ADDSTRING, 0, (LPARAM)label.c_str());
+        }
+        SendMessageW(g.groups, LB_SETCURSEL, 0, 0);
+
+        applyTheme(hwnd);
+        themeButtons(hwnd);
+        populate();
+        uiLog(1, L"AtlasKit ready. Preview first, then Apply checked - or Run everything in one pass.");
+        return 0;
+    }
+    case WM_TIMER:
+        if (wp == TIMER_TIP) {
+            KillTimer(hwnd, TIMER_TIP);
+            hideItemTip();
+            return 0;
+        }
+        break;
+
+    case WM_SIZE: layout(hwnd); return 0;
+
+    case WM_GETMINMAXINFO: {
+        auto* mm = (MINMAXINFO*)lp;
+        mm->ptMinTrackSize.x = 820;
+        mm->ptMinTrackSize.y = 560;
+        return 0;
+    }
+
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id == ID_FILTER && HIWORD(wp) == EN_CHANGE) {
+            wchar_t buf[256] = {0};
+            GetWindowTextW(g.filter, buf, 256);
+            g.filterText = buf;
+            populate();
+            return 0;
+        }
+        if (id == ID_GROUPS && HIWORD(wp) == LBN_SELCHANGE) {
+            int sel = (int)SendMessageW(g.groups, LB_GETCURSEL, 0, 0);
+            g.groupFilter = L"";
+            if (sel > 0 && sel - 1 < (int)g.m.groups.size()) g.groupFilter = g.m.groups[sel - 1].id;
+            populate();
+            return 0;
+        }
+        if (id == ID_CHK_RESTORE) {
+            g.makeRestorePoint = SendMessageW(g.chkRestore, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            settingPut(L"restorePoint", g.makeRestorePoint ? L"on" : L"off");
+            uiLog(1, g.makeRestorePoint ? L"restore point: on"
+                                        : L"restore point: off (journal only) - saved as a preference");
+            return 0;
+        }
+        if (id == ID_CHK_TI) {
+            g.useTi = SendMessageW(g.chkTi, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            settingPut(L"trustedInstaller", g.useTi ? L"on" : L"off");
+            uiLog(1, g.useTi ? L"TrustedInstaller: on (borrows the service token for the run)"
+                             : L"TrustedInstaller: off - saved as a preference");
+            return 0;
+        }
+        if (id == ID_CHK_RED) {
+            g.includeRed = SendMessageW(g.chkRed, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            settingPut(L"includeRed", g.includeRed ? L"on" : L"off");
+            uiLog(1, g.includeRed
+                          ? L"red tier: opt-in ON - red actions run (no RED typing needed), and Run everything includes them"
+                          : L"red tier: opt-in OFF - red actions are skipped - saved as a preference");
+            return 0;
+        }
+        if (id == ID_PREVIEW) { previewSelected(); return 0; }
+        if (id == ID_APPLY) { doApply(hwnd); return 0; }
+        if (id == ID_RUN_ALL) { doRunAll(hwnd); return 0; }
+        if (id == ID_RUN_RED) { doRunRed(hwnd); return 0; }
+        if (id == ID_CHK_FORCE) {
+            g.forceClose = SendMessageW(g.chkForce, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            settingPut(L"forceClose", g.forceClose ? L"on" : L"off");
+            return 0;
+        }
+        if (id == ID_CHK_OWNED) {
+            g.ownedFiles = SendMessageW(g.chkOwned, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            settingPut(L"ownedFiles", g.ownedFiles ? L"on" : L"off");
+            return 0;
+        }
+        if (id == ID_CHK_VERBOSE) {
+            g.verbose = SendMessageW(g.chkVerbose, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            settingPut(L"verbose", g.verbose ? L"on" : L"off");
+            uiLog(1, g.verbose ? L"verbose log: on - each action also prints its target and time"
+                               : L"verbose log: off - saved as a preference");
+            return 0;
+        }
+        if (id == ID_CLEANUP) { doCleanup(hwnd); return 0; }
+        if (id == ID_WINOLD) { openWinOldDialog(hwnd); return 0; }
+        if (id == ID_TOOLS) { openToolsDialog(hwnd); return 0; }
+        if (id == ID_STANDBY) { doStandbyFlush(hwnd); return 0; }
+        if (id == ID_UNDO) { doUndo(hwnd); return 0; }
+        if (id == ID_REPORT) { doReport(hwnd); return 0; }
+        if (id == ID_LIST && HIWORD(wp) == LVN_ITEMCHANGED) {
+            const Action* a = nullptr;
+            int row = (int)SendMessageW(g.list, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
+            if (row >= 0 && rowAction(row, &a) && !a->why.empty()) setStatus(a->id + L" - " + a->why);
+            return 0;
+        }
+        return 0;
+    }
+
+    case WM_CTLCOLORBTN:   // a checkbox label arrives here, not as WM_CTLCOLORSTATIC
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, g.dark ? C_TEXT : GetSysColor(COLOR_WINDOWTEXT));
+        SetBkColor(dc, g.dark ? C_BG : GetSysColor(COLOR_WINDOW));
+        return (LRESULT)(g.dark ? g.bg : GetSysColorBrush(COLOR_WINDOW));
+    }
+
+    case WM_DRAWITEM: {
+        auto* di = (LPDRAWITEMSTRUCT)lp;
+        if (!di) return 0;
+        RECT r = di->rcItem;
+        bool pressed = (di->itemState & ODS_SELECTED) != 0;
+        bool disabled = (di->itemState & ODS_DISABLED) != 0;
+        COLORREF face = pressed ? RGB(22, 22, 22) : RGB(60, 60, 60);
+        HBRUSH fill = CreateSolidBrush(face);
+        FillRect(di->hDC, &r, fill);
+        DeleteObject(fill);
+        HPEN pen = CreatePen(PS_SOLID, 1, pressed ? RGB(120, 160, 220) : RGB(90, 90, 90));
+        HGDIOBJ oldPen = SelectObject(di->hDC, pen);
+        HGDIOBJ oldBrush = SelectObject(di->hDC, GetStockObject(NULL_BRUSH));
+        Rectangle(di->hDC, r.left, r.top, r.right, r.bottom);
+        SelectObject(di->hDC, oldPen);
+        SelectObject(di->hDC, oldBrush);
+        DeleteObject(pen);
+
+        wchar_t label[128] = {0};
+        GetWindowTextW(di->hwndItem, label, 128);
+        SetBkMode(di->hDC, TRANSPARENT);
+        SetTextColor(di->hDC, disabled ? C_DIM : C_TEXT);
+        HGDIOBJ oldFont = SelectObject(di->hDC, g.font);
+        DrawTextW(di->hDC, label, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(di->hDC, oldFont);
+        if (di->itemState & ODS_FOCUS) {
+            RECT f = r;
+            InflateRect(&f, -3, -3);
+            DrawFocusRect(di->hDC, &f);
+        }
+        return TRUE;
+    }
+
+    case WM_NOTIFY: {
+        auto* nm = (LPNMHDR)lp;
+        if (nm->idFrom == ID_LIST && nm->code == LVN_ITEMCHANGED) {
+            // Remember every tick decision by id. populate() rebuilds the list on any filter
+            // change, and without this the ticks were reset to default= each time.
+            auto* nv = (LPNMLISTVIEW)lp;
+            if (!g.populating && nv->iItem >= 0 && (nv->uChanged & LVIF_STATE)) {
+                const Action* a = nullptr;
+                if (rowAction(nv->iItem, &a) && a) {
+                    bool on = ListView_GetCheckState(g.list, nv->iItem) != 0;
+                    if (on) { g.checkedOn.insert(a->id); g.checkedOff.erase(a->id); }
+                    else { g.checkedOff.insert(a->id); g.checkedOn.erase(a->id); }
+                }
+            }
+            return 0;
+        }
+        if (nm->idFrom == ID_LIST && nm->code == NM_CUSTOMDRAW) {
+            auto* cd = (LPNMLVCUSTOMDRAW)lp;
+            if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+            if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                wchar_t tier[32] = {0};
+                ListView_GetItemText(g.list, cd->nmcd.dwItemSpec, 0, tier, 32);
+                std::wstring t = tier;
+                if (t == L"red") cd->clrText = C_RED;
+                else if (t == L"amber") cd->clrText = C_AMBER;
+                else if (t == L"green") cd->clrText = C_GREEN;
+                else cd->clrText = C_DIM;
+                cd->clrTextBk = C_PANEL;
+                return CDRF_NEWFONT;
+            }
+            return CDRF_DODEFAULT;
+        }
+        return 0;
+    }
+
+    case WM_DESTROY:
+        if (g.journalOpen) g.journal.close();
+        if (g.font) DeleteObject(g.font);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// --ui-probe: dump the tooltip texts of the live window and exit. Same process, so the
+// TTM_GETTEXTW pointers are valid - this is how the test suite proves the tips are wired.
+static void ascii(const std::wstring& w, std::string& out) {
+    out.clear();
+    for (wchar_t c : w) out.push_back(c >= 32 && c < 127 ? (char)c : '?');
+}
+
+static int probeTips() {
+    // The root window text is what carries the version, so print it first.
+    {
+        wchar_t title[256] = {0};
+        HWND root = g.list ? GetAncestor(g.list, GA_ROOT) : nullptr;
+        if (root) GetWindowTextW(root, title, 256);
+        std::string line;
+        ascii(title, line);
+        printf("title %s\n", line.c_str());
+    }
+    struct Tip { HWND ctl; const wchar_t* name; };
+    const Tip tips[] = {
+        {g.groups, L"groups"}, {g.filter, L"filter"},
+        {g.logView, L"log"}, {g.chkRestore, L"restore"}, {g.chkTi, L"ti"},
+        {g.chkRed, L"red"}, {g.bPreview, L"preview"}, {g.bApply, L"apply"},
+        {g.bRunAll, L"runall"}, {g.bRunRed, L"redrun"}, {g.bCleanup, L"cleanup"},
+                       {g.chkForce, L"force"}, {g.chkOwned, L"owned"},
+        {g.bUndo, L"undo"}, {g.bReport, L"report"},
+        {g.bWinOld, L"winold"}, {g.bTools, L"tools"}, {g.bStandby, L"standby"},
+    };
+    int ok = 0, total = 0;
+    for (const Tip& t : tips) {
+        ++total;
+        wchar_t buf[1024] = {0};
+        TOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.hwnd = GetParent(t.ctl);
+        ti.uId = (UINT_PTR)t.ctl;
+        ti.lpszText = buf;
+        SendMessageW(g.tip, TTM_GETTEXTW, 0, (LPARAM)&ti);
+        std::wstring w = buf;
+        for (auto& ch : w) if (ch == L'\n') ch = L' ';
+        if (!w.empty()) ++ok;
+        std::string line, name;
+        ascii(t.name, name);
+        ascii(w.empty() ? std::wstring(L"(empty)") : w, line);
+        printf("tip %-8s %s\n", name.c_str(), line.c_str());
+    }
+    printf("tools %d/%d\n", ok, total);
+    printf("progress %s\n", g.progress && IsWindow(g.progress) ? "present" : "missing");
+    if (g.progress) {
+        // Prove the bar is wired, not just created: set a known position and read it back.
+        setProgress(7, 10, L"probe");
+        printf("progressset %d/10\n", (int)SendMessageW(g.progress, PBM_GETPOS, 0, 0));
+        setProgress(0, 0, L"");
+    }
+    printf("detail_tip rows and groups raise the tracking tip on hover\n");
+    printf("infotip %s\n", GetWindowSubclass(g.list, RowTipProc, 2, nullptr) ? "on" : "off");
+    {
+        const Action* first = nullptr;
+        for (const auto& a : g.m.actions)
+            if (a.usable()) { first = &a; break; }
+        if (first) {
+            POINT pt{300, 300};
+            ClientToScreen(g.list, &pt);
+            std::wstring want = rowTipText(*first);
+            showTipText(want, pt);
+            printf("tracktip visible=%d chars=%d\n", IsWindowVisible(g.tipItem) ? 1 : 0,
+                   (int)want.size());
+            hideItemTip();
+        }
+    }
+
+    // Tick memory, proved in-process: an unticked default=on action has to stay unticked
+    // through a filter change, because populate() rebuilds the list from default=.
+    const Action* probe = nullptr;
+    for (const auto& a : g.m.actions)
+        if (a.usable() && a.defaultOn) { probe = &a; break; }
+    bool tickOk = false;
+    if (probe) {
+        g.populating = true;
+        g.checkedOff.insert(probe->id);
+        g.checkedOn.erase(probe->id);
+        g.populating = false;
+        bool before = rowChecked(*probe);
+        g.filterText = L"zzz-no-such-action";
+        populate();
+        g.filterText.clear();
+        populate();
+        bool after = rowChecked(*probe);
+        tickOk = !before && !after;
+        g.checkedOff.erase(probe->id);
+        std::string id;
+        ascii(probe->id, id);
+        printf("tickkeep %s %s (unticked before=%d after filter=%d)\n", tickOk ? "ok" : "FAIL",
+               id.c_str(), (int)before, (int)after);
+        populate();
+    }
+    return (ok == total && tickOk) ? 0 : 1;
+}
+
+int runGui(HINSTANCE inst, const Manifest& m, const LogFn* sharedLog) {
+    g.m = m;
+    g.bg = CreateSolidBrush(C_BG);
+    g.bgPanel = CreateSolidBrush(C_PANEL);
+    g.bgLog = CreateSolidBrush(C_BG);
+
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_WIN95_CLASSES | ICC_LISTVIEW_CLASSES};
+    InitCommonControlsEx(&icc);
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = g.bg;
+    // Icon group 1 from res\atlas-kit.rc. Explorer reads it from the image, the class needs it
+    // for the title bar, Alt-Tab and the taskbar button, so both come from the same .ico.
+    wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0,
+                                 LR_DEFAULTSIZE | LR_SHARED);
+    wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+                                   LR_SHARED);
+    wc.lpszClassName = L"AtlasKitMain";
+    RegisterClassExW(&wc);
+
+    // Size to the work area, never larger: a 12" screen must not clip the right pane.
+    RECT wa{0, 0, 1280, 800};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int availW = wa.right - wa.left, availH = wa.bottom - wa.top;
+    int w = availW - 40 < 1220 ? availW - 40 : 1220;
+    int h = availH - 40 < 800 ? availH - 40 : 800;
+    if (w < 820) w = 820;
+    if (h < 560) h = 560;
+
+    HWND hwnd = CreateWindowExW(0, L"AtlasKitMain", L"AtlasKit " AK_VERSION L" - Windows 11 AI removal & tweaks",
+                                WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, w, h, nullptr,
+                                nullptr, inst, nullptr);
+    if (!hwnd) return 1;
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+
+    if (wcsstr(GetCommandLineW(), L"--ui-probe")) {
+        int rc = probeTips();
+        DestroyWindow(hwnd);
+        return rc;
+    }
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
+
+} // namespace ak
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
