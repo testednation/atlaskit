@@ -581,11 +581,17 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--all", L"--all-apps", L"--apply", L"--apply-all", L"--cleanup", L"--cleanup-records",
             L"--clear-standby", L"--close-lockers",
             L"--delete-system-files", L"--diagnose",
-            L"--dio-8dot3", L"--dio-compression", L"--dio-defender", L"--dio-hags",
-            L"--dio-last-access", L"--dio-lock-memory", L"--dio-paging-exec", L"--dio-rss",
-            L"--dio-smb", L"--dio-sysmain", L"--dio-trim", L"--dio-vss", L"--dio-wsearch",
-            L"--directio-apply", L"--directio-audit", L"--directio-max", L"--directio-recommended",
-            L"--directio-restore", L"--directio-status",
+            L"--dio-8dot3", L"--dio-ahci-lpm", L"--dio-cloud-filters", L"--dio-compression",
+            L"--dio-defender", L"--dio-defrag-task", L"--dio-diskperf", L"--dio-encryption",
+            L"--dio-hags", L"--dio-irq-affinity", L"--dio-last-access", L"--dio-lock-memory",
+            L"--dio-manage-volume", L"--dio-mem-compression", L"--dio-msi-mode", L"--dio-nic-latency",
+            L"--dio-no-flush", L"--dio-ntfs-mem-mft", L"--dio-nvme-idle", L"--dio-paging-exec",
+            L"--dio-pcie-aspm", L"--dio-rsc", L"--dio-rss", L"--dio-smb", L"--dio-sysmain",
+            L"--dio-trim", L"--dio-usb-power", L"--dio-usn-journal", L"--dio-vss",
+            L"--dio-write-cache", L"--dio-wsearch",
+            L"--directio-apply", L"--directio-audit", L"--directio-bench", L"--directio-bypass",
+            L"--directio-max", L"--directio-pci", L"--directio-recommended", L"--directio-restore",
+            L"--directio-status", L"--directio-trim",
             L"--disable-firewall", L"--disable-restore",
             L"--disable-wfp", L"--disable-wrp", L"--drift-check",
             L"--dry-run", L"--enable-restore", L"--everything", L"--expert", L"--force-close",
@@ -602,7 +608,7 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--winold", L"--winold-extract", L"--winold-target", L"--winold-regtest",
             L"--user", L"--only", L"--app", L"--conflict",
             L"--preset", L"--extract-profiles",
-            L"--scratch-drive", L"--skip",
+            L"--scratch-drive", L"--skip", L"--bench-dir", L"--bench-mb",
         };
         for (int i = 1; i < argc; ++i) {
             std::wstring t = argv[i];
@@ -719,16 +725,26 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"  --clear-standby              flush standby memory list natively (NtSetSystemInformation)");
         log.info(L"  --history                    list all active and undone change journals");
         log.info(L"  --extract-profiles DIR       dump all embedded .conf profile files to DIR");
-        log.info(L"  --directio-status [--json]   inspect 13 live Direct I/O settings + fixed drives (read-only)");
+        log.info(L"  --directio-status [--json]   inspect 30 live Direct I/O settings, drives & PCI MSI-X (read-only)");
         log.info(L"  --directio-audit             run active minifilter audit (fltmc filters)");
-        log.info(L"  --directio-recommended       apply recommended Direct I/O tweaks (NTFS, SysMain, WSearch, HAGS,");
-        log.info(L"                               DisablePagingExecutive, SeLockMemoryPrivilege, SMB, RSS, fltmc)");
-        log.info(L"  --directio-max               apply all Direct I/O tweaks including VSS & Defender Real-Time");
+        log.info(L"  --directio-bypass            audit Windows 11 BypassIO / DirectStorage readiness per drive");
+        log.info(L"  --directio-pci               list PCI Storage/GPU/NIC/USB MSI-X & IRQ Affinity state");
+        log.info(L"  --directio-trim              run manual SSD/NVMe ReTrim (defrag /L /O) on NTFS drives");
+        log.info(L"  --directio-bench [--bench-dir D:] [--bench-mb N]  native unbuffered/Q32 Direct I/O benchmark");
+        log.info(L"  --directio-recommended       apply recommended Direct I/O tweaks (NTFS, NVMe/AHCI/PCIe power,");
+        log.info(L"                               SysMain/WSearch/Defrag, HAGS, LSA Large Pages + IFI, SMB/RSS/RSC,");
+        log.info(L"                               PCI MSI-X + IRQ off Core 0, USB power, fltmc + BypassIO audit)");
+        log.info(L"  --directio-max               apply all Direct I/O tweaks including VSS, Defender, cldflt/bindflt");
         log.info(L"  --directio-apply             apply explicitly selected --dio-* granular options");
         log.info(L"  --directio-restore           restore Windows defaults for Direct I/O tweaks");
-        log.info(L"  --dio-*                      --dio-last-access, --dio-8dot3, --dio-compression, --dio-trim,");
-        log.info(L"                               --dio-sysmain, --dio-wsearch, --dio-vss, --dio-defender,");
-        log.info(L"                               --dio-hags, --dio-paging-exec, --dio-lock-memory, --dio-smb, --dio-rss");
+        log.info(L"  --dio-*                      --dio-last-access, --dio-8dot3, --dio-compression, --dio-encryption,");
+        log.info(L"                               --dio-ntfs-mem-mft, --dio-trim, --dio-nvme-idle, --dio-ahci-lpm,");
+        log.info(L"                               --dio-pcie-aspm, --dio-diskperf, --dio-write-cache, --dio-no-flush,");
+        log.info(L"                               --dio-sysmain, --dio-wsearch, --dio-defrag-task, --dio-vss,");
+        log.info(L"                               --dio-defender, --dio-cloud-filters, --dio-usn-journal, --dio-hags,");
+        log.info(L"                               --dio-paging-exec, --dio-lock-memory, --dio-manage-volume,");
+        log.info(L"                               --dio-mem-compression, --dio-smb, --dio-rss, --dio-rsc,");
+        log.info(L"                               --dio-nic-latency, --dio-msi-mode, --dio-irq-affinity, --dio-usb-power");
         log.info(L"  --scratch-drive D:           clear & cap VSS shadow storage to 401MB on D: (repeatable)");
         log.info(L"  --skip NAME / --no-audit     exclude a Direct I/O tweak from --directio-recommended/--directio-max");
         return 0;
@@ -841,10 +857,14 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         return runApply(sel, runDry, expert, wantPoint, wantTi, assumeYes, verbose, e, log);
     }
 
-    // ---- Native Direct I/O Optimizer (integrated from DirectIOOptimizer) ----
+    // ---- Native Direct I/O Optimizer (integrated from DirectIOOptimizer + extended I/O suite) ----
     {
         bool dioStatus = hasFlag(argc, argv, L"--directio-status");
         bool dioAudit  = hasFlag(argc, argv, L"--directio-audit");
+        bool dioBypass = hasFlag(argc, argv, L"--directio-bypass");
+        bool dioPci    = hasFlag(argc, argv, L"--directio-pci");
+        bool dioTrim   = hasFlag(argc, argv, L"--directio-trim");
+        bool dioBench  = hasFlag(argc, argv, L"--directio-bench");
         bool dioRec    = hasFlag(argc, argv, L"--directio-recommended");
         bool dioMax    = hasFlag(argc, argv, L"--directio-max");
         bool dioApply  = hasFlag(argc, argv, L"--directio-apply");
@@ -852,19 +872,37 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
 
         DirectIoOptions explicitDio;
         bool anyDioFlag = false;
-        if (hasFlag(argc, argv, L"--dio-last-access"))  { explicitDio.ntfsLastAccess = true; anyDioFlag = true; }
-        if (hasFlag(argc, argv, L"--dio-8dot3"))        { explicitDio.ntfs8Dot3 = true; anyDioFlag = true; }
-        if (hasFlag(argc, argv, L"--dio-compression"))  { explicitDio.ntfsCompression = true; anyDioFlag = true; }
-        if (hasFlag(argc, argv, L"--dio-trim"))         { explicitDio.trimEnable = true; anyDioFlag = true; }
-        if (hasFlag(argc, argv, L"--dio-sysmain"))      { explicitDio.disableSysMain = true; anyDioFlag = true; }
-        if (hasFlag(argc, argv, L"--dio-wsearch"))      { explicitDio.disableWSearch = true; anyDioFlag = true; }
-        if (hasFlag(argc, argv, L"--dio-vss"))          { explicitDio.disableVssService = true; anyDioFlag = true; }
-        if (hasFlag(argc, argv, L"--dio-defender"))     { explicitDio.disableDefenderRealtime = true; anyDioFlag = true; }
-        if (hasFlag(argc, argv, L"--dio-hags"))         { explicitDio.enableHags = true; anyDioFlag = true; }
-        if (hasFlag(argc, argv, L"--dio-paging-exec"))  { explicitDio.disablePagingExecutive = true; anyDioFlag = true; }
-        if (hasFlag(argc, argv, L"--dio-lock-memory"))  { explicitDio.grantLockMemoryPrivilege = true; anyDioFlag = true; }
-        if (hasFlag(argc, argv, L"--dio-smb"))          { explicitDio.optimizeSmb = true; anyDioFlag = true; }
-        if (hasFlag(argc, argv, L"--dio-rss"))          { explicitDio.enableRss = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-last-access"))     { explicitDio.ntfsLastAccess = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-8dot3"))           { explicitDio.ntfs8Dot3 = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-compression"))     { explicitDio.ntfsCompression = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-encryption"))      { explicitDio.ntfsEncryption = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-ntfs-mem-mft"))    { explicitDio.ntfsMemMft = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-trim"))            { explicitDio.trimEnable = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-nvme-idle"))       { explicitDio.nvmeIdleOff = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-ahci-lpm"))        { explicitDio.ahciLpmOff = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-pcie-aspm"))       { explicitDio.pcieAspmOff = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-diskperf"))        { explicitDio.diskPerfOff = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-write-cache"))     { explicitDio.writeCacheOn = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-no-flush"))        { explicitDio.noFlushBarrier = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-sysmain"))         { explicitDio.disableSysMain = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-wsearch"))         { explicitDio.disableWSearch = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-defrag-task"))     { explicitDio.disableScheduledDefrag = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-vss"))             { explicitDio.disableVssService = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-defender"))        { explicitDio.disableDefenderRealtime = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-cloud-filters"))   { explicitDio.disableCloudFilters = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-usn-journal"))     { explicitDio.deleteUsnJournal = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-hags"))            { explicitDio.enableHags = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-paging-exec"))     { explicitDio.disablePagingExecutive = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-lock-memory"))     { explicitDio.grantLockMemoryPrivilege = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-manage-volume"))   { explicitDio.grantManageVolumePrivilege = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-mem-compression")) { explicitDio.disableMemCompression = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-smb"))             { explicitDio.optimizeSmb = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-rss"))             { explicitDio.enableRss = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-rsc"))             { explicitDio.disableRsc = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-nic-latency"))     { explicitDio.nicLowLatency = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-msi-mode"))        { explicitDio.enableMsiMode = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-irq-affinity"))    { explicitDio.steerIrqOffCore0 = true; anyDioFlag = true; }
+        if (hasFlag(argc, argv, L"--dio-usb-power"))       { explicitDio.usbPowerOff = true; anyDioFlag = true; }
         auto scratches = flagValues(argc, argv, L"--scratch-drive");
         for (const auto& sd : scratches) {
             std::wstring nd = normalizeDriveSpec(sd);
@@ -887,8 +925,16 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             }
             return 0;
         }
-        if (dioAudit) {
-            return runDirectIoFilterAudit(log) == 0 ? 0 : 3;
+        if (dioAudit)  return runDirectIoFilterAudit(log) == 0 ? 0 : 3;
+        if (dioBypass) return runDirectIoBypassAudit(log) == 0 ? 0 : 3;
+        if (dioPci)    return runDirectIoPciAudit(log);
+        if (dioTrim)   return runDirectIoTrimNow(explicitDio.scratchDrives, dry, log) == 0 ? 0 : 3;
+        if (dioBench) {
+            std::wstring bdir = trim(flagValue(argc, argv, L"--bench-dir"));
+            std::wstring bmb = trim(flagValue(argc, argv, L"--bench-mb"));
+            int sz = bmb.empty() ? 32 : _wtoi(bmb.c_str());
+            auto br = runDirectIoBenchmark(bdir, sz, log);
+            return br.ok ? 0 : 3;
         }
         if (dioRec || dioMax || dioApply || dioRest || anyDioFlag) {
             DirectIoOptions opts;
@@ -898,19 +944,37 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
                 opts = DirectIoOptions::Recommended();
                 opts.auditFilters = false;
             }
-            if (explicitDio.ntfsLastAccess)           opts.ntfsLastAccess = true;
-            if (explicitDio.ntfs8Dot3)                opts.ntfs8Dot3 = true;
-            if (explicitDio.ntfsCompression)          opts.ntfsCompression = true;
-            if (explicitDio.trimEnable)               opts.trimEnable = true;
-            if (explicitDio.disableSysMain)           opts.disableSysMain = true;
-            if (explicitDio.disableWSearch)           opts.disableWSearch = true;
-            if (explicitDio.disableVssService)        opts.disableVssService = true;
-            if (explicitDio.disableDefenderRealtime)  opts.disableDefenderRealtime = true;
-            if (explicitDio.enableHags)               opts.enableHags = true;
-            if (explicitDio.disablePagingExecutive)   opts.disablePagingExecutive = true;
-            if (explicitDio.grantLockMemoryPrivilege) opts.grantLockMemoryPrivilege = true;
-            if (explicitDio.optimizeSmb)              opts.optimizeSmb = true;
-            if (explicitDio.enableRss)                opts.enableRss = true;
+            if (explicitDio.ntfsLastAccess)             opts.ntfsLastAccess = true;
+            if (explicitDio.ntfs8Dot3)                  opts.ntfs8Dot3 = true;
+            if (explicitDio.ntfsCompression)            opts.ntfsCompression = true;
+            if (explicitDio.ntfsEncryption)             opts.ntfsEncryption = true;
+            if (explicitDio.ntfsMemMft)                 opts.ntfsMemMft = true;
+            if (explicitDio.trimEnable)                 opts.trimEnable = true;
+            if (explicitDio.nvmeIdleOff)                opts.nvmeIdleOff = true;
+            if (explicitDio.ahciLpmOff)                 opts.ahciLpmOff = true;
+            if (explicitDio.pcieAspmOff)                opts.pcieAspmOff = true;
+            if (explicitDio.diskPerfOff)                opts.diskPerfOff = true;
+            if (explicitDio.writeCacheOn)               opts.writeCacheOn = true;
+            if (explicitDio.noFlushBarrier)             opts.noFlushBarrier = true;
+            if (explicitDio.disableSysMain)             opts.disableSysMain = true;
+            if (explicitDio.disableWSearch)             opts.disableWSearch = true;
+            if (explicitDio.disableScheduledDefrag)     opts.disableScheduledDefrag = true;
+            if (explicitDio.disableVssService)          opts.disableVssService = true;
+            if (explicitDio.disableDefenderRealtime)    opts.disableDefenderRealtime = true;
+            if (explicitDio.disableCloudFilters)        opts.disableCloudFilters = true;
+            if (explicitDio.deleteUsnJournal)           opts.deleteUsnJournal = true;
+            if (explicitDio.enableHags)                 opts.enableHags = true;
+            if (explicitDio.disablePagingExecutive)     opts.disablePagingExecutive = true;
+            if (explicitDio.grantLockMemoryPrivilege)   opts.grantLockMemoryPrivilege = true;
+            if (explicitDio.grantManageVolumePrivilege) opts.grantManageVolumePrivilege = true;
+            if (explicitDio.disableMemCompression)      opts.disableMemCompression = true;
+            if (explicitDio.optimizeSmb)                opts.optimizeSmb = true;
+            if (explicitDio.enableRss)                  opts.enableRss = true;
+            if (explicitDio.disableRsc)                 opts.disableRsc = true;
+            if (explicitDio.nicLowLatency)              opts.nicLowLatency = true;
+            if (explicitDio.enableMsiMode)              opts.enableMsiMode = true;
+            if (explicitDio.steerIrqOffCore0)           opts.steerIrqOffCore0 = true;
+            if (explicitDio.usbPowerOff)                opts.usbPowerOff = true;
             for (const auto& d : explicitDio.scratchDrives) opts.scratchDrives.push_back(d);
             if (hasFlag(argc, argv, L"--no-audit")) opts.auditFilters = false;
             opts.dryRun = dry;

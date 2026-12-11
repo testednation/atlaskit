@@ -1520,26 +1520,55 @@ static const int TL_KEEP_FILES = 2117, TL_NO_REBOOT = 2118;
 static const int TL_HIST_CB = 2119, TL_HIST_UNDO = 2120, TL_HIST_REF = 2121;
 static const int TL_EXTPROF = 2122, TL_STANDBY = 2123, TL_CLOSE = 2124, TL_DIRECTIO = 2129;
 
-// ---- Native Direct I/O Optimizer modal dialog (integrated from DirectIOOptimizer) ----
-static const int DIO_ONECLICK = 2201, DIO_APPLY = 2202, DIO_RESTORE = 2203, DIO_REFRESH = 2204, DIO_AUDIT = 2205;
-static const int DIO_PREC = 2206, DIO_PMAX = 2207, DIO_PNONE = 2208, DIO_DRY = 2209, DIO_AUDIT_AFTER = 2210;
-static const int DIO_DRIVES = 2211, DIO_LOG = 2212, DIO_COPY = 2213, DIO_CLEAR = 2214, DIO_CLOSE = 2215, DIO_STATUS = 2216;
-static const int DIO_CHK_BASE = 2220;
-static const int DIO_ST_BASE  = 2240;
+// ---- Native Direct I/O Optimizer modal dialog (30 settings + BypassIO, PCI MSI-X, TRIM & Benchmark) ----
+static const int DIO_ONECLICK = 2201, DIO_APPLY = 2202, DIO_RESTORE = 2203, DIO_REFRESH = 2204, DIO_BENCH = 2205;
+static const int DIO_AUDIT = 2206, DIO_PCI = 2207, DIO_TRIMNOW = 2208;
+static const int DIO_PREC = 2209, DIO_PMAX = 2210, DIO_PNONE = 2211, DIO_DRY = 2212, DIO_AUDIT_AFTER = 2213, DIO_USN = 2214;
+static const int DIO_LV = 2215, DIO_DRIVES = 2216, DIO_LOG = 2217, DIO_COPY = 2218, DIO_CLEAR = 2219, DIO_CLOSE = 2220, DIO_STATUS = 2221;
 
-struct DirectIoRow {
-    int idx;
+struct DirectIoDef {
+    const wchar_t* cat;
     const wchar_t* key;
     const wchar_t* label;
-    HWND chk = nullptr;
-    HWND badge = nullptr;
+};
+
+static const DirectIoDef kDioDefs[30] = {
+    { L"NTFS",     L"ntfs-last-access", L"Disable NTFS Last Access timestamp updates" },
+    { L"NTFS",     L"ntfs-8dot3",       L"Disable NTFS 8.3 short filename creation" },
+    { L"NTFS",     L"ntfs-compression", L"Disable NTFS memory-mapped compression" },
+    { L"NTFS",     L"ntfs-encryption",  L"Disable NTFS file encryption (EFS)" },
+    { L"NTFS",     L"ntfs-mem-mft",     L"Raise NTFS MemoryUsage=2 & MftZone=4" },
+    { L"NTFS",     L"trim",             L"Ensure NVMe/SSD TRIM (DeleteNotify) enabled" },
+    { L"Storage",  L"nvme-idle",        L"Disable NVMe APST / NOPPME / Disk Sleep" },
+    { L"Storage",  L"ahci-lpm",         L"Disable AHCI HIPM/DIPM Link Power Mgmt" },
+    { L"Storage",  L"pcie-aspm",        L"Disable PCIe ASPM Link Power Mgmt" },
+    { L"Storage",  L"diskperf",         L"Disable Disk Perf Counters & StorPort Telemetry" },
+    { L"Storage",  L"write-cache",      L"Enable Disk Write Caching (Internal Drives)" },
+    { L"Storage",  L"no-flush",         L"Bypass Write-Cache Flushing [UPS/Battery Only!]" },
+    { L"Services", L"sysmain",          L"Stop & disable SysMain (Superfetch)" },
+    { L"Services", L"wsearch",          L"Stop & disable WSearch (Windows Search)" },
+    { L"Services", L"defrag-task",      L"Disable ScheduledDefrag & Storage Sense" },
+    { L"Services", L"vss",              L"Disable Volume Shadow Copy (VSS) service" },
+    { L"Services", L"defender",         L"Disable Defender Real-Time (WdFilter)" },
+    { L"Filters",  L"cloud-filters",    L"Disable Cloud & Bind Minifilters (cldflt/bindflt)" },
+    { L"Kernel",   L"hags",             L"Enable Hardware GPU Scheduling (HwSchMode=2)" },
+    { L"Kernel",   L"paging-exec",      L"Enable DisablePagingExecutive (lock kernel)" },
+    { L"Kernel",   L"lock-memory",      L"Grant SeLockMemoryPrivilege (Large Pages)" },
+    { L"Kernel",   L"manage-volume",    L"Grant SeManageVolumePrivilege (Instant File Init)" },
+    { L"Kernel",   L"mem-compression",  L"Disable Memory Compression & Page Combining" },
+    { L"Network",  L"smb",              L"SMB Throttling OFF & Large MTU ON" },
+    { L"Network",  L"rss",              L"Enable NIC Receive Side Scaling (RSS)" },
+    { L"Network",  L"rsc",              L"Disable NIC RSC & Enable TCP Fast Open" },
+    { L"Network",  L"nic-latency",      L"Disable NIC Interrupt Moderation / EEE / FlowCtrl" },
+    { L"Hardware", L"msi-mode",         L"Enable PCI MSI/MSI-X (NVMe/GPU/NIC/USB)" },
+    { L"Hardware", L"irq-affinity",     L"Steer PCI IRQ Affinity Off Core 0 (>=4 CPUs)" },
+    { L"Hardware", L"usb-power",        L"Disable USB Selective Suspend & USB3 LPM" },
 };
 
 struct DirectIoDlgState {
     HWND mainHwnd = nullptr;
-    HWND chkDry = nullptr, chkAuditAfter = nullptr;
-    HWND lvDrives = nullptr, edLog = nullptr, stBar = nullptr;
-    std::vector<DirectIoRow> rows;
+    HWND chkDry = nullptr, chkAuditAfter = nullptr, chkUsn = nullptr;
+    HWND lvOpts = nullptr, lvDrives = nullptr, edLog = nullptr, stBar = nullptr;
     std::vector<DirectIoDrive> drives;
     bool closed = false;
 };
@@ -1557,38 +1586,58 @@ static void dioAppendLog(DirectIoDlgState* st, int lvl, const std::wstring& msg)
 }
 
 static void dioSetPreset(DirectIoDlgState* st, const DirectIoOptions& o) {
-    const bool vals[13] = {
-        o.ntfsLastAccess, o.ntfs8Dot3, o.ntfsCompression, o.trimEnable,
-        o.disableSysMain, o.disableWSearch,
-        o.disableVssService, o.disableDefenderRealtime,
+    const bool vals[30] = {
+        o.ntfsLastAccess, o.ntfs8Dot3, o.ntfsCompression, o.ntfsEncryption, o.ntfsMemMft, o.trimEnable,
+        o.nvmeIdleOff, o.ahciLpmOff, o.pcieAspmOff, o.diskPerfOff, o.writeCacheOn, o.noFlushBarrier,
+        o.disableSysMain, o.disableWSearch, o.disableScheduledDefrag, o.disableVssService,
+        o.disableDefenderRealtime, o.disableCloudFilters,
         o.enableHags, o.disablePagingExecutive, o.grantLockMemoryPrivilege,
-        o.optimizeSmb, o.enableRss
+        o.grantManageVolumePrivilege, o.disableMemCompression,
+        o.optimizeSmb, o.enableRss, o.disableRsc, o.nicLowLatency,
+        o.enableMsiMode, o.steerIrqOffCore0, o.usbPowerOff
     };
-    for (size_t i = 0; i < st->rows.size() && i < 13; ++i)
-        SendMessageW(st->rows[i].chk, BM_SETCHECK, vals[i] ? BST_CHECKED : BST_UNCHECKED, 0);
+    for (int i = 0; i < 30; ++i)
+        ListView_SetCheckState(st->lvOpts, i, vals[i] ? TRUE : FALSE);
     SendMessageW(st->chkAuditAfter, BM_SETCHECK, o.auditFilters ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(st->chkUsn, BM_SETCHECK, o.deleteUsnJournal ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 static DirectIoOptions dioReadOpts(DirectIoDlgState* st) {
     DirectIoOptions o;
-    auto isOn = [&](int i) {
-        return i < (int)st->rows.size() && SendMessageW(st->rows[i].chk, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    };
-    o.ntfsLastAccess           = isOn(0);
-    o.ntfs8Dot3                = isOn(1);
-    o.ntfsCompression          = isOn(2);
-    o.trimEnable               = isOn(3);
-    o.disableSysMain           = isOn(4);
-    o.disableWSearch           = isOn(5);
-    o.disableVssService        = isOn(6);
-    o.disableDefenderRealtime  = isOn(7);
-    o.enableHags               = isOn(8);
-    o.disablePagingExecutive   = isOn(9);
-    o.grantLockMemoryPrivilege = isOn(10);
-    o.optimizeSmb              = isOn(11);
-    o.enableRss                = isOn(12);
-    o.auditFilters = SendMessageW(st->chkAuditAfter, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    o.dryRun       = SendMessageW(st->chkDry, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    auto isOn = [&](int i) { return ListView_GetCheckState(st->lvOpts, i) != FALSE; };
+    o.ntfsLastAccess             = isOn(0);
+    o.ntfs8Dot3                  = isOn(1);
+    o.ntfsCompression            = isOn(2);
+    o.ntfsEncryption             = isOn(3);
+    o.ntfsMemMft                 = isOn(4);
+    o.trimEnable                 = isOn(5);
+    o.nvmeIdleOff                = isOn(6);
+    o.ahciLpmOff                 = isOn(7);
+    o.pcieAspmOff                = isOn(8);
+    o.diskPerfOff                = isOn(9);
+    o.writeCacheOn               = isOn(10);
+    o.noFlushBarrier             = isOn(11);
+    o.disableSysMain             = isOn(12);
+    o.disableWSearch             = isOn(13);
+    o.disableScheduledDefrag     = isOn(14);
+    o.disableVssService          = isOn(15);
+    o.disableDefenderRealtime    = isOn(16);
+    o.disableCloudFilters        = isOn(17);
+    o.enableHags                 = isOn(18);
+    o.disablePagingExecutive     = isOn(19);
+    o.grantLockMemoryPrivilege   = isOn(20);
+    o.grantManageVolumePrivilege = isOn(21);
+    o.disableMemCompression      = isOn(22);
+    o.optimizeSmb                = isOn(23);
+    o.enableRss                  = isOn(24);
+    o.disableRsc                 = isOn(25);
+    o.nicLowLatency              = isOn(26);
+    o.enableMsiMode              = isOn(27);
+    o.steerIrqOffCore0           = isOn(28);
+    o.usbPowerOff                = isOn(29);
+    o.auditFilters     = SendMessageW(st->chkAuditAfter, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    o.dryRun           = SendMessageW(st->chkDry, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    o.deleteUsnJournal = SendMessageW(st->chkUsn, BM_GETCHECK, 0, 0) == BST_CHECKED;
     int n = ListView_GetItemCount(st->lvDrives);
     for (int i = 0; i < n && i < (int)st->drives.size(); ++i)
         if (ListView_GetCheckState(st->lvDrives, i))
@@ -1596,11 +1645,10 @@ static DirectIoOptions dioReadOpts(DirectIoDlgState* st) {
     return o;
 }
 
-static void dioRefreshStatus(DirectIoDlgState* st, bool includeSlowNetwork) {
-    if (st->stBar) SetWindowTextW(st->stBar, L"Inspecting live Windows Direct I/O status...");
-    DirectIoStatus ds = queryDirectIoStatus(includeSlowNetwork);
+static void dioRefreshStatus(DirectIoDlgState* st, bool includeSlowQueries) {
+    if (st->stBar) SetWindowTextW(st->stBar, L"Inspecting 30 live Windows Direct I/O settings...");
+    DirectIoStatus ds = queryDirectIoStatus(includeSlowQueries);
 
-    // Preserve ticked scratch drives across refresh
     std::set<std::wstring> ticked;
     int oldN = ListView_GetItemCount(st->lvDrives);
     for (int i = 0; i < oldN && i < (int)st->drives.size(); ++i)
@@ -1610,7 +1658,7 @@ static void dioRefreshStatus(DirectIoDlgState* st, bool includeSlowNetwork) {
     ListView_DeleteAllItems(st->lvDrives);
     for (size_t i = 0; i < st->drives.size(); ++i) {
         const auto& d = st->drives[i];
-        std::wstring desc = format(L"%s  %s  [%s, %.0f GB free / %.0f GB]%s",
+        std::wstring desc = format(L"%s  %s  [%s, %.0f/%.0f GB]%s",
                                    d.letter.c_str(),
                                    d.label.empty() ? L"(No Label)" : d.label.c_str(),
                                    d.fileSystem.c_str(), d.freeGB, d.totalGB,
@@ -1624,18 +1672,20 @@ static void dioRefreshStatus(DirectIoDlgState* st, bool includeSlowNetwork) {
     }
 
     int opt = 0;
-    for (auto& r : st->rows) {
+    for (int i = 0; i < 30; ++i) {
         for (const auto& it : ds.items) {
-            if (it.key == r.key) {
+            if (it.key == kDioDefs[i].key) {
                 if (it.state == DirectIoState::Optimized) ++opt;
                 std::wstring badge = format(L"[%s]", directIoStateName(it.state));
-                SetWindowTextW(r.badge, badge.c_str());
+                ListView_SetItemText(st->lvOpts, i, 2, const_cast<wchar_t*>(badge.c_str()));
+                ListView_SetItemText(st->lvOpts, i, 3, const_cast<wchar_t*>(it.detail.c_str()));
                 break;
             }
         }
     }
-    SetWindowTextW(st->stBar, format(L"Ready | %d/%d Direct I/O settings optimized | User: %s",
-                                     opt, (int)st->rows.size(), ds.currentUser.c_str()).c_str());
+    SetWindowTextW(st->stBar, format(L"Ready | %d/30 optimized | %llu MB RAM | %lu CPUs | %d PCI I/O devices",
+                                     opt, (unsigned long long)ds.ramTotalMB,
+                                     (unsigned long)ds.logicalCpus, (int)ds.pciDevices.size()).c_str());
 }
 
 static LRESULT CALLBACK DirectIoWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1645,88 +1695,84 @@ static LRESULT CALLBACK DirectIoWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         BOOL dark = g.dark ? TRUE : FALSE;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
 
-        // Row 1: Action buttons
-        CreateWindowExW(0, L"BUTTON", L"1-Click Optimize (Rec)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  10, 198, 30, hwnd, (HMENU)DIO_ONECLICK, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Apply Selected",         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 216, 10, 134, 30, hwnd, (HMENU)DIO_APPLY,    nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Restore Defaults",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 356, 10, 142, 30, hwnd, (HMENU)DIO_RESTORE,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Refresh Status",         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 504, 10, 132, 30, hwnd, (HMENU)DIO_REFRESH,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Audit Filters (fltmc)",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 642, 10, 250, 30, hwnd, (HMENU)DIO_AUDIT,    nullptr, nullptr);
+        // Row 1: Primary action buttons
+        CreateWindowExW(0, L"BUTTON", L"1-Click Optimize (Rec)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  10, 194, 30, hwnd, (HMENU)DIO_ONECLICK, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Apply Selected",         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 212, 10, 134, 30, hwnd, (HMENU)DIO_APPLY,    nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Restore Defaults",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 352, 10, 142, 30, hwnd, (HMENU)DIO_RESTORE,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Refresh Status",         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 500, 10, 134, 30, hwnd, (HMENU)DIO_REFRESH,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Run I/O Benchmark",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 640, 10, 294, 30, hwnd, (HMENU)DIO_BENCH,    nullptr, nullptr);
 
-        // Row 2: Presets & Dry-Run
-        CreateWindowExW(0, L"BUTTON", L"Preset: Recommended", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  46, 152, 24, hwnd, (HMENU)DIO_PREC,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Preset: Maximum",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 170, 46, 130, 24, hwnd, (HMENU)DIO_PMAX,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Clear All",           WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 306, 46, 86,  24, hwnd, (HMENU)DIO_PNONE, nullptr, nullptr);
-        st->chkDry = CreateWindowExW(0, L"BUTTON", L"Dry-Run (Preview only)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                     410, 48, 178, 22, hwnd, (HMENU)DIO_DRY, nullptr, nullptr);
-        st->chkAuditAfter = CreateWindowExW(0, L"BUTTON", L"Run fltmc filter audit after apply",
-                                            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 600, 48, 290, 22,
-                                            hwnd, (HMENU)DIO_AUDIT_AFTER, nullptr, nullptr);
+        // Row 2: Audits, ReTrim, Presets & Dry-Run
+        CreateWindowExW(0, L"BUTTON", L"BypassIO + fltmc",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  46, 134, 24, hwnd, (HMENU)DIO_AUDIT,   nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"PCI MSI-X / IRQ",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 152, 46, 128, 24, hwnd, (HMENU)DIO_PCI,     nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Run TRIM Now",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 286, 46, 114, 24, hwnd, (HMENU)DIO_TRIMNOW, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Rec",               WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 410, 46, 52,  24, hwnd, (HMENU)DIO_PREC,    nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Max",               WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 468, 46, 52,  24, hwnd, (HMENU)DIO_PMAX,    nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Clear",             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 526, 46, 58,  24, hwnd, (HMENU)DIO_PNONE,   nullptr, nullptr);
+        st->chkDry = CreateWindowExW(0, L"BUTTON", L"Dry-Run (Preview)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                     596, 48, 148, 22, hwnd, (HMENU)DIO_DRY, nullptr, nullptr);
+        st->chkAuditAfter = CreateWindowExW(0, L"BUTTON", L"Audit after apply", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                            752, 48, 180, 22, hwnd, (HMENU)DIO_AUDIT_AFTER, nullptr, nullptr);
 
-        // Left column: 13 options grouped into 5 sections with live status badges
-        struct RowDef { const wchar_t* sec; const wchar_t* key; const wchar_t* label; };
-        static const RowDef kDefs[13] = {
-            { L"1. NTFS & Storage Stack",                L"ntfs-last-access", L"Disable NTFS Last Access timestamp updates" },
-            { nullptr,                                   L"ntfs-8dot3",       L"Disable NTFS 8.3 short filename creation" },
-            { nullptr,                                   L"ntfs-compression", L"Disable NTFS memory-mapped compression" },
-            { nullptr,                                   L"trim",             L"Ensure NVMe/SSD TRIM (DeleteNotify) enabled" },
-            { L"2. Background Caching & Indexing",       L"sysmain",          L"Stop & disable SysMain (Superfetch)" },
-            { nullptr,                                   L"wsearch",          L"Stop & disable WSearch (Windows Search)" },
-            { L"3. Minifilters & Snapshot Overhead",     L"vss",              L"Disable Volume Shadow Copy (VSS) service" },
-            { nullptr,                                   L"defender",         L"Disable Defender Real-Time (WdFilter)" },
-            { L"4. Kernel Memory, Large Pages & GPU",    L"hags",             L"Enable Hardware GPU Scheduling (HwSchMode=2)" },
-            { nullptr,                                   L"paging-exec",      L"Enable DisablePagingExecutive (lock kernel)" },
-            { nullptr,                                   L"lock-memory",      L"Grant SeLockMemoryPrivilege (Large Pages)" },
-            { L"5. Direct Network I/O",                  L"smb",              L"SMB Throttling OFF & Large MTU ON" },
-            { nullptr,                                   L"rss",              L"Enable NIC Receive Side Scaling (RSS)" },
-        };
-        int y = 80;
-        for (int i = 0; i < 13; ++i) {
-            if (kDefs[i].sec) {
-                if (i > 0) y += 6;
-                CreateWindowExW(0, L"STATIC", kDefs[i].sec, WS_CHILD | WS_VISIBLE,
-                                12, y, 490, 20, hwnd, nullptr, nullptr, nullptr);
-                y += 22;
-            }
-            DirectIoRow r;
-            r.idx = i;
-            r.key = kDefs[i].key;
-            r.label = kDefs[i].label;
-            r.chk = CreateWindowExW(0, L"BUTTON", kDefs[i].label, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                    20, y, 366, 22, hwnd, (HMENU)(INT_PTR)(DIO_CHK_BASE + i), nullptr, nullptr);
-            r.badge = CreateWindowExW(0, L"STATIC", L"[...]", WS_CHILD | WS_VISIBLE | SS_RIGHT,
-                                      392, y + 2, 110, 20, hwnd, (HMENU)(INT_PTR)(DIO_ST_BASE + i), nullptr, nullptr);
-            st->rows.push_back(r);
-            y += 24;
+        // Left column: 30-item Direct I/O live checklist ListView
+        CreateWindowExW(0, L"STATIC", L"Direct I/O Optimizations (30 settings across NTFS, Storage/NVMe, Services, Kernel, Network, Hardware):",
+                        WS_CHILD | WS_VISIBLE, 12, 78, 560, 20, hwnd, nullptr, nullptr, nullptr);
+        st->lvOpts = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, nullptr,
+                                     WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS,
+                                     12, 100, 560, 448, hwnd, (HMENU)DIO_LV, nullptr, nullptr);
+        ListView_SetExtendedListViewStyle(st->lvOpts, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        LVCOLUMNW oc{};
+        oc.mask = LVCF_TEXT | LVCF_WIDTH;
+        oc.pszText = const_cast<wchar_t*>(L"Group");        oc.cx = 78;  ListView_InsertColumn(st->lvOpts, 0, &oc);
+        oc.pszText = const_cast<wchar_t*>(L"Optimization"); oc.cx = 236; ListView_InsertColumn(st->lvOpts, 1, &oc);
+        oc.pszText = const_cast<wchar_t*>(L"State");        oc.cx = 86;  ListView_InsertColumn(st->lvOpts, 2, &oc);
+        oc.pszText = const_cast<wchar_t*>(L"Live Detail");  oc.cx = 140; ListView_InsertColumn(st->lvOpts, 3, &oc);
+        for (int i = 0; i < 30; ++i) {
+            LVITEMW it{};
+            it.mask = LVIF_TEXT;
+            it.iItem = i;
+            it.pszText = const_cast<wchar_t*>(kDioDefs[i].cat);
+            int row = ListView_InsertItem(st->lvOpts, &it);
+            ListView_SetItemText(st->lvOpts, row, 1, const_cast<wchar_t*>(kDioDefs[i].label));
+            ListView_SetItemText(st->lvOpts, row, 2, const_cast<wchar_t*>(L"[...]"));
         }
 
-        // Right column: Scratch drives checklist + Output log
-        CreateWindowExW(0, L"STATIC", L"Scratch Drives (Clear & Cap VSS Shadows to 401MB):",
-                        WS_CHILD | WS_VISIBLE, 516, 80, 376, 20, hwnd, nullptr, nullptr, nullptr);
+        // Right column: Scratch drives checklist + USN toggle + Output log
+        CreateWindowExW(0, L"STATIC", L"Scratch Drives (VSS cap 401MB / ReTrim targets):",
+                        WS_CHILD | WS_VISIBLE, 582, 78, 352, 20, hwnd, nullptr, nullptr, nullptr);
         st->lvDrives = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, nullptr,
                                        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SHOWSELALWAYS,
-                                       516, 102, 376, 128, hwnd, (HMENU)DIO_DRIVES, nullptr, nullptr);
+                                       582, 100, 352, 104, hwnd, (HMENU)DIO_DRIVES, nullptr, nullptr);
         ListView_SetExtendedListViewStyle(st->lvDrives, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-        LVCOLUMNW col{};
-        col.mask = LVCF_WIDTH;
-        col.cx = 352;
-        ListView_InsertColumn(st->lvDrives, 0, &col);
+        LVCOLUMNW dc{};
+        dc.mask = LVCF_WIDTH;
+        dc.cx = 328;
+        ListView_InsertColumn(st->lvDrives, 0, &dc);
 
-        CreateWindowExW(0, L"STATIC", L"Direct I/O Output Log:", WS_CHILD | WS_VISIBLE,
-                        516, 238, 376, 20, hwnd, nullptr, nullptr, nullptr);
+        st->chkUsn = CreateWindowExW(0, L"BUTTON", L"Also delete USN Change Journal (non-OS drives only)",
+                                     WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 582, 208, 352, 22,
+                                     hwnd, (HMENU)DIO_USN, nullptr, nullptr);
+
+        CreateWindowExW(0, L"STATIC", L"Direct I/O Output & Benchmark Log:", WS_CHILD | WS_VISIBLE,
+                        582, 236, 352, 20, hwnd, nullptr, nullptr, nullptr);
         st->edLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                     WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_HSCROLL,
-                                    516, 260, 376, 286, hwnd, (HMENU)DIO_LOG, nullptr, nullptr);
+                                    582, 258, 352, 290, hwnd, (HMENU)DIO_LOG, nullptr, nullptr);
 
         // Bottom bar: status + Copy / Clear / Close
         st->stBar = CreateWindowExW(0, L"STATIC", L"Ready", WS_CHILD | WS_VISIBLE,
-                                    12, 560, 560, 22, hwnd, (HMENU)DIO_STATUS, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Copy Log",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 582, 554, 98,  30, hwnd, (HMENU)DIO_COPY,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Clear Log", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 686, 554, 98,  30, hwnd, (HMENU)DIO_CLEAR, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Close",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 790, 554, 102, 30, hwnd, (HMENU)DIO_CLOSE, nullptr, nullptr);
+                                    12, 562, 604, 22, hwnd, (HMENU)DIO_STATUS, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Copy Log",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 624, 556, 98,  30, hwnd, (HMENU)DIO_COPY,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Clear Log", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 728, 556, 98,  30, hwnd, (HMENU)DIO_CLEAR, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Close",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 832, 556, 102, 30, hwnd, (HMENU)DIO_CLOSE, nullptr, nullptr);
 
         for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
             SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
         if (g.dark) {
+            SetWindowTheme(st->lvOpts, L"DarkMode_Explorer", nullptr);
+            ListView_SetBkColor(st->lvOpts, C_PANEL);
+            ListView_SetTextBkColor(st->lvOpts, C_PANEL);
+            ListView_SetTextColor(st->lvOpts, C_TEXT);
             SetWindowTheme(st->lvDrives, L"DarkMode_Explorer", nullptr);
             ListView_SetBkColor(st->lvDrives, C_PANEL);
             ListView_SetTextBkColor(st->lvDrives, C_PANEL);
@@ -1766,12 +1812,44 @@ static LRESULT CALLBACK DirectIoWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             LogFn log;
             log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
             runDirectIoFilterAudit(log);
+            runDirectIoBypassAudit(log);
+            return 0;
+        }
+        if (id == DIO_PCI) {
+            LogFn log;
+            log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
+            runDirectIoPciAudit(log);
+            return 0;
+        }
+        if (id == DIO_TRIMNOW) {
+            DirectIoOptions o = dioReadOpts(st);
+            LogFn log;
+            log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
+            runDirectIoTrimNow(o.scratchDrives, o.dryRun, log);
+            return 0;
+        }
+        if (id == DIO_BENCH) {
+            DirectIoOptions o = dioReadOpts(st);
+            std::wstring target = o.scratchDrives.empty() ? L"" : o.scratchDrives[0];
+            SetWindowTextW(st->stBar, L"Running native Win32 unbuffered/Q32 Direct I/O benchmark (32 MB)...");
+            UpdateWindow(st->stBar);
+            LogFn log;
+            log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
+            auto br = runDirectIoBenchmark(target, 32, log);
+            if (br.ok) {
+                SetWindowTextW(st->stBar, format(L"Bench: SeqR %.0f MB/s | SeqW %.0f MB/s | 4K Q1 %.0f IOPS (%.0f us) | Q32 %.0f IOPS",
+                                                 br.seqReadMBs, br.seqWriteMBs, br.rand4kReadQ1Iops,
+                                                 br.rand4kReadQ1AvgUs, br.rand4kReadQ32Iops).c_str());
+            } else {
+                SetWindowTextW(st->stBar, (L"Benchmark failed: " + br.error).c_str());
+            }
             return 0;
         }
         if (id == DIO_ONECLICK || id == DIO_APPLY || id == DIO_RESTORE) {
             DirectIoOptions opts = (id == DIO_ONECLICK) ? DirectIoOptions::Recommended() : dioReadOpts(st);
             if (id == DIO_ONECLICK) {
                 opts.dryRun = SendMessageW(st->chkDry, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                opts.deleteUsnJournal = SendMessageW(st->chkUsn, BM_GETCHECK, 0, 0) == BST_CHECKED;
                 int n = ListView_GetItemCount(st->lvDrives);
                 for (int i = 0; i < n && i < (int)st->drives.size(); ++i)
                     if (ListView_GetCheckState(st->lvDrives, i))
@@ -1782,10 +1860,12 @@ static LRESULT CALLBACK DirectIoWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 return 0;
             }
             if (!opts.dryRun) {
-                const wchar_t* q = (id == DIO_RESTORE)
+                std::wstring q = (id == DIO_RESTORE)
                     ? L"Restore Windows defaults for the selected Direct I/O settings?"
                     : L"Apply the selected Direct I/O optimizations to this Windows installation?";
-                if (MessageBoxW(hwnd, q, L"AtlasKit - Direct I/O Optimizer", MB_ICONQUESTION | MB_YESNO) != IDYES)
+                if (id != DIO_RESTORE && opts.noFlushBarrier)
+                    q += L"\n\nWARNING: 'Bypass Write-Cache Flushing' is selected — only use this on a UPS or laptop battery!";
+                if (MessageBoxW(hwnd, q.c_str(), L"AtlasKit - Direct I/O Optimizer", MB_ICONQUESTION | MB_YESNO) != IDYES)
                     return 0;
             }
             LogFn log;
@@ -1836,12 +1916,12 @@ static void openDirectIoDialog(HWND parent) {
     gDio = &st;
     RECT pr{};
     GetWindowRect(parent, &pr);
-    int w = 920, h = 632;
+    int w = 960, h = 636;
     int x = pr.left + ((pr.right - pr.left) - w) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
     EnableWindow(parent, FALSE);
     HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AtlasKitDirectIO",
-                               L"AtlasKit - Direct I/O Optimizer (NTFS, Minifilters, Kernel Memory, SMB/RSS)",
+                               L"AtlasKit - Direct I/O Optimizer (30 Tweaks, BypassIO, PCI MSI-X & Benchmark)",
                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                                x, y, w, h, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
     MSG msg;

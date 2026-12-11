@@ -883,10 +883,11 @@ public class FxUi {
         $uiSrc -match 'TL_KEEP_FILES' -and $uiSrc -match 'TL_NO_REBOOT' -and
         $uiSrc -match 'TL_HIST_UNDO' -and $uiSrc -match 'TL_EXTPROF'
     ) "src/ui_main.cpp AtlasKitTools controls"
-    Check "Direct I/O GUI dialog exposes 1-Click, Apply, Restore, Audit, Presets, Dry-Run, Scratch Drives, and all 13 items" (
+    Check "Direct I/O GUI dialog exposes 1-Click, Apply, Restore, Audit, PCI, TRIM, Benchmark, Presets, Dry-Run, Scratch Drives, USN, and all 30 items" (
         $uiSrc -match 'AtlasKitDirectIO' -and $uiSrc -match 'DIO_ONECLICK' -and $uiSrc -match 'DIO_APPLY' -and
-        $uiSrc -match 'DIO_RESTORE' -and $uiSrc -match 'DIO_AUDIT' -and $uiSrc -match 'DIO_DRIVES' -and
-        $uiSrc -match 'SeLockMemoryPrivilege' -and $uiSrc -match 'DIO_DRY'
+        $uiSrc -match 'DIO_RESTORE' -and $uiSrc -match 'DIO_AUDIT' -and $uiSrc -match 'DIO_PCI' -and
+        $uiSrc -match 'DIO_TRIMNOW' -and $uiSrc -match 'DIO_BENCH' -and $uiSrc -match 'DIO_USN' -and
+        $uiSrc -match 'DIO_DRIVES' -and $uiSrc -match 'kDioDefs\[30\]' -and $uiSrc -match 'SeManageVolumePrivilege'
     ) "src/ui_main.cpp AtlasKitDirectIO controls"
     Check "GUI cleanup honors keepFiles and noRebootDelete settings" (
         $uiSrc -match 'settingGet\(L"keepFiles"' -and $uiSrc -match 'settingGet\(L"noRebootDelete"' -and
@@ -903,9 +904,11 @@ public class FxUi {
 
     # ---------------------------------------------------------------- 10. hosts block apply / idempotent / undo
     Step "hosts block"
+    $baseBlocked = (Get-Content $hosts | Select-String -Pattern "^0\.0\.0\.0 " | Measure-Object).Count
     $a = Run $exe @("--apply-all", "--group", "telemetry-hosts")
     $blocked = (Get-Content $hosts | Select-String -Pattern "^0\.0\.0\.0 " | Measure-Object).Count
-    Check "hosts apply blocks 31 domains" ($blocked -eq 31) "$blocked lines; $a"
+    $added = $blocked - $baseBlocked
+    Check "hosts apply blocks 31 domains" ($added -eq 31 -or ($a -match "(\d+) host\(s\) blocked, (\d+) already present" -and ([int]$matches[1] + [int]$matches[2]) -eq 31)) "added=$added total=$blocked; $a"
     $a2 = Run $exe @("--apply-all", "--group", "telemetry-hosts")
     Check "second hosts run is idempotent" ($a2 -match "already blocked")
     # --undo with no path is what the GUI Undo button does: it must skip the journal left by
@@ -1027,23 +1030,35 @@ boot=safe
     # ------------------------------------------------- 12b. ElevateTweaks native features
     Step "Direct I/O Optimizer (integrated)"
     $dioSt = Run $exe @("--directio-status")
-    Check "directio-status inspects 13 settings and fixed drives" ($dioSt -match "directio-status: \d+/13 optimized" -and $dioSt -match "SeLockMemoryPrivilege" -and $dioSt -match "directio-drives:") $dioSt
+    Check "directio-status inspects 30 settings, fixed drives, and PCI devices" ($dioSt -match "directio-status: \d+/30 optimized" -and $dioSt -match "SeLockMemoryPrivilege" -and $dioSt -match "SeManageVolumePrivilege" -and $dioSt -match "directio-pci:") $dioSt
     $dioJsRaw = Run $exe @("--directio-status", "--json")
     $dioJsObj = $null
     try { $dioJsObj = $dioJsRaw | ConvertFrom-Json } catch { $dioJsObj = $null }
-    Check "directio-status --json emits valid JSON with 13 settings and fixedDrives" ($null -ne $dioJsObj -and $dioJsObj.settings.Count -eq 13 -and $dioJsObj.fixedDrives.Count -ge 1) $dioJsRaw
+    Check "directio-status --json emits valid JSON with 30 settings, fixedDrives, and pciDevices" ($null -ne $dioJsObj -and $dioJsObj.settings.Count -eq 30 -and $dioJsObj.fixedDrives.Count -ge 1 -and $null -ne $dioJsObj.pciDevices) $dioJsRaw
     $dioAud = Run $exe @("--directio-audit")
     Check "directio-audit enumerates active minifilters via fltmc" ($dioAud -match "Active File System Filter Audit" -and $dioAud -match "Filter Name|Altitude") $dioAud
-    $dioRec = Run $exe @("--directio-recommended", "--dry-run", "--skip", "wsearch", "--scratch-drive", "C:")
-    Check "directio-recommended dry-run honors --skip wsearch and --scratch-drive C:" (
+    $dioByp = Run $exe @("--directio-bypass")
+    Check "directio-bypass audits Windows 11 BypassIO / DirectStorage readiness" ($dioByp -match "BypassIO / DirectStorage Audit" -and $dioByp -match "BypassIo|Storage Type|Drive C:") $dioByp
+    $dioPci = Run $exe @("--directio-pci")
+    Check "directio-pci enumerates PCI Storage/GPU/NIC/USB MSI-X & IRQ affinity" ($dioPci -match "PCI I/O Devices: MSI/MSI-X" -and $dioPci -match "Found \d+ PCI") $dioPci
+    $dioTrim = Run $exe @("--directio-trim", "--dry-run")
+    Check "directio-trim dry-run previews defrag /L /O cleanly" ($dioTrim -match "defrag\.exe [A-Z]: /L /O") $dioTrim
+    $dioBench = Run $exe @("--directio-bench", "--bench-mb", "16")
+    Check "directio-bench runs native unbuffered/Q32 benchmark and removes its temp file" (
+        $dioBench -match "Seq Read" -and $dioBench -match "Seq Write" -and $dioBench -match "4K Rand Read  Q1" -and $dioBench -match "4K Rand Read  Q32" -and
+        @(Get-ChildItem (Join-Path $env:TEMP "atlaskit-dio-bench-*.bin") -ErrorAction SilentlyContinue).Count -eq 0
+    ) $dioBench
+    $dioRec = Run $exe @("--directio-recommended", "--dry-run", "--skip", "wsearch", "--scratch-drive", "C:", "--dio-usn-journal")
+    Check "directio-recommended dry-run honors --skip wsearch, NVMe/PCIe/MSI/IFI, and refuses USN delete on OS drive" (
         $dioRec -match "disablelastaccess 1" -and $dioRec -match "SeLockMemoryPrivilege" -and
-        $dioRec -match "vssadmin\.exe delete shadows /for=C:" -and $dioRec -notmatch "service: WSearch" -and
-        $dioRec -match "dry-run complete"
+        $dioRec -match "SeManageVolumePrivilege" -and $dioRec -match "IdlePowerMode" -and
+        $dioRec -match "MSISupported=1" -and $dioRec -match "REFUSED USN Journal deletion on OS drive" -and
+        $dioRec -notmatch "service: WSearch" -and $dioRec -match "dry-run complete"
     ) $dioRec
     $dioMax = Run $exe @("--directio-max", "--dry-run")
-    Check "directio-max dry-run includes VSS service and Defender Real-Time" ($dioMax -match "Volume Shadow Copy \(VSS\)" -and $dioMax -match "Defender Real-Time") $dioMax
+    Check "directio-max dry-run includes VSS, Defender Real-Time, and cldflt/bindflt" ($dioMax -match "VSS \(Volume Shadow Copy\)" -and $dioMax -match "Defender Real-Time" -and $dioMax -match "cldflt" -and $dioMax -match "bindflt") $dioMax
     $dioRes = Run $exe @("--directio-restore", "--dry-run")
-    Check "directio-restore dry-run previews restoring Windows defaults" ($dioRes -match "disablelastaccess 2" -and $dioRes -match "revoke SeLockMemoryPrivilege" -and $dioRes -match "dry-run complete") $dioRes
+    Check "directio-restore dry-run previews restoring Windows defaults" ($dioRes -match "disablelastaccess 2" -and $dioRes -match "revoke SeLockMemoryPrivilege" -and $dioRes -match "revoke SeManageVolumePrivilege" -and $dioRes -match "dry-run complete") $dioRes
 
     Step "ElevateTweaks native features"
     $hw = Run $exe @("--hwscan")
