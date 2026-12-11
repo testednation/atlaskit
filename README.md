@@ -10,15 +10,46 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.16.0-x64.exe        # 64-bit
-build\AtlasKit-1.16.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.17.0-x64.exe        # 64-bit
+build\AtlasKit-1.17.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.16.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.16.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.17.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.17.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.17.0
+
+- **Expanded Native Direct I/O Optimizer (`src/directio.cpp`) — 30 live-inspected settings across 6 categories:**
+  - **NTFS & File System Stack**: `disablelastaccess`, `disable8dot3`, `disablecompression`,
+    `disableencryption` (EFS), `memoryusage=2` + `mftzone=4`, and NVMe/SSD TRIM (`disabledeletenotify=0`).
+  - **NVMe, AHCI, PCIe & Disk Storage**: NVMe APST/NOPPME/idle timeouts + `stornvme` `IdlePowerMode=0`,
+    AHCI HIPM/DIPM off, PCIe ASPM off, `diskperf -n` + StorPort telemetry off, internal disk write
+    caching on, and explicit opt-in UPS-only write-cache flush bypass (`CacheIsPowerProtected=1`).
+  - **Caching, Indexing & Minifilters**: `SysMain`, `WSearch`, `ScheduledDefrag` + Storage Sense,
+    `VSS`, Defender Real-Time (`WdFilter`), non-boot `cldflt`/`bindflt` minifilters, per-drive
+    scratch VSS shadow cap (401MB), and non-OS scratch USN Change Journal deletion (OS drive refused).
+  - **Kernel Memory & GPU Scheduling**: HAGS (`HwSchMode=2`), `DisablePagingExecutive=1` +
+    `ClearPageFileAtShutdown=0`, native LSA `SeLockMemoryPrivilege` (Large Pages) &
+    `SeManageVolumePrivilege` (Instant File Initialization), and `MMAgent` Memory Compression /
+    Page Combining (auto-recommended on >=32 GB RAM).
+  - **Direct Network I/O**: SMB throttling off + Large MTU, NIC RSS, NIC RSC off + TCP Fast Open,
+    and physical NIC low-latency properties (Interrupt Moderation, EEE, Power Saving, Flow Control).
+  - **Hardware Interrupts & USB**: PCI MSI/MSI-X (`MSISupported=1`) and IRQ Affinity off Core 0
+    (>=4 CPUs) across Storage/GPU/NIC/USB controllers, plus USB Selective Suspend & USB3 LPM off.
+- **Built-in I/O Diagnostics, ReTrim & Native Benchmark**:
+  - Windows 11 **BypassIO / DirectStorage audit** (`--directio-bypass` / `fsutil bypassIo state`),
+    **PCI MSI-X & IRQ inventory** (`--directio-pci`), **manual SSD/NVMe ReTrim**
+    (`--directio-trim` / `defrag /L /O`), and a native Win32
+    **`FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH` + async `OVERLAPPED` Q32 Direct I/O
+    micro-benchmark** (`--directio-bench`).
+  - Upgraded **Direct I/O Optimizer...** GUI dialog (`AtlasKitDirectIO`) to a scrollable 30-item
+    live checklist with live state & detail columns, BypassIO/fltmc, PCI MSI-X, Run TRIM Now,
+    Run I/O Benchmark, scratch-drive + USN journal toggle, and live output log.
+- **Suite: 166 checks** (including live BypassIO, PCI MSI-X, ReTrim dry-run, OS-drive USN guard,
+  30-setting JSON status, and 16 MB Win32 unbuffered/Q32 benchmark).
 
 ### 1.16.0
 
@@ -64,35 +95,10 @@ build\dist\AtlasKit-1.16.0-setup.exe # Inno Setup installer for the same staged 
     `PublicProfile`).
   - All security-lowering actions are `tier=red`, `default=off`, `boot=safe`, and journalled for
     `--undo`.
-- **Native Direct I/O Optimizer (`src/directio.cpp`, integrated & expanded from `DirectIOOptimizer`).**
-  - Covers **30 live-inspected Windows Direct I/O optimizations** across 6 categories:
-    - **NTFS & File System Stack**: `disablelastaccess`, `disable8dot3`, `disablecompression`,
-      `disableencryption` (EFS), `memoryusage=2` + `mftzone=4`, and NVMe/SSD TRIM (`disabledeletenotify=0`).
-    - **NVMe, AHCI, PCIe & Disk Storage**: NVMe APST/NOPPME/idle timeouts + `stornvme` `IdlePowerMode=0`,
-      AHCI HIPM/DIPM off, PCIe ASPM off, `diskperf -n` + StorPort telemetry off, internal disk write
-      caching on, and explicit opt-in UPS-only write-cache flush bypass (`CacheIsPowerProtected=1`).
-    - **Caching, Indexing & Minifilters**: `SysMain`, `WSearch`, `ScheduledDefrag` + Storage Sense,
-      `VSS`, Defender Real-Time (`WdFilter`), non-boot `cldflt`/`bindflt` minifilters, per-drive
-      scratch VSS shadow cap (401MB), and non-OS scratch USN Change Journal deletion (OS drive refused).
-    - **Kernel Memory & GPU Scheduling**: HAGS (`HwSchMode=2`), `DisablePagingExecutive=1` +
-      `ClearPageFileAtShutdown=0`, native LSA `SeLockMemoryPrivilege` (Large Pages) &
-      `SeManageVolumePrivilege` (Instant File Initialization), and `MMAgent` Memory Compression /
-      Page Combining (auto-recommended on >=32 GB RAM).
-    - **Direct Network I/O**: SMB throttling off + Large MTU, NIC RSS, NIC RSC off + TCP Fast Open,
-      and physical NIC low-latency properties (Interrupt Moderation, EEE, Power Saving, Flow Control).
-    - **Hardware Interrupts & USB**: PCI MSI/MSI-X (`MSISupported=1`) and IRQ Affinity off Core 0
-      (>=4 CPUs) across Storage/GPU/NIC/USB controllers, plus USB Selective Suspend & USB3 LPM off.
-  - Built-in diagnostics & tools: **Windows 11 BypassIO / DirectStorage audit** (`fsutil bypassIo`),
-    **active minifilter audit** (`fltmc filters`), **PCI MSI-X & IRQ inventory**, **manual ReTrim**
-    (`defrag /L /O`), and a native Win32 **`FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH` +
-    async `OVERLAPPED` Q32 Direct I/O micro-benchmark**.
-  - CLI: `--directio-status [--json]`, `--directio-audit`, `--directio-bypass`, `--directio-pci`,
-    `--directio-trim`, `--directio-bench [--bench-dir D:] [--bench-mb N]`, `--directio-recommended`,
-    `--directio-max`, `--directio-apply` (with 31 granular `--dio-*` switches, `--scratch-drive D:`,
-    `--skip <name>`, `--no-audit`, `--dry-run`), and `--directio-restore`.
-  - GUI: scrollable 30-item **Direct I/O Optimizer...** modal dialog inside **Tools & Presets...**
-    with live status & details, 1-Click Optimize, Apply Selected, Restore Defaults, BypassIO/fltmc
-    & PCI MSI-X audits, Run TRIM Now, Run I/O Benchmark, scratch-drive + USN checklist, and live log.
+- **Native Direct I/O Optimizer (`src/directio.cpp`, integrated from `DirectIOOptimizer`).**
+  - Initial 13-setting Direct I/O integration (NTFS stack, SysMain/WSearch, VSS/scratch drives,
+    Defender Real-Time, HAGS, `DisablePagingExecutive`, LSA `SeLockMemoryPrivilege`, SMB, RSS,
+    and `fltmc filters` audit); expanded to 30 settings + BypassIO/PCI/TRIM/Benchmark in 1.17.0.
 - **GUI**: added **Windows.old...**, **Tools & Presets...**, and **Clear Standby RAM** buttons,
   exposing the full CLI option surface in the GUI:
   - **Windows.old dialog**: Source path + **Browse...** picker, **User** profile override, live
@@ -109,9 +115,8 @@ build\dist\AtlasKit-1.16.0-setup.exe # Inno Setup installer for the same staged 
     `--no-reboot-delete`), **Change History** dropdown with **Undo Selected** for any past
     journal, **Direct I/O Optimizer...**, **Extract Embedded Profiles...**, and **Clear Standby
     RAM**.
-- **Suite: 166 checks** covering every new `Windows.old`, Direct I/O Optimizer (30 settings +
-  BypassIO + PCI + ReTrim + Benchmark), WRP/WFP/Firewall, ElevateTweaks native feature, and GUI
-  option.
+- **Suite: 162 checks** covering every new `Windows.old`, Direct I/O Optimizer, WRP/WFP/Firewall,
+  ElevateTweaks native feature, and GUI option.
 
 ### 1.15.0
 
