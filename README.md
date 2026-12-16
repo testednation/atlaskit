@@ -10,15 +10,23 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.19.0-x64.exe        # 64-bit
-build\AtlasKit-1.19.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.20.0-x64.exe        # 64-bit
+build\AtlasKit-1.20.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.19.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.19.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.20.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.20.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.20.0
+
+- **Zero-Telemetry & Spying Verifier (`--check-spying` / `--privacy-verify` [`--json`] + GUI `Verify Zero Spying`):**
+  - Full 23-check pass/fail verifier across 8 OS diagnostic/CEIP/WER/OneSettings/Feedback/Tailored policies, 8 AI & spying policies (Copilot, Recall, Click to Do, Generative AI deny, Advertising ID, Activity Feed/Timeline, Upload User Activities, Typing/Input personalization), Registry `WMI\Autologger\*` & live `QueryAllTracesW` ETW sessions (distinguishing active leaks from kernel-locked boot traces already set `Start=0`), `EventLog` service & all `WINEVT\Channels\*`, 17 telemetry/spying services, CEIP/AppCompat/Feedback scheduled tasks, and core telemetry hosts block.
+  - Exits `0` on `VERDICT: CLEAN` (or `CLEAN (REBOOT PENDING)`) and `3` on `VERDICT: LEAKS FOUND`, printing exact remediation commands for every detected leak.
+  - Added **Verify Zero Spying** button in **Tools & Presets... -> System Suites...** (`AtlasKitSuites`, keeping `AtlasKitMain` 18/18 tooltips intact).
+- **Verified:** **200/200** functional tests passed (`0 failed`) across `x64` & `x86` builds (18 embedded profiles, 255 groups, 2,190 actions, `curatedLost=0`).
 
 ### 1.19.0
 

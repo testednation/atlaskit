@@ -23,7 +23,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Version = "1.19.0"          # keep in step with AK_VERSION in src/atlas.h
+$Version = "1.20.0"          # keep in step with AK_VERSION in src/atlas.h
 $here = $PSScriptRoot
 
 function Test-Admin {
