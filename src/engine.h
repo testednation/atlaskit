@@ -178,6 +178,7 @@ bool regWrite(const std::wstring& fullPath, const std::wstring& value, const std
 bool isAdmin();
 std::wstring expandEnv(const std::wstring& in);
 bool pathBootCritical(const std::wstring& path);
+bool pathAllowedForDelete(const std::wstring& path, std::wstring& why);
 
 // ACL fallback (acl.cpp): take ownership + grant Administrators when a write is denied.
 bool grantAdminRegAccess(const std::wstring& rootName, const std::wstring& sub,

@@ -98,13 +98,17 @@ static bool underRoot(const std::wstring& p, const std::wstring& root) {
     return p.size() == root.size() || p[root.size()] == L'\\';
 }
 
-static bool allowedRoot(const std::wstring& path, std::wstring& why) {
+bool pathAllowedForDelete(const std::wstring& path, std::wstring& why) {
     std::wstring p = lower(normalizePath(path));
     for (const wchar_t* r : kAllowedRoots) {
         if (underRoot(p, lower(expand(r)))) return true;
     }
     why = L"refused: outside the deletion allow-list (this is how the corpus broke installs)";
     return false;
+}
+
+static bool allowedRoot(const std::wstring& path, std::wstring& why) {
+    return pathAllowedForDelete(path, why);
 }
 
 // Exact non-boot-critical files that live inside otherwise boot-critical directories:

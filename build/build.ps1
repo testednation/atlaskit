@@ -1,4 +1,4 @@
-# AtlasKit build — MinGW-w64 (w64devkit). No MSVC, no CMake, no external libs.
+﻿# AtlasKit build — MinGW-w64 (w64devkit). No MSVC, no CMake, no external libs.
 # Usage:  powershell -ExecutionPolicy Bypass -File build\build.ps1 [-Release] [-Arch x64|x86|both]
 #   Output is versioned: build\AtlasKit-<ver>-x64.exe / build\AtlasKit-<ver>-x86.exe
 #   Stable aliases AtlasKit.exe / AtlasKit32.exe are copied alongside so scripts keep working.
@@ -64,7 +64,8 @@ function Build-Target {
     if ($Name -eq "x64") { $flags += "-Wl,--high-entropy-va" }   # ASLR entropy needs a 64-bit image
     $libs = @("-lwindowsapp", "-ltaskschd", "-ldismapi", "-lole32", "-loleaut32", "-luuid",
               "-ladvapi32", "-lbcrypt", "-lpowrprof", "-ldwmapi", "-lcomctl32", "-luxtheme",
-              "-lshlwapi", "-lshell32", "-luser32", "-lgdi32", "-lrstrtmgr")
+              "-lshlwapi", "-lshell32", "-luser32", "-lgdi32", "-lrstrtmgr",
+              "-liphlpapi", "-lws2_32", "-lpsapi")
 
     Write-Host "compiling $($sources.Count) source file(s) for $Name..."
     & "$bin\$Triple-g++.exe" @flags @sources (Join-Path $obj "atlas-kit.res") @libs

@@ -8,10 +8,10 @@
 
 // One place for the version: build.ps1 reads AK_VERSION out of this file, puts it in the
 // executable name and hands it to windres for the VERSIONINFO block.
-#define AK_VERSION L"1.17.0"
-#define AK_VERSION_RC 1,17,0,0
-#define AK_VERSION_STR "1.17.0.0"
-#define AK_VERSION_ANSI "1.17.0"
+#define AK_VERSION L"1.18.0"
+#define AK_VERSION_RC 1,18,0,0
+#define AK_VERSION_STR "1.18.0.0"
+#define AK_VERSION_ANSI "1.18.0"
 
 namespace ak {
 

@@ -5,6 +5,7 @@
 #include "winold.h"
 #include "elevate_feat.h"
 #include "directio.h"
+#include "adv_features.h"
 
 namespace {
 using namespace ak;
@@ -232,11 +233,19 @@ int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool 
     }
     log.info(L"journal: " + jpath);
 
-    if (wantPoint)
+    if (wantPoint) {
         e.createRestorePoint(L"AtlasKit: before applying tweaks");
-    else
+        bool hasRisky = false;
+        for (const Action* a : sel)
+            if (a->boot == BOOT_RISKY || iStartsWith(a->id, L"bcd.")) { hasRisky = true; break; }
+        if (hasRisky) {
+            log.info(L"pre-risky safety backup: exporting BCD & key registry subtrees...");
+            createSafetyBackup(L"", false, log);
+        }
+    } else {
         log.warn(L"restore point skipped (--no-restore-point or restorePoint=off) — "
                  L"the journal still records every change");
+    }
 
     // Borrow TrustedInstaller only for the mutation phase: the journal and the restore
     // point must be created with the administrator token.
@@ -582,6 +591,9 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--clear-standby", L"--close-lockers",
             L"--delete-system-files", L"--diagnose",
             L"--dio-8dot3", L"--dio-ahci-lpm", L"--dio-cloud-filters", L"--dio-compression",
+            L"--autoruns", L"--backup-safety", L"--clean-caches", L"--dism-cleanup",
+            L"--gpu-audit", L"--latency-audit", L"--net-audit", L"--net-bench",
+            L"--power-audit", L"--power-restore", L"--power-tune", L"--reapply-drifted",
             L"--dio-defender", L"--dio-defrag-task", L"--dio-diskperf", L"--dio-encryption",
             L"--dio-hags", L"--dio-irq-affinity", L"--dio-last-access", L"--dio-lock-memory",
             L"--dio-manage-volume", L"--dio-mem-compression", L"--dio-msi-mode", L"--dio-nic-latency",
@@ -609,6 +621,11 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--user", L"--only", L"--app", L"--conflict",
             L"--preset", L"--extract-profiles",
             L"--scratch-drive", L"--skip", L"--bench-dir", L"--bench-mb",
+            L"--autoruns-disable", L"--autoruns-restore", L"--autoruns-test",
+            L"--export-diff", L"--export-profile",
+            L"--boost", L"--park", L"--hetero", L"--cache-dir",
+            L"--net-dns", L"--net-adapter", L"--net-tcp", L"--net-host", L"--net-port", L"--net-samples",
+            L"--import-profile", L"--backup-dir",
         };
         for (int i = 1; i < argc; ++i) {
             std::wstring t = argv[i];
@@ -747,6 +764,24 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"                               --dio-nic-latency, --dio-msi-mode, --dio-irq-affinity, --dio-usb-power");
         log.info(L"  --scratch-drive D:           clear & cap VSS shadow storage to 401MB on D: (repeatable)");
         log.info(L"  --skip NAME / --no-audit     exclude a Direct I/O tweak from --directio-recommended/--directio-max");
+        log.info(L"  --latency-audit              live timer resolution (NtQueryTimerResolution), BCD clocks & drivers");
+        log.info(L"  --autoruns                   list Run/RunOnce, Startup folders & Shell Extension entries");
+        log.info(L"  --autoruns-disable ID        reversibly move a Run/RunOnce entry to AutorunsDisabled (--dry-run ok)");
+        log.info(L"  --autoruns-restore ID        restore a previously disabled Autoruns entry");
+        log.info(L"  --export-diff FILE.json      export live snapshot verification & drifted actions as JSON");
+        log.info(L"  --export-profile FILE.conf   export currently holding curated actions as a portable .conf");
+        log.info(L"  --reapply-drifted [--group G] re-apply only drifted verified tweaks (supports --dry-run)");
+        log.info(L"  --power-audit                detect CPU hybrid P/E-core topology & hidden power scheme settings");
+        log.info(L"  --power-tune [--park off|default] [--boost aggressive|efficient|off] [--hetero perf|default]");
+        log.info(L"  --power-restore              restore Windows default core parking, boost & hetero policy");
+        log.info(L"  --clean-caches [--dism-cleanup] [--dry-run]  clean DX/NVIDIA/AMD shader, Temp & WU caches");
+        log.info(L"  --net-audit                  inspect active NICs, DNS, Auto-DoH, TCP congestion & Teredo");
+        log.info(L"  --net-dns cloudflare|quad9|nextdns|dhcp [--net-adapter NAME] [--dry-run]");
+        log.info(L"  --net-tcp bbr2|cubic|ctcp    set TCP congestion provider (--dry-run ok)");
+        log.info(L"  --net-bench [--net-host H] [--net-port P] [--net-samples N]  TCP latency & jitter benchmark");
+        log.info(L"  --gpu-audit                  live GPU/display audit (MPO, HAGS, FSO, VRR, NV telemetry, AMD ULPS)");
+        log.info(L"  --import-profile FILE.conf [--apply]  statically audit external .conf safety & conflicts");
+        log.info(L"  --backup-safety [--backup-dir DIR] [--dry-run]  export BCD store & key registry subtrees");
         return 0;
     }
 
@@ -993,6 +1028,125 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             DirectIoSummary sum = dioRest ? restoreDirectIo(opts, log) : applyDirectIo(opts, log);
             return sum.errors == 0 ? 0 : 3;
         }
+    }
+
+    // ---- 1.18.0 Native Suites (Latency, Autoruns, Export/Drift, Power, Caches, Network, GPU, Import/Backup) ----
+    if (hasFlag(argc, argv, L"--latency-audit")) {
+        runLatencyAudit(log);
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--autoruns")) {
+        std::wstring testKey = trim(flagValue(argc, argv, L"--autoruns-test"));
+        auto items = scanAutoruns(testKey);
+        printAutoruns(items, log);
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--autoruns-disable")) {
+        std::wstring target = trim(flagValue(argc, argv, L"--autoruns-disable"));
+        std::wstring testKey = trim(flagValue(argc, argv, L"--autoruns-test"));
+        if (target.empty()) { log.err(L"--autoruns-disable requires an entry id or name"); return 2; }
+        Journal j;
+        std::wstring jpath;
+        if (!dry) {
+            std::wstring jdir = dataDir() + L"\\journal";
+            ensureDir(jdir);
+            jpath = newJournalPath(jdir);
+            j.open(jpath);
+        }
+        std::wstring st;
+        bool ok = disableAutorun(target, dry, testKey, dry ? nullptr : &j, st);
+        if (!dry) { j.close(); dropEmptyJournal(jpath); }
+        if (ok) log.info(L"autoruns-disable: " + st);
+        else log.err(L"autoruns-disable: " + st);
+        return ok ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--autoruns-restore")) {
+        std::wstring target = trim(flagValue(argc, argv, L"--autoruns-restore"));
+        std::wstring testKey = trim(flagValue(argc, argv, L"--autoruns-test"));
+        if (target.empty()) { log.err(L"--autoruns-restore requires an entry id or name"); return 2; }
+        std::wstring st;
+        bool ok = restoreAutorun(target, dry, testKey, st);
+        if (ok) log.info(L"autoruns-restore: " + st);
+        else log.err(L"autoruns-restore: " + st);
+        return ok ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--export-diff")) {
+        std::wstring out = trim(flagValue(argc, argv, L"--export-diff"));
+        if (out.empty()) { log.err(L"--export-diff requires a file path"); return 2; }
+        DiffExportStats ds;
+        return exportDiffJson(m, out, ds, log) ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--export-profile")) {
+        std::wstring out = trim(flagValue(argc, argv, L"--export-profile"));
+        if (out.empty()) { log.err(L"--export-profile requires a file path"); return 2; }
+        int cnt = 0;
+        return exportCurrentProfile(m, out, cnt, log) ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--reapply-drifted")) {
+        return reapplyDrifted(m, groups, dry, expert, wantPoint, log);
+    }
+    if (hasFlag(argc, argv, L"--power-audit")) {
+        scanPowerTopology(log);
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--power-tune") || hasFlag(argc, argv, L"--power-restore")) {
+        PowerTuneOptions po;
+        po.boostMode = trim(flagValue(argc, argv, L"--boost"));
+        po.parkMode = trim(flagValue(argc, argv, L"--park"));
+        po.heteroMode = trim(flagValue(argc, argv, L"--hetero"));
+        po.restoreDefaults = hasFlag(argc, argv, L"--power-restore");
+        po.dryRun = dry;
+        return tunePowerPlan(po, log) ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--clean-caches")) {
+        bool doDism = hasFlag(argc, argv, L"--dism-cleanup");
+        std::wstring extra = trim(flagValue(argc, argv, L"--cache-dir"));
+        cleanSystemCaches(dry, doDism, extra, log);
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--net-audit")) {
+        runNetworkAudit(log);
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--net-dns")) {
+        std::wstring preset = trim(flagValue(argc, argv, L"--net-dns"));
+        std::wstring adapter = trim(flagValue(argc, argv, L"--net-adapter"));
+        return configureNetworkDns(preset, adapter, dry, log) ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--net-tcp")) {
+        std::wstring prov = trim(flagValue(argc, argv, L"--net-tcp"));
+        return configureTcpCongestion(prov, dry, log) ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--net-bench")) {
+        std::wstring host = trim(flagValue(argc, argv, L"--net-host"));
+        std::wstring portS = trim(flagValue(argc, argv, L"--net-port"));
+        std::wstring sampS = trim(flagValue(argc, argv, L"--net-samples"));
+        int port = portS.empty() ? 443 : _wtoi(portS.c_str());
+        int samples = sampS.empty() ? 5 : _wtoi(sampS.c_str());
+        NetBenchResult nb = runNetworkBenchmark(host, port, samples, log);
+        return nb.ok ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--gpu-audit")) {
+        runGpuDisplayAudit(log);
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--import-profile")) {
+        std::wstring p = trim(flagValue(argc, argv, L"--import-profile"));
+        if (p.empty()) { log.err(L"--import-profile requires a .conf file path"); return 2; }
+        ImportAuditReport rep = validateImportProfile(p, m, log);
+        if (!rep.parsedOk) return 3;
+        if (hasFlag(argc, argv, L"--apply")) {
+            std::vector<const Action*> safeSel;
+            for (const auto& a : rep.imported.actions) if (a.usable()) safeSel.push_back(&a);
+            if (safeSel.empty()) { log.warn(L"import-profile: no safe actions to apply"); return 1; }
+            return runApply(safeSel, dry, expert, wantPoint, wantTi, assumeYes, verbose, e, log);
+        }
+        return (rep.refusedBootCritical + rep.refusedAllowList + rep.refusedBootNever) == 0 ? 0 : 4;
+    }
+    if (hasFlag(argc, argv, L"--backup-safety")) {
+        std::wstring dir = trim(flagValue(argc, argv, L"--backup-dir"));
+        SafetyBackupResult br = createSafetyBackup(dir, dry, log);
+        return br.ok ? 0 : 3;
     }
 
     // ---- Windows.old scan / ACL fix / extract / restore ----

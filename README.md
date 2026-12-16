@@ -10,15 +10,32 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.17.0-x64.exe        # 64-bit
-build\AtlasKit-1.17.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.18.0-x64.exe        # 64-bit
+build\AtlasKit-1.18.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.17.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.17.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.18.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.18.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.18.0
+
+- **New Redesigned App Icon (`res\atlas-kit.png` / 7-size `res\atlas-kit.ico`)**: crisp dark-obsidian rounded tile with brushed-metal & cyan geometric "A" compass emblem (`16`–`256` px).
+- **10 New Native Suites & Curated Windows 11 Profiles (`src\adv_features.cpp`, `profiles\winupdate.conf`, `profiles\win11-modern.conf`, `profiles\gpu-display.conf`)**:
+  1. **Latency, Timer Resolution & DPC/ISR Driver Audit (`--latency-audit`)**: live `NtQueryTimerResolution` (current/min/max in ms), `GlobalTimerResolutionRequests`, BCD clock flags, and tracked kernel drivers (`EnumDeviceDrivers`).
+  2. **Startup / Autoruns & Shell Extension Auditor (`--autoruns`, `--autoruns-disable`, `--autoruns-restore`)**: scans `HKLM`/`HKCU` `Run`/`RunOnce`, Startup folders, and Shell Context Menu / Icon Overlay extensions; reversible disable moves entries to `AutorunsDisabled` with journalling.
+  3. **Live Diff JSON Export, Portable Profile Export & Drift Auto-Repair (`--export-diff`, `--export-profile`, `--reapply-drifted`)**: exports machine verification state as JSON or a reusable `.conf` profile, and selectively re-applies only drifted verified tweaks.
+  4. **Windows Update & Driver Control (`profiles\winupdate.conf`)**: `ExcludeWUDriversInQualityUpdate=1`, `NoAutoRebootWithLoggedOnUsers=1`, `AUOptions=2`, `TargetReleaseVersion` (`Windows 11` / `24H2`), and preview build prompt suppression.
+  5. **Windows 11 24H2/25H2 Shell, Ads & Edge Debloat (`profiles\win11-modern.conf`)**: Edge Startup Boost/Shopping/Collections off, Photos AI off, Start Menu Iris/Account notifications off, Settings Home hidden, Taskbar End Task enabled, and reversible classic context menu.
+  6. **CPU Hybrid P/E-Core Topology & Deep Power Plan Tuner (`--power-audit`, `--power-tune`, `--power-restore`)**: native `GetLogicalProcessorInformationEx` hybrid detection + `PowrProf` core parking, processor boost mode, heterogeneous thread scheduling, and idle promote/demote tuning.
+  7. **Storage, Shader & System Cache Cleaner (`--clean-caches [--dism-cleanup]`)**: safe allow-listed, junction-safe cleaner for DirectX/NVIDIA/AMD shader caches, Temp, WU Downloads, Delivery Optimization cache, and optional `DISM /StartComponentCleanup`.
+  8. **Network Stack, DoH DNS, TCP Congestion & Ping Jitter Suite (`--net-audit`, `--net-dns`, `--net-tcp`, `--net-bench`)**: `GetAdaptersAddresses` NIC/DNS/NetBIOS/Auto-DoH/TCP congestion/Teredo audit, Cloudflare/Quad9/NextDNS/DHCP DoH switcher, BBR2/CUBIC/CTCP selector, and native Winsock TCP latency & jitter micro-benchmark.
+  9. **GPU & Display Low-Latency Suite (`profiles\gpu-display.conf`, `--gpu-audit`)**: MPO (`OverlayTestMode=5`), Windowed-Game VRR/Flip (`SwapEffectUpgradeEnable=1`), global FSO control, `NvTelemetryContainer` disable, and live adapter/MPO/HAGS/FSO/AMD ULPS audit.
+  10. **Safe External Profile Import Validator & Pre-Risky Safety Backup (`--import-profile`, `--backup-safety`)**: statically enforces `pathBootCritical()`, deletion allow-list, `boot=never`, boot/system-start service refusal, and `arbitrateByTarget()` conflict preview before applying third-party `.conf` files; exports BCD store (`bcd.bak`) + key registry subtrees automatically before `boot=risky` / `bcd.*` runs.
+- **GUI**: Added **1.18 Suites...** (`AtlasKitSuites` modal dialog) inside **Tools & Presets...** exposing all new audits, power/cache/network/export/import/backup actions without altering `AtlasKitMain`'s 18/18 tooltips.
+- **Manifest**: 18 embedded profiles (`252` groups, `2,157` actions, `curatedLost=0`).
 
 ### 1.17.0
 

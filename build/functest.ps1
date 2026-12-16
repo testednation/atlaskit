@@ -12,8 +12,8 @@ $exe32 = Join-Path $root "build\AtlasKit32.exe"
 # The shipped manifest, asserted exactly so a half-parsed profile cannot slip through. Counted
 # before any test profile is written: this used to expect 232/1770, which only matched when a
 # leftover throwaway profile from an interrupted run was still in the build profiles folder.
-$ExpectGroups = 249
-$ExpectActions = 2136
+$ExpectGroups = 252
+$ExpectActions = 2157
 $prof = Join-Path $root "build\profiles"
 
 # ProgramData is normally in the environment, but a stripped service shell can leave it
@@ -1077,7 +1077,7 @@ boot=safe
     Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
     $ep = Run $exe @("--extract-profiles", $epDir)
     $epCnt = @(Get-ChildItem (Join-Path $epDir "*.conf") -ErrorAction SilentlyContinue).Count
-    Check "extract-profiles dumps all embedded .conf files" ($ep -match "extracted 15 profile" -and $epCnt -eq 15) $ep
+    Check "extract-profiles dumps all embedded .conf files" ($ep -match "extracted 18 profile" -and $epCnt -eq 18) $ep
     Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
 
     # ------------------------------------------------- 12c. Windows.old scan / fix-acl / extract / Soldier Mode restore
@@ -1116,17 +1116,17 @@ boot=safe
     reg save $woSeed "$woRoot\Windows\System32\config\SOFTWARE" /y 2>&1 | Out-Null
     reg delete $woSeed /f 2>&1 | Out-Null
 
-    # Lock sub\ and sub\locked.txt to SYSTEM-only (same shape as real Windows.old TrustedInstaller ACLs)
-    $ds = New-Object System.Security.AccessControl.DirectorySecurity
-    $ds.SetAccessRuleProtection($true, $false)
-    $ds.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
-        "NT AUTHORITY\SYSTEM", "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow")))
-    Set-Acl -Path "$woRoot\Program Files\MockApp\sub" -AclObject $ds
+    # Lock sub\locked.txt first, then parent sub\ to SYSTEM-only (same shape as real Windows.old TrustedInstaller ACLs)
     $fs = New-Object System.Security.AccessControl.FileSecurity
     $fs.SetAccessRuleProtection($true, $false)
     $fs.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
         "NT AUTHORITY\SYSTEM", "FullControl", "None", "None", "Allow")))
     Set-Acl -Path "$woRoot\Program Files\MockApp\sub\locked.txt" -AclObject $fs
+    $ds = New-Object System.Security.AccessControl.DirectorySecurity
+    $ds.SetAccessRuleProtection($true, $false)
+    $ds.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+        "NT AUTHORITY\SYSTEM", "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow")))
+    Set-Acl -Path "$woRoot\Program Files\MockApp\sub" -AclObject $ds
 
     $ws = Run $exe @("--winold-scan", "--winold", $woRoot, "--winold-target", $woLive)
     Check "winold-scan finds MockApp, flags ACL-BLOCKED, and excludes Windows Defender" `
@@ -1235,6 +1235,108 @@ boot=safe
     if (Test-Path "$jo\inner") { cmd /c rmdir "`"$jo\inner`"" | Out-Null }
     Remove-Item $jo -Force -Recurse -ErrorAction SilentlyContinue
     Remove-Item $jt3 -Force -Recurse -ErrorAction SilentlyContinue
+
+    # ---------------------------------------------------------------- 12d. AtlasKit 1.18.0 Suites (Features 1-10)
+    Step "AtlasKit 1.18.0 native suites (features 1-10)"
+    $latOut = Run $exe @("--latency-audit")
+    Check "1.18 --latency-audit reports timer resolution and drivers" `
+        ($latOut -match "Timer Resolution" -and $latOut -match "Loaded Drivers") $latOut
+
+    # Feature 2: Autoruns scan + reversible disable/restore in throwaway HKCU sandbox
+    $arKey = "HKCU\Software\AtlasKitFuncTestAutoruns"
+    reg add $arKey /v "DemoStartup" /t REG_SZ /d "notepad.exe" /f 2>&1 | Out-Null
+    $arScan = Run $exe @("--autoruns", "--autoruns-test", $arKey)
+    Check "1.18 --autoruns scans sandbox Run key" ($arScan -match "DemoStartup") $arScan
+    $arDis = Run $exe @("--autoruns-disable", "DemoStartup", "--autoruns-test", $arKey)
+    $arDisExists = (reg query "$arKey\AutorunsDisabled" /v "DemoStartup" 2>&1 | Out-String)
+    Check "1.18 --autoruns-disable moves entry to AutorunsDisabled" `
+        ($arDis -match "reversible" -and $arDisExists -match "notepad.exe") $arDis
+    $arRest = Run $exe @("--autoruns-restore", "DemoStartup", "--autoruns-test", $arKey)
+    $arBack = (reg query $arKey /v "DemoStartup" 2>&1 | Out-String)
+    Check "1.18 --autoruns-restore moves entry back" `
+        ($arRest -match "moved" -and $arBack -match "notepad.exe") $arRest
+    reg delete $arKey /f 2>&1 | Out-Null
+
+    # Feature 3: Diff JSON export + Portable Profile export + Re-apply drifted dry-run
+    $diffJson = Join-Path $env:TEMP "atlaskit-functest-diff.json"
+    $expConf = Join-Path $env:TEMP "atlaskit-functest-live.conf"
+    Remove-Item $diffJson,$expConf -Force -ErrorAction SilentlyContinue
+    $dfOut = Run $exe @("--export-diff", $diffJson)
+    Check "1.18 --export-diff writes valid JSON" `
+        ($dfOut -match "export-diff: wrote" -and (Test-Path $diffJson) -and ((Get-Content $diffJson -Raw) -match '"drifted"')) $dfOut
+    $epOut = Run $exe @("--export-profile", $expConf)
+    Check "1.18 --export-profile writes portable .conf" `
+        ($epOut -match "export-profile: wrote" -and (Test-Path $expConf) -and ((Get-Content $expConf -Raw) -match "\[group exported-live\]")) $epOut
+    $rdOut = Run $exe @("--reapply-drifted", "--dry-run")
+    Check "1.18 --reapply-drifted --dry-run runs cleanly" ($rdOut -match "reapply-drifted:") $rdOut
+    Remove-Item $diffJson,$expConf -Force -ErrorAction SilentlyContinue
+
+    # Features 4, 5, 9: Curated groups present and dry-run cleanly
+    $wuOut = Run $exe @("--dry-run", "--group", "winupdate")
+    Check "1.18 winupdate group previews all 7 actions" ($wuOut -match "winupdate.exclude.drivers" -and $wuOut -match "7 previewed") $wuOut
+    $w11Out = Run $exe @("--dry-run", "--group", "win11-ai-shell")
+    Check "1.18 win11-ai-shell group previews all 9 actions" ($w11Out -match "win11.taskbar.endtask" -and $w11Out -match "9 previewed") $w11Out
+    $gpuGrpOut = Run $exe @("--dry-run", "--group", "gpu-display")
+    Check "1.18 gpu-display group previews all 5 actions" ($gpuGrpOut -match "gpu.mpo.disable" -and $gpuGrpOut -match "5 previewed") $gpuGrpOut
+
+    # Feature 6: CPU Hybrid Topology & Power Plan audit + dry-run tune
+    $pwAud = Run $exe @("--power-audit")
+    Check "1.18 --power-audit detects CPU topology and active power scheme" `
+        ($pwAud -match "CPU Topology" -and $pwAud -match "Active Scheme") $pwAud
+    $pwTune = Run $exe @("--power-tune", "--park", "off", "--boost", "aggressive", "--hetero", "perf", "--dry-run")
+    Check "1.18 --power-tune --dry-run previews core park, boost & hetero" `
+        ($pwTune -match "Core Parking" -and $pwTune -match "Boost Mode" -and $pwTune -match "Heterogeneous") $pwTune
+
+    # Feature 7: Storage & Shader Cache cleaner (throwaway safe dir + junction guard)
+    $ccDir = Join-Path $env:TEMP "atlaskit-functest-cache"
+    $ccKeep = Join-Path $env:TEMP "atlaskit-functest-cache-keep"
+    if (Test-Path "$ccDir\junc") { cmd /c rmdir "`"$ccDir\junc`"" | Out-Null }
+    Remove-Item $ccDir,$ccKeep -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $ccDir,$ccKeep -Force | Out-Null
+    Set-Content -Path (Join-Path $ccDir "shader.bin") -Value ("x" * 2048)
+    Set-Content -Path (Join-Path $ccKeep "precious.txt") -Value "keep"
+    cmd /c mklink /J "`"$ccDir\junc`"" "`"$ccKeep`"" | Out-Null
+    $ccDry = Run $exe @("--clean-caches", "--cache-dir", $ccDir, "--dry-run")
+    Check "1.18 --clean-caches --dry-run counts files without deleting" `
+        ($ccDry -match "1 file\(s\)" -and (Test-Path (Join-Path $ccDir "shader.bin"))) $ccDry
+    $ccRun = Run $exe @("--clean-caches", "--cache-dir", $ccDir)
+    Check "1.18 --clean-caches deletes cache files and never follows junctions" `
+        (-not (Test-Path (Join-Path $ccDir "shader.bin")) -and (Test-Path (Join-Path $ccKeep "precious.txt"))) $ccRun
+    if (Test-Path "$ccDir\junc") { cmd /c rmdir "`"$ccDir\junc`"" | Out-Null }
+    Remove-Item $ccDir,$ccKeep -Recurse -Force -ErrorAction SilentlyContinue
+
+    # Feature 8: Network audit + DoH dry-run + TCP congestion dry-run + live TCP bench
+    $netAud = Run $exe @("--net-audit")
+    Check "1.18 --net-audit reports Auto-DoH and TCP congestion" `
+        ($netAud -match "Auto-DoH" -and $netAud -match "TCP Congestion") $netAud
+    $netDns = Run $exe @("--net-dns", "cloudflare", "--dry-run")
+    Check "1.18 --net-dns cloudflare --dry-run previews DoH DNS" `
+        ($netDns -match "1\.1\.1\.1" -or $netDns -match "no matching active") $netDns
+    $netTcp = Run $exe @("--net-tcp", "bbr2", "--dry-run")
+    Check "1.18 --net-tcp bbr2 --dry-run previews congestion provider" ($netTcp -match "bbr2") $netTcp
+    $netBench = Run $exe @("--net-bench", "--net-host", "1.1.1.1", "--net-port", "443", "--net-samples", "2")
+    Check "1.18 --net-bench completes TCP latency/jitter probe" ($netBench -match "net-bench \(1\.1\.1\.1:443\):") $netBench
+
+    # Feature 9: GPU & Display live audit
+    $gpuAud = Run $exe @("--gpu-audit")
+    Check "1.18 --gpu-audit inspects MPO, HAGS, FSO and NV Telemetry" `
+        ($gpuAud -match "MPO State" -and $gpuAud -match "HAGS" -and $gpuAud -match "NV Telemetry") $gpuAud
+
+    # Feature 10: Safe Profile Import Validator + Safety Backup
+    $impBad = Join-Path $env:TEMP "atlaskit-functest-import.conf"
+    $impBody = "[group imp.test]`ntitle=Import Test`n`n[action imp.ok]`nkind=reg`ngroup=imp.test`ntitle=Safe HKCU`npath=HKCU\Software\AtlasKitImportTest`nvalue=Test`ntype=dword`ndata=1`ntier=green`nboot=safe`n`n[action imp.bad.drv]`nkind=file`ngroup=imp.test`ntitle=Bad Driver Delete`npath=%WINDIR%\System32\drivers\ntfs.sys`ntier=red`nboot=safe`n`n[action imp.bad.out]`nkind=dir`ngroup=imp.test`ntitle=Outside Allowlist`npath=C:\Program Files\NotAllowed`ntier=red`nboot=safe`n"
+    [IO.File]::WriteAllText($impBad, $impBody, (New-Object Text.UTF8Encoding($false)))
+    $impOut = Run $exe @("--import-profile", $impBad)
+    Check "1.18 --import-profile refuses boot-critical and outside-allowlist actions" `
+        ($impOut -match "safe=1" -and $impOut -match "boot=1" -and $impOut -match "allowlist=1") $impOut
+    Remove-Item $impBad -Force -ErrorAction SilentlyContinue
+
+    $bkDir = Join-Path $env:TEMP "atlaskit-functest-backup"
+    Remove-Item $bkDir -Recurse -Force -ErrorAction SilentlyContinue
+    $bkOut = Run $exe @("--backup-safety", "--backup-dir", $bkDir)
+    Check "1.18 --backup-safety creates manifest and registry/BCD backups" `
+        ($bkOut -match "backup-safety: complete" -and (Test-Path (Join-Path $bkDir "backup-manifest.txt"))) $bkOut
+    Remove-Item $bkDir -Recurse -Force -ErrorAction SilentlyContinue
 
     # ---------------------------------------------------------------- 13. 32-bit build parity
     Step "32-bit parity"

@@ -6,6 +6,7 @@
 #include "winold.h"
 #include "elevate_feat.h"
 #include "directio.h"
+#include "adv_features.h"
 #include <cwchar>
 #include <cstdio>
 #include <commctrl.h>
@@ -1518,7 +1519,12 @@ static const int TL_DRIFT_TIME = 2112, TL_DRIFT_ON = 2113, TL_DRIFT_OFF = 2114;
 static const int TL_SR_OFF = 2115, TL_SR_ON = 2116;
 static const int TL_KEEP_FILES = 2117, TL_NO_REBOOT = 2118;
 static const int TL_HIST_CB = 2119, TL_HIST_UNDO = 2120, TL_HIST_REF = 2121;
-static const int TL_EXTPROF = 2122, TL_STANDBY = 2123, TL_CLOSE = 2124, TL_DIRECTIO = 2129;
+static const int TL_EXTPROF = 2122, TL_STANDBY = 2123, TL_CLOSE = 2124, TL_DIRECTIO = 2129, TL_SUITES = 2130;
+
+// ---- AtlasKit 1.18.0 Suites modal dialog (Latency, Autoruns, Power, Caches, Network, GPU, Export/Import, Backup) ----
+static const int ST_LOG = 2401, ST_LAT = 2402, ST_AUTO = 2403, ST_PWR = 2404, ST_UNPARK = 2405, ST_PWR_RST = 2406;
+static const int ST_GPU = 2407, ST_NET = 2408, ST_NET_BENCH = 2409, ST_CACHE_DRY = 2410, ST_CACHE_RUN = 2411;
+static const int ST_DIFF = 2412, ST_EXP_PROF = 2413, ST_REAPPLY = 2414, ST_IMP_PROF = 2415, ST_BACKUP = 2416, ST_CLOSE = 2417;
 
 // ---- Native Direct I/O Optimizer modal dialog (30 settings + BypassIO, PCI MSI-X, TRIM & Benchmark) ----
 static const int DIO_ONECLICK = 2201, DIO_APPLY = 2202, DIO_RESTORE = 2203, DIO_REFRESH = 2204, DIO_BENCH = 2205;
@@ -1938,6 +1944,205 @@ static void openDirectIoDialog(HWND parent) {
     gDio = nullptr;
 }
 
+struct SuitesDlgState {
+    HWND mainHwnd = nullptr;
+    HWND edLog = nullptr;
+    bool closed = false;
+};
+static SuitesDlgState* gSt = nullptr;
+
+static void suitesAppendLog(HWND ed, const std::wstring& text) {
+    SetWindowTextW(ed, text.c_str());
+    int len = GetWindowTextLengthW(ed);
+    SendMessageW(ed, EM_SETSEL, len, len);
+    SendMessageW(ed, EM_SCROLLCARET, 0, 0);
+}
+
+static LRESULT CALLBACK SuitesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        auto* st = gSt;
+        BOOL dark = g.dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+
+        st->edLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT",
+                                    L"Select a 1.18.0 diagnostic, optimizer, or backup tool below.",
+                                    WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_HSCROLL,
+                                    12, 12, 810, 310, hwnd, (HMENU)ST_LOG, nullptr, nullptr);
+
+        // Row 1: Audits
+        CreateWindowExW(0, L"BUTTON", L"Latency & Timer Audit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  332, 196, 30, hwnd, (HMENU)ST_LAT,       nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Autoruns & Shell Ext",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 216, 332, 196, 30, hwnd, (HMENU)ST_AUTO,      nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"GPU & Display Audit",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 420, 332, 196, 30, hwnd, (HMENU)ST_GPU,       nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Network & DoH Audit",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 624, 332, 198, 30, hwnd, (HMENU)ST_NET,       nullptr, nullptr);
+
+        // Row 2: Power & Network Bench & Cache
+        CreateWindowExW(0, L"BUTTON", L"Power & CPU Topology",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  370, 196, 30, hwnd, (HMENU)ST_PWR,       nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Unpark Cores (AC)",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 216, 370, 196, 30, hwnd, (HMENU)ST_UNPARK,    nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Restore Power Defaults",WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 420, 370, 196, 30, hwnd, (HMENU)ST_PWR_RST,   nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Ping Jitter Bench",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 624, 370, 198, 30, hwnd, (HMENU)ST_NET_BENCH, nullptr, nullptr);
+
+        // Row 3: Caches & Diff/Profile Export
+        CreateWindowExW(0, L"BUTTON", L"Scan Caches (Dry Run)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  408, 196, 30, hwnd, (HMENU)ST_CACHE_DRY, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Clean Shader & Temp",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 216, 408, 196, 30, hwnd, (HMENU)ST_CACHE_RUN, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Export Diff JSON...",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 420, 408, 196, 30, hwnd, (HMENU)ST_DIFF,      nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Export Live Profile...",WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 624, 408, 198, 30, hwnd, (HMENU)ST_EXP_PROF,  nullptr, nullptr);
+
+        // Row 4: Drift Repair, Safe Import, Backup, Close
+        CreateWindowExW(0, L"BUTTON", L"Re-apply Drifted",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  446, 196, 30, hwnd, (HMENU)ST_REAPPLY,   nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Validate Import .conf", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 216, 446, 196, 30, hwnd, (HMENU)ST_IMP_PROF,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Create Safety Backup",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 420, 446, 196, 30, hwnd, (HMENU)ST_BACKUP,    nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Close",                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 624, 446, 198, 30, hwnd, (HMENU)ST_CLOSE,     nullptr, nullptr);
+
+        for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+            SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
+        themeButtons(hwnd);
+        return 0;
+    }
+    case WM_COMMAND: {
+        auto* st = gSt;
+        int id = LOWORD(wp);
+        if (id == ST_CLOSE) { DestroyWindow(hwnd); return 0; }
+        std::wstring out;
+        LogFn cap;
+        cap.sink = [&](int lvl, const std::wstring& m) {
+            uiLog(lvl, m);
+            out += m + L"\r\n";
+        };
+        if (id == ST_LAT) { runLatencyAudit(cap); suitesAppendLog(st->edLog, out); return 0; }
+        if (id == ST_AUTO) { auto a = scanAutoruns(); printAutoruns(a, cap); suitesAppendLog(st->edLog, out); return 0; }
+        if (id == ST_GPU) { runGpuDisplayAudit(cap); suitesAppendLog(st->edLog, out); return 0; }
+        if (id == ST_NET) { runNetworkAudit(cap); suitesAppendLog(st->edLog, out); return 0; }
+        if (id == ST_PWR) { scanPowerTopology(cap); suitesAppendLog(st->edLog, out); return 0; }
+        if (id == ST_UNPARK) {
+            PowerTuneOptions po;
+            po.parkMode = L"off";
+            tunePowerPlan(po, cap);
+            scanPowerTopology(cap);
+            suitesAppendLog(st->edLog, out);
+            return 0;
+        }
+        if (id == ST_PWR_RST) {
+            PowerTuneOptions po;
+            po.restoreDefaults = true;
+            tunePowerPlan(po, cap);
+            scanPowerTopology(cap);
+            suitesAppendLog(st->edLog, out);
+            return 0;
+        }
+        if (id == ST_NET_BENCH) { runNetworkBenchmark(L"1.1.1.1", 443, 5, cap); suitesAppendLog(st->edLog, out); return 0; }
+        if (id == ST_CACHE_DRY) { cleanSystemCaches(true, false, L"", cap); suitesAppendLog(st->edLog, out); return 0; }
+        if (id == ST_CACHE_RUN) {
+            if (MessageBoxW(hwnd, L"Clean DirectX/NVIDIA/AMD shader caches, Temp folders, and Windows Update download cache?",
+                            L"AtlasKit - Clean Caches", MB_ICONQUESTION | MB_YESNO) != IDYES)
+                return 0;
+            cleanSystemCaches(false, false, L"", cap);
+            suitesAppendLog(st->edLog, out);
+            return 0;
+        }
+        if (id == ST_DIFF) {
+            std::wstring dir = pickFolderDialog(hwnd, L"Choose folder for AtlasKit diff JSON export:");
+            if (dir.empty()) return 0;
+            DiffExportStats ds;
+            exportDiffJson(g.m, dir + L"\\atlaskit-diff-" + nowStamp() + L".json", ds, cap);
+            suitesAppendLog(st->edLog, out);
+            return 0;
+        }
+        if (id == ST_EXP_PROF) {
+            std::wstring dir = pickFolderDialog(hwnd, L"Choose folder for portable .conf profile export:");
+            if (dir.empty()) return 0;
+            int cnt = 0;
+            exportCurrentProfile(g.m, dir + L"\\atlaskit-live-" + nowStamp() + L".conf", cnt, cap);
+            suitesAppendLog(st->edLog, out);
+            return 0;
+        }
+        if (id == ST_REAPPLY) {
+            std::vector<std::wstring> empty;
+            reapplyDrifted(g.m, empty, false, g.includeRed, g.makeRestorePoint, cap);
+            suitesAppendLog(st->edLog, out);
+            return 0;
+        }
+        if (id == ST_IMP_PROF) {
+            std::wstring dir = pickFolderDialog(hwnd, L"Choose folder containing .conf profile(s) to audit:");
+            if (dir.empty()) return 0;
+            WIN32_FIND_DATAW fd{};
+            HANDLE h = FindFirstFileW((dir + L"\\*.conf").c_str(), &fd);
+            if (h == INVALID_HANDLE_VALUE) {
+                suitesAppendLog(st->edLog, L"No .conf files found in " + dir);
+                return 0;
+            }
+            do {
+                validateImportProfile(dir + L"\\" + fd.cFileName, g.m, cap);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+            suitesAppendLog(st->edLog, out);
+            return 0;
+        }
+        if (id == ST_BACKUP) {
+            createSafetyBackup(L"", false, cap);
+            suitesAppendLog(st->edLog, out);
+            return 0;
+        }
+        return 0;
+    }
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, g.dark ? C_TEXT : GetSysColor(COLOR_WINDOWTEXT));
+        SetBkColor(dc, g.dark ? C_BG : GetSysColor(COLOR_WINDOW));
+        return (LRESULT)(g.dark ? g.bg : GetSysColorBrush(COLOR_WINDOW));
+    }
+    case WM_DRAWITEM:
+        return SendMessageW(gSt->mainHwnd, WM_DRAWITEM, wp, lp);
+    case WM_DESTROY:
+        if (gSt) gSt->closed = true;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void openSuitesDialog(HWND parent) {
+    static bool regged = false;
+    if (!regged) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = SuitesWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = g.bg;
+        wc.lpszClassName = L"AtlasKitSuites";
+        RegisterClassExW(&wc);
+        regged = true;
+    }
+    SuitesDlgState st;
+    st.mainHwnd = parent;
+    gSt = &st;
+    RECT pr{};
+    GetWindowRect(parent, &pr);
+    int w = 850, h = 524;
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    EnableWindow(parent, FALSE);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AtlasKitSuites",
+                               L"AtlasKit 1.18 - Latency, Autoruns, Power, Cache, Network, GPU & Backup Suites",
+                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                               x, y, w, h, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+    MSG msg;
+    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            DestroyWindow(dlg);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(parent, TRUE);
+    SetForegroundWindow(parent);
+    gSt = nullptr;
+}
+
 struct ToolsDlgState {
     HWND mainHwnd = nullptr;
     HWND edText = nullptr, chkApplyNow = nullptr, edDriftTime = nullptr;
@@ -2075,11 +2280,12 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         CreateWindowExW(0, L"BUTTON", L"Undo Selected",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 508, 460, 140, 26, hwnd, (HMENU)TL_HIST_UNDO, nullptr, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Refresh History", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 654, 460, 138, 26, hwnd, (HMENU)TL_HIST_REF,  nullptr, nullptr);
 
-        // Row 6: Direct I/O Optimizer, Extract Profiles, Clear Standby RAM, Close
-        CreateWindowExW(0, L"BUTTON", L"Direct I/O Optimizer...",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  500, 198, 32, hwnd, (HMENU)TL_DIRECTIO, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Extract Embedded Profiles...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 218, 500, 212, 32, hwnd, (HMENU)TL_EXTPROF,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Clear Standby RAM",            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 438, 500, 184, 32, hwnd, (HMENU)TL_STANDBY,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Close",                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 630, 500, 162, 32, hwnd, (HMENU)TL_CLOSE,    nullptr, nullptr);
+        // Row 6: Direct I/O Optimizer, 1.18 Suites, Extract Profiles, Clear Standby RAM, Close
+        CreateWindowExW(0, L"BUTTON", L"Direct I/O Optimizer...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  500, 164, 32, hwnd, (HMENU)TL_DIRECTIO, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"1.18 Suites...",          WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 182, 500, 150, 32, hwnd, (HMENU)TL_SUITES,   nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Extract Profiles...",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 338, 500, 156, 32, hwnd, (HMENU)TL_EXTPROF,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Clear Standby RAM",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 500, 500, 156, 32, hwnd, (HMENU)TL_STANDBY,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Close",                   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 662, 500, 130, 32, hwnd, (HMENU)TL_CLOSE,    nullptr, nullptr);
 
         for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
             SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
@@ -2100,6 +2306,7 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (id == TL_PDEBLOAT) { applyPresetSelection(hwnd, L"debloat", runNow); return 0; }
         if (id == TL_STANDBY)  { doStandbyFlush(hwnd); refreshToolsSummary(st); return 0; }
         if (id == TL_DIRECTIO) { openDirectIoDialog(hwnd); refreshToolsSummary(st); return 0; }
+        if (id == TL_SUITES)   { openSuitesDialog(hwnd); refreshToolsSummary(st); return 0; }
         if (id == TL_KEEP_FILES) {
             g.keepFiles = SendMessageW(st->chkKeepFiles, BM_GETCHECK, 0, 0) == BST_CHECKED;
             settingPut(L"keepFiles", g.keepFiles ? L"on" : L"off");
