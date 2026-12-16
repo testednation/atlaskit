@@ -12,8 +12,8 @@ $exe32 = Join-Path $root "build\AtlasKit32.exe"
 # The shipped manifest, asserted exactly so a half-parsed profile cannot slip through. Counted
 # before any test profile is written: this used to expect 232/1770, which only matched when a
 # leftover throwaway profile from an interrupted run was still in the build profiles folder.
-$ExpectGroups = 252
-$ExpectActions = 2157
+$ExpectGroups = 255
+$ExpectActions = 2190
 $prof = Join-Path $root "build\profiles"
 
 # ProgramData is normally in the environment, but a stripped service shell can leave it
@@ -908,7 +908,7 @@ public class FxUi {
     $a = Run $exe @("--apply-all", "--group", "telemetry-hosts")
     $blocked = (Get-Content $hosts | Select-String -Pattern "^0\.0\.0\.0 " | Measure-Object).Count
     $added = $blocked - $baseBlocked
-    Check "hosts apply blocks 31 domains" ($added -eq 31 -or ($a -match "(\d+) host\(s\) blocked, (\d+) already present" -and ([int]$matches[1] + [int]$matches[2]) -eq 31)) "added=$added total=$blocked; $a"
+    Check "hosts apply blocks 39 domains" ($added -eq 39 -or ($a -match "(\d+) host\(s\) blocked, (\d+) already present" -and ([int]$matches[1] + [int]$matches[2]) -eq 39)) "added=$added total=$blocked; $a"
     $a2 = Run $exe @("--apply-all", "--group", "telemetry-hosts")
     Check "second hosts run is idempotent" ($a2 -match "already blocked")
     # --undo with no path is what the GUI Undo button does: it must skip the journal left by
@@ -1337,6 +1337,60 @@ boot=safe
     Check "1.18 --backup-safety creates manifest and registry/BCD backups" `
         ($bkOut -match "backup-safety: complete" -and (Test-Path (Join-Path $bkDir "backup-manifest.txt"))) $bkOut
     Remove-Item $bkDir -Recurse -Force -ErrorAction SilentlyContinue
+
+    # ---------------------------------------------------------------- 12e. AtlasKit 1.19.0 Total Telemetry/ETW & C++ Trigger Engine
+    Step "AtlasKit 1.19.0 ETW/EventLog nuke & native C++ trigger watcher"
+    $taOut = Run $exe @("--telemetry-audit")
+    Check "1.19 --telemetry-audit reports live ETW traces, AutoLoggers, WINEVT channels, and hosts" `
+        ($taOut -match "Live ETW Traces" -and $taOut -match "Registry AutoLoggers" -and $taOut -match "WINEVT Channels") $taOut
+
+    # Sandbox AutoLogger + Channel disable & undo test in HKCU
+    $alTest = "HKCU\Software\AtlasKitFuncTestAL"
+    $chTest = "HKCU\Software\AtlasKitFuncTestCH"
+    reg add "$alTest\DemoTrace" /v Start /t REG_DWORD /d 1 /f 2>&1 | Out-Null
+    reg add "$alTest\UBPM" /v Start /t REG_DWORD /d 1 /f 2>&1 | Out-Null
+    reg add "$chTest\DemoChannel" /v Enabled /t REG_DWORD /d 1 /f 2>&1 | Out-Null
+
+    $nukeNoUbpm = Run $exe @("--telemetry-nuke", "--test-autologger", $alTest, "--test-channels", $chTest)
+    Check "1.19 --telemetry-nuke disables AutoLogger & channel while skipping UBPM by default" `
+        ((RegGet "$alTest\DemoTrace" "Start") -eq 0 -and (RegGet "$alTest\UBPM" "Start") -eq 1 -and (RegGet "$chTest\DemoChannel" "Enabled") -eq 0) $nukeNoUbpm
+
+    $nukeUbpm = Run $exe @("--telemetry-nuke", "--include-ubpm", "--test-autologger", $alTest, "--test-channels", $chTest)
+    Check "1.19 --telemetry-nuke --include-ubpm disables UBPM too" `
+        ((RegGet "$alTest\UBPM" "Start") -eq 0) $nukeUbpm
+
+    $uNuke = Run $exe @("--undo", (LatestJournal))
+    Check "1.19 undo restores UBPM AutoLogger Start=1" `
+        ((RegGet "$alTest\UBPM" "Start") -eq 1 -and $uNuke -match "restored=") $uNuke
+    reg delete $alTest /f 2>&1 | Out-Null
+    reg delete $chTest /f 2>&1 | Out-Null
+
+    # Curated new telemetry groups preview cleanly
+    $etwExt = Run $exe @("--dry-run", "--group", "telemetry-etw-extended")
+    Check "1.19 telemetry-etw-extended previews all 14 AutoLoggers" ($etwExt -match "14 previewed") $etwExt
+    $etwTot = Run $exe @("--dry-run", "--include-red", "--group", "telemetry-etw-total")
+    Check "1.19 telemetry-etw-total previews all 10 red actions including UBPM" `
+        ($etwTot -match "telemetry.etw.ubpm" -and $etwTot -match "10 previewed") $etwTot
+    $telExtra = Run $exe @("--dry-run", "--include-red", "--group", "telemetry-extra")
+    Check "1.19 telemetry-extra previews all 9 services/tasks" ($telExtra -match "9 previewed") $telExtra
+
+    # Native C++ Trigger Engine: list, bounded watch (1s), and sandbox auto-register on/off
+    $tlOut = Run $exe @("--trigger-list")
+    Check "1.19 --trigger-list enumerates Windows service triggers" `
+        ($tlOut -match "Native Service Trigger Inventory" -and $tlOut -match "IP_AVAILABILITY|DEVICE_ARRIVAL") $tlOut
+    $twOut = Run $exe @("--trigger-watch", "--watch-secs", "1", "--dry-run")
+    Check "1.19 --trigger-watch runs zero-ETW Win32 event loop and exits cleanly" `
+        ($twOut -match "NotifyIpInterfaceChange" -and $twOut -match "trigger-watch stopped") $twOut
+    $trReg = "HKCU\Software\AtlasKitFuncTestRun"
+    $trOn = Run $exe @("--trigger-register", "on", "--trigger-test-reg", $trReg)
+    $trVal = (reg query $trReg /v AtlasKitTriggerWatch 2>&1 | Out-String)
+    Check "1.19 --trigger-register on writes auto-start entry" `
+        ($trOn -match "registered auto-start" -and $trVal -match "--trigger-watch") $trOn
+    $trOff = Run $exe @("--trigger-register", "off", "--trigger-test-reg", $trReg)
+    $trGone = (reg query $trReg /v AtlasKitTriggerWatch 2>&1 | Out-String)
+    Check "1.19 --trigger-register off removes auto-start entry" `
+        ($trOff -match "unregistered" -and $trGone -match "ERROR|unable to find") $trOff
+    reg delete $trReg /f 2>&1 | Out-Null
 
     # ---------------------------------------------------------------- 13. 32-bit build parity
     Step "32-bit parity"

@@ -6,6 +6,7 @@
 #include "elevate_feat.h"
 #include "directio.h"
 #include "adv_features.h"
+#include "telemetry_etw.h"
 
 namespace {
 using namespace ak;
@@ -592,8 +593,10 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--delete-system-files", L"--diagnose",
             L"--dio-8dot3", L"--dio-ahci-lpm", L"--dio-cloud-filters", L"--dio-compression",
             L"--autoruns", L"--backup-safety", L"--clean-caches", L"--dism-cleanup",
-            L"--gpu-audit", L"--latency-audit", L"--net-audit", L"--net-bench",
+            L"--etw-disable-all", L"--eventlog-disable",
+            L"--gpu-audit", L"--include-ubpm", L"--latency-audit", L"--net-audit", L"--net-bench",
             L"--power-audit", L"--power-restore", L"--power-tune", L"--reapply-drifted",
+            L"--telemetry-audit", L"--telemetry-nuke", L"--trigger-list", L"--trigger-watch",
             L"--dio-defender", L"--dio-defrag-task", L"--dio-diskperf", L"--dio-encryption",
             L"--dio-hags", L"--dio-irq-affinity", L"--dio-last-access", L"--dio-lock-memory",
             L"--dio-manage-volume", L"--dio-mem-compression", L"--dio-msi-mode", L"--dio-nic-latency",
@@ -626,6 +629,8 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--boost", L"--park", L"--hetero", L"--cache-dir",
             L"--net-dns", L"--net-adapter", L"--net-tcp", L"--net-host", L"--net-port", L"--net-samples",
             L"--import-profile", L"--backup-dir",
+            L"--test-autologger", L"--test-channels",
+            L"--trigger-fire", L"--trigger-register", L"--trigger-test-reg", L"--watch-secs",
         };
         for (int i = 1; i < argc; ++i) {
             std::wstring t = argv[i];
@@ -782,6 +787,14 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"  --gpu-audit                  live GPU/display audit (MPO, HAGS, FSO, VRR, NV telemetry, AMD ULPS)");
         log.info(L"  --import-profile FILE.conf [--apply]  statically audit external .conf safety & conflicts");
         log.info(L"  --backup-safety [--backup-dir DIR] [--dry-run]  export BCD store & key registry subtrees");
+        log.info(L"  --telemetry-audit            live ETW traces (QueryAllTracesW), AutoLoggers, WINEVT channels, hosts & services");
+        log.info(L"  --etw-disable-all [--include-ubpm] [--dry-run]  stop live ETW traces & set all WMI\\Autologger\\* Start=0");
+        log.info(L"  --eventlog-disable [--dry-run]  disable WINEVT\\Channels\\* and EventLog service (journalled)");
+        log.info(L"  --telemetry-nuke [--include-ubpm] [--dry-run]  total native ETW + EventLog + AutoLogger wipe (journalled)");
+        log.info(L"  --trigger-list               enumerate Windows SERVICE_CONFIG_TRIGGER_INFO triggers");
+        log.info(L"  --trigger-fire NAME|\\Task    start a service or scheduled task on demand without UBPM");
+        log.info(L"  --trigger-watch [--watch-secs N]  lightweight zero-ETW/zero-UBPM Win32 IP & device trigger watcher");
+        log.info(L"  --trigger-register on|off    auto-register/unregister --trigger-watch under HKLM\\...\\Run");
         return 0;
     }
 
@@ -1028,6 +1041,98 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             DirectIoSummary sum = dioRest ? restoreDirectIo(opts, log) : applyDirectIo(opts, log);
             return sum.errors == 0 ? 0 : 3;
         }
+    }
+
+    // ---- 1.19.0 Native Total Telemetry/ETW/EventLog Engine & C++ Trigger Replacement ----
+    if (hasFlag(argc, argv, L"--telemetry-audit")) {
+        runTelemetryAudit(log);
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--telemetry-nuke") || hasFlag(argc, argv, L"--etw-disable-all") ||
+        hasFlag(argc, argv, L"--eventlog-disable")) {
+        bool isNuke = hasFlag(argc, argv, L"--telemetry-nuke");
+        bool isEtw = hasFlag(argc, argv, L"--etw-disable-all");
+        bool isEv = hasFlag(argc, argv, L"--eventlog-disable");
+
+        TelemetryNukeOptions no;
+        no.stopLiveTraces = isNuke || isEtw;
+        no.disableAllAutoLoggers = isNuke || isEtw;
+        no.includeUbpm = hasFlag(argc, argv, L"--include-ubpm");
+        no.disableEventLogChannels = isNuke || isEv;
+        no.disableEventLogService = isNuke || isEv;
+        no.dryRun = dry;
+        no.testAutoLoggerRoot = trim(flagValue(argc, argv, L"--test-autologger"));
+        no.testChannelRoot = trim(flagValue(argc, argv, L"--test-channels"));
+
+        bool sandboxed = !no.testAutoLoggerRoot.empty() || !no.testChannelRoot.empty();
+        if (!dry && !sandboxed && !expert) {
+            log.err(L"telemetry-nuke / etw-disable-all / eventlog-disable is tier=red: pass --include-red (or --dry-run to preview)");
+            return 2;
+        }
+        if (!dry && !sandboxed && !isAdmin()) {
+            log.err(L"requires administrator rights");
+            return 2;
+        }
+        Journal j;
+        std::wstring jpath;
+        if (!dry) {
+            std::wstring jdir = dataDir() + L"\\journal";
+            ensureDir(jdir);
+            jpath = newJournalPath(jdir);
+            if (!j.open(jpath)) {
+                log.err(L"cannot create journal: " + jpath);
+                return 2;
+            }
+            log.info(L"journal: " + jpath);
+        }
+        bool tiHeld = false;
+        if (!dry && !sandboxed && wantTi) {
+            std::wstring det;
+            if (acquireTrustedInstaller(det)) { tiHeld = true; log.info(L"running as TrustedInstaller: " + det); }
+        }
+        TelemetryNukeStats ns = runTelemetryNuke(no, dry ? nullptr : &j, log);
+        if (tiHeld) releaseTrustedInstaller();
+        if (!dry) {
+            j.close();
+            if (dropEmptyJournal(jpath)) log.info(L"journal: empty (nothing changed)");
+        }
+        return ns.errors == 0 ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--trigger-list")) {
+        auto trs = enumerateServiceTriggers();
+        printServiceTriggers(trs, log);
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--trigger-fire")) {
+        std::wstring target = trim(flagValue(argc, argv, L"--trigger-fire"));
+        return fireTriggerTarget(target, dry, log) ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--trigger-watch")) {
+        std::wstring secsS = trim(flagValue(argc, argv, L"--watch-secs"));
+        int secs = secsS.empty() ? 0 : _wtoi(secsS.c_str());
+        return runTriggerWatcher(secs, dry, log);
+    }
+    if (hasFlag(argc, argv, L"--trigger-register")) {
+        std::wstring mode = lower(trim(flagValue(argc, argv, L"--trigger-register")));
+        std::wstring testReg = trim(flagValue(argc, argv, L"--trigger-test-reg"));
+        if (mode != L"on" && mode != L"off") {
+            log.err(L"--trigger-register requires 'on' or 'off'");
+            return 2;
+        }
+        Journal j;
+        std::wstring jpath;
+        if (!dry) {
+            std::wstring jdir = dataDir() + L"\\journal";
+            ensureDir(jdir);
+            jpath = newJournalPath(jdir);
+            j.open(jpath);
+        }
+        std::wstring st;
+        bool ok = registerTriggerWatcher(mode == L"on", dry, testReg, dry ? nullptr : &j, st);
+        if (!dry) { j.close(); dropEmptyJournal(jpath); }
+        if (ok) log.info(L"trigger-register: " + st);
+        else log.err(L"trigger-register: " + st);
+        return ok ? 0 : 3;
     }
 
     // ---- 1.18.0 Native Suites (Latency, Autoruns, Export/Drift, Power, Caches, Network, GPU, Import/Backup) ----

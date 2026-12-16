@@ -10,15 +10,31 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.18.0-x64.exe        # 64-bit
-build\AtlasKit-1.18.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.19.0-x64.exe        # 64-bit
+build\AtlasKit-1.19.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.18.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.18.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.19.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.19.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.19.0
+
+- **Native Total Telemetry, ETW & EventLog Engine (`src\telemetry_etw.cpp`):**
+  - `--telemetry-audit`: live Win32 `QueryAllTracesW` ETW trace session inventory, Registry `WMI\Autologger\*` (`Start != 0`) audit, `WINEVT\Channels\*` enabled/disabled count, `EventLog` service status, hosts block check, and active telemetry/logging service list.
+  - `--etw-disable-all [--include-ubpm]` / `--eventlog-disable` / `--telemetry-nuke [--include-ubpm]`: natively stops running ETW trace sessions via `ControlTraceW(..., EVENT_TRACE_CONTROL_STOP)` (zero `logman.exe`), disables all `WMI\Autologger\*` entries (`Start=0`, including `EventLog-*`, Kernel/FS loggers, and optional `UBPM`), disables `WINEVT\Channels\*` (`Enabled=0`), and disables `EventLog` (`Start=4`), all journalled for `--undo` (with `--dry-run` preview and `--ti` TrustedInstaller support).
+- **Native C++ Zero-ETW / Zero-UBPM Service & Task Trigger Replacement (`src\telemetry_etw.cpp`):**
+  - `--trigger-list`: enumerates Windows `SERVICE_CONFIG_TRIGGER_INFO` triggers via `QueryServiceConfig2W` (IP availability, device arrival, domain, firewall, GP, network endpoint, custom ETW).
+  - `--trigger-fire <svc|\TaskPath>`: starts triggered services or tasks on demand without UBPM.
+  - `--trigger-watch [--watch-secs N]`: lightweight Win32 event loop using `NotifyIpInterfaceChange` + hidden `WM_DEVICECHANGE` (`RegisterDeviceNotificationW`) with zero ETW/UBPM dependency.
+  - `--trigger-register on|off`: auto-registers/unregisters `"<exe>" --trigger-watch` under `HKLM\...\Run` so trigger watching starts automatically even with UBPM/Task Scheduler disabled.
+- **Expanded Curated Telemetry Profiles (`profiles\telemetry.conf`):**
+  - Expanded Win11 telemetry hosts block (`events.data.microsoft.com`, `functional/self/browser/mobile.events.data.microsoft.com`, `v20.events.data.microsoft.com`, `edge.activity.windows.com`, `pipe.aria.microsoft.com`).
+  - Added `[group telemetry-etw-extended]` (14 diagnostic/network/boot AutoLoggers), `[group telemetry-etw-total]` (10 red-tier total ETW/EventLog/Kernel/FS/UBPM actions), and `[group telemetry-extra]` (9 remaining services & residual tasks including `CDPSvc`, `DoSvc`, `diagsvc`, `wercplsupport`, `WdiServiceHost`, `WdiSystemHost`, `NVWMI`, `CloudExperienceHost\CreateObjectTask`, `UpdateOrchestrator\Report policies`).
+- **GUI:** Added **Telemetry & ETW Audit**, **Nuke ETW & EventLog**, **List Service Triggers**, and **Auto-Reg TriggerWatch** inside **System Suites...** (`AtlasKitSuites`, preserving `AtlasKitMain` 18/18 tooltips).
+- **Manifest:** 18 embedded profiles (`255` groups, `2,190` actions, `curatedLost=0`).
 
 ### 1.18.0
 

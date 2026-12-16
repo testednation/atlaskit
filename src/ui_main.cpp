@@ -7,6 +7,7 @@
 #include "elevate_feat.h"
 #include "directio.h"
 #include "adv_features.h"
+#include "telemetry_etw.h"
 #include <cwchar>
 #include <cstdio>
 #include <commctrl.h>
@@ -1525,6 +1526,7 @@ static const int TL_EXTPROF = 2122, TL_STANDBY = 2123, TL_CLOSE = 2124, TL_DIREC
 static const int ST_LOG = 2401, ST_LAT = 2402, ST_AUTO = 2403, ST_PWR = 2404, ST_UNPARK = 2405, ST_PWR_RST = 2406;
 static const int ST_GPU = 2407, ST_NET = 2408, ST_NET_BENCH = 2409, ST_CACHE_DRY = 2410, ST_CACHE_RUN = 2411;
 static const int ST_DIFF = 2412, ST_EXP_PROF = 2413, ST_REAPPLY = 2414, ST_IMP_PROF = 2415, ST_BACKUP = 2416, ST_CLOSE = 2417;
+static const int ST_TEL_AUD = 2418, ST_TEL_NUKE = 2419, ST_TRG_LIST = 2420, ST_TRG_REG = 2421;
 
 // ---- Native Direct I/O Optimizer modal dialog (30 settings + BypassIO, PCI MSI-X, TRIM & Benchmark) ----
 static const int DIO_ONECLICK = 2201, DIO_APPLY = 2202, DIO_RESTORE = 2203, DIO_REFRESH = 2204, DIO_BENCH = 2205;
@@ -1994,6 +1996,12 @@ static LRESULT CALLBACK SuitesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         CreateWindowExW(0, L"BUTTON", L"Create Safety Backup",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 420, 446, 196, 30, hwnd, (HMENU)ST_BACKUP,    nullptr, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Close",                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 624, 446, 198, 30, hwnd, (HMENU)ST_CLOSE,     nullptr, nullptr);
 
+        // Row 5 (1.19): Total Telemetry/ETW/EventLog & Zero-ETW Trigger Watcher
+        CreateWindowExW(0, L"BUTTON", L"Telemetry & ETW Audit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  484, 196, 30, hwnd, (HMENU)ST_TEL_AUD,   nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Nuke ETW & EventLog",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 216, 484, 196, 30, hwnd, (HMENU)ST_TEL_NUKE,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"List Service Triggers", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 420, 484, 196, 30, hwnd, (HMENU)ST_TRG_LIST,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Auto-Reg TriggerWatch", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 624, 484, 198, 30, hwnd, (HMENU)ST_TRG_REG,   nullptr, nullptr);
+
         for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
             SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
         themeButtons(hwnd);
@@ -2083,6 +2091,64 @@ static LRESULT CALLBACK SuitesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             suitesAppendLog(st->edLog, out);
             return 0;
         }
+        if (id == ST_TEL_AUD) {
+            runTelemetryAudit(cap);
+            suitesAppendLog(st->edLog, out);
+            return 0;
+        }
+        if (id == ST_TEL_NUKE) {
+            int ans = MessageBoxW(hwnd,
+                L"Stop all live ETW traces, disable all WMI\\Autologger keys, disable WINEVT channels, and disable EventLog?\n\n"
+                L"Click YES to include UBPM too (use Auto-Reg TriggerWatch as replacement).\n"
+                L"Click NO to keep UBPM enabled and disable everything else.\n"
+                L"Click CANCEL to abort.",
+                L"AtlasKit - Total ETW & EventLog Disable (Journalled)", MB_ICONWARNING | MB_YESNOCANCEL);
+            if (ans == IDCANCEL) return 0;
+            TelemetryNukeOptions no;
+            no.stopLiveTraces = true;
+            no.disableAllAutoLoggers = true;
+            no.includeUbpm = (ans == IDYES);
+            no.disableEventLogChannels = true;
+            no.disableEventLogService = true;
+            std::wstring jdir = dataDir() + L"\\journal";
+            ensureDir(jdir);
+            std::wstring jp = newJournalPath(jdir);
+            Journal j;
+            if (j.open(jp)) {
+                runTelemetryNuke(no, &j, cap);
+                j.close();
+                if (!dropEmptyJournal(jp)) g.journalPath = jp;
+            }
+            suitesAppendLog(st->edLog, out);
+            return 0;
+        }
+        if (id == ST_TRG_LIST) {
+            auto trs = enumerateServiceTriggers();
+            printServiceTriggers(trs, cap);
+            suitesAppendLog(st->edLog, out);
+            return 0;
+        }
+        if (id == ST_TRG_REG) {
+            int ans = MessageBoxW(hwnd,
+                L"Register AtlasKit's zero-ETW/zero-UBPM Win32 Trigger Watcher to auto-start at logon (HKLM\\...\\Run)?\n"
+                L"YES = Register (on)   NO = Unregister (off)   CANCEL = Abort",
+                L"AtlasKit - Trigger Watcher Auto-Register", MB_ICONQUESTION | MB_YESNOCANCEL);
+            if (ans == IDCANCEL) return 0;
+            std::wstring status;
+            std::wstring jdir = dataDir() + L"\\journal";
+            ensureDir(jdir);
+            std::wstring jp = newJournalPath(jdir);
+            Journal j;
+            j.open(jp);
+            bool ok = registerTriggerWatcher(ans == IDYES, false, L"", &j, status);
+            j.close();
+            if (!dropEmptyJournal(jp)) g.journalPath = jp;
+            cap.info(L"trigger-register: " + status);
+            suitesAppendLog(st->edLog, out);
+            MessageBoxW(hwnd, status.c_str(), L"AtlasKit - Trigger Watcher",
+                        ok ? MB_ICONINFORMATION : MB_ICONERROR);
+            return 0;
+        }
         return 0;
     }
     case WM_CTLCOLORBTN:
@@ -2121,12 +2187,12 @@ static void openSuitesDialog(HWND parent) {
     gSt = &st;
     RECT pr{};
     GetWindowRect(parent, &pr);
-    int w = 850, h = 524;
+    int w = 850, h = 562;
     int x = pr.left + ((pr.right - pr.left) - w) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
     EnableWindow(parent, FALSE);
     HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AtlasKitSuites",
-                               L"AtlasKit 1.18 - Latency, Autoruns, Power, Cache, Network, GPU & Backup Suites",
+                               L"AtlasKit - Latency, Autoruns, Power, Cache, Network, GPU, ETW & Trigger Suites",
                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                                x, y, w, h, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
     MSG msg;
@@ -2282,7 +2348,7 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
         // Row 6: Direct I/O Optimizer, 1.18 Suites, Extract Profiles, Clear Standby RAM, Close
         CreateWindowExW(0, L"BUTTON", L"Direct I/O Optimizer...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  500, 164, 32, hwnd, (HMENU)TL_DIRECTIO, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"1.18 Suites...",          WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 182, 500, 150, 32, hwnd, (HMENU)TL_SUITES,   nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"System Suites...",        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 182, 500, 150, 32, hwnd, (HMENU)TL_SUITES,   nullptr, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Extract Profiles...",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 338, 500, 156, 32, hwnd, (HMENU)TL_EXTPROF,  nullptr, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Clear Standby RAM",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 500, 500, 156, 32, hwnd, (HMENU)TL_STANDBY,  nullptr, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Close",                   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 662, 500, 130, 32, hwnd, (HMENU)TL_CLOSE,    nullptr, nullptr);
