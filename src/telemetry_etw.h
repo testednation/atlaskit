@@ -66,4 +66,22 @@ int runTriggerWatcher(int maxSeconds, bool dryRun, const LogFn& log);
 bool registerTriggerWatcher(bool enable, bool dryRun, const std::wstring& testRegPath,
                             Journal* j, std::wstring& status);
 
+// ---- Comprehensive "Is ALL Telemetry / Spying Gone?" Verifier (--check-spying / --privacy-verify) ----
+struct SpyCheckItem {
+    std::wstring category;    // Policy | AI/Spying | ETW | EventLog | Service | Task | Hosts
+    std::wstring name;
+    bool clean = false;       // true = disabled/removed/blocked, false = active leak
+    bool pendingReboot = false; // true = kernel-protected live trace whose AutoLogger is already Start=0
+    std::wstring detail;
+    std::wstring fixHint;
+};
+struct SpyVerifyReport {
+    std::vector<SpyCheckItem> items;
+    int passed = 0;
+    int leaks = 0;
+    int pendingReboot = 0;
+    bool allClean() const { return leaks == 0; }
+};
+SpyVerifyReport runSpyVerify(bool emitJson, const LogFn& log);
+
 } // namespace ak

@@ -744,4 +744,281 @@ bool registerTriggerWatcher(bool enable, bool dryRun, const std::wstring& testRe
     }
 }
 
+// ============================================================================
+// 4. Comprehensive "Is ALL Telemetry / Spying Gone?" Verifier
+// ============================================================================
+static std::wstring spyJsonEsc(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size() + 8);
+    for (wchar_t c : s) {
+        if (c == L'"') out += L"\\\"";
+        else if (c == L'\\') out += L"\\\\";
+        else if (c == L'\n') out += L"\\n";
+        else if (c == L'\r') out += L"\\r";
+        else if (c < 0x20) out += format(L"\\u%04x", (unsigned)c);
+        else out += c;
+    }
+    return out;
+}
+
+SpyVerifyReport runSpyVerify(bool emitJson, const LogFn& log) {
+    SpyVerifyReport rep;
+    auto addItem = [&](const wchar_t* cat, const std::wstring& name, bool clean,
+                       const std::wstring& detail, const std::wstring& fix, bool pending = false) {
+        SpyCheckItem it;
+        it.category = cat;
+        it.name = name;
+        it.clean = clean;
+        it.pendingReboot = pending;
+        it.detail = detail;
+        it.fixHint = fix;
+        rep.items.push_back(it);
+        if (clean) ++rep.passed;
+        else if (pending) ++rep.pendingReboot;
+        else ++rep.leaks;
+    };
+
+    // A. OS Diagnostic & Telemetry Policies
+    struct RegCheck {
+        const wchar_t* cat;
+        const wchar_t* name;
+        HKEY root;
+        const wchar_t* sub;
+        const wchar_t* val;
+        DWORD want;
+        const wchar_t* fix;
+    };
+    static const RegCheck kChecks[] = {
+        {L"Policy",    L"AllowTelemetry (Policy)",       HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection", L"AllowTelemetry", 0, L"--apply --group telemetry-policy"},
+        {L"Policy",    L"AllowTelemetry (Legacy)",       HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\DataCollection", L"AllowTelemetry", 0, L"--apply --group telemetry-policy"},
+        {L"Policy",    L"DisableOneSettingsDownloads",   HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection", L"DisableOneSettingsDownloads", 1, L"--apply --group telemetry-policy"},
+        {L"Policy",    L"DoNotShowFeedbackNotifications",HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection", L"DoNotShowFeedbackNotifications", 1, L"--apply --group telemetry-policy"},
+        {L"Policy",    L"AllowDeviceNameInTelemetry",    HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection", L"AllowDeviceNameInTelemetry", 0, L"--apply --group telemetry-policy"},
+        {L"Policy",    L"CEIP Disabled (Policy)",        HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\SQMClient\\Windows", L"CEIPEnable", 0, L"--apply --group telemetry-policy"},
+        {L"Policy",    L"WER Disabled (Policy)",         HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\Windows Error Reporting", L"Disabled", 1, L"--apply --group telemetry-policy"},
+        {L"Policy",    L"Tailored Experiences Off",      HKEY_CURRENT_USER,  L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Privacy", L"TailoredExperiencesWithDiagnosticDataEnabled", 0, L"--apply --group telemetry-policy"},
+        {L"AI/Spying", L"Windows Copilot Policy Off",    HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsCopilot", L"TurnOffWindowsCopilot", 1, L"--apply --group ai-copilot"},
+        {L"AI/Spying", L"Recall Snapshots Off",          HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI", L"DisableAIDataAnalysis", 1, L"--apply --group ai-recall"},
+        {L"AI/Spying", L"Click to Do Off",               HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI", L"DisableClickToDo", 1, L"--apply --group ai-recall"},
+        {L"AI/Spying", L"Generative AI Force Deny",      HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\AppPrivacy", L"LetAppsAccessGenerativeAI", 2, L"--apply --group ai-recall"},
+        {L"AI/Spying", L"Advertising ID Off",            HKEY_CURRENT_USER,  L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo", L"Enabled", 0, L"--apply --group anc-privacy"},
+        {L"AI/Spying", L"Activity Feed / Timeline Off",  HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\System", L"EnableActivityFeed", 0, L"--apply --group anc-privacy"},
+        {L"AI/Spying", L"Upload User Activities Off",    HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\System", L"UploadUserActivities", 0, L"--apply --group anc-privacy"},
+        {L"AI/Spying", L"Typing/Input Telemetry Off",    HKEY_CURRENT_USER,  L"SOFTWARE\\Microsoft\\InputPersonalization", L"RestrictImplicitTextCollection", 1, L"--apply --group anc-privacy"},
+    };
+    for (const auto& c : kChecks) {
+        DWORD v = 0;
+        bool ok = readDword(c.root, c.sub, c.val, v) && v == c.want;
+        addItem(c.cat, c.name, ok,
+                ok ? format(L"ok (%lu)", (unsigned long)v)
+                   : (readDword(c.root, c.sub, c.val, v) ? format(L"LEAK: value=%lu (want %lu)", (unsigned long)v, (unsigned long)c.want)
+                                                         : format(L"LEAK: not set (want %lu)", (unsigned long)c.want)),
+                c.fix);
+    }
+
+    // B. ETW AutoLoggers & Live Traces
+    const std::wstring alRoot = L"SYSTEM\\CurrentControlSet\\Control\\WMI\\Autologger";
+    std::vector<std::wstring> enabledAL;
+    int disabledAL = 0;
+    for (const auto& name : enumSubKeys(HKEY_LOCAL_MACHINE, alRoot)) {
+        DWORD st = 0;
+        if (readDword(HKEY_LOCAL_MACHINE, alRoot + L"\\" + name, L"Start", st)) {
+            if (st != 0) enabledAL.push_back(name);
+            else ++disabledAL;
+        }
+    }
+    if (enabledAL.empty()) {
+        addItem(L"ETW", L"Registry WMI\\Autologger\\*", true,
+                format(L"0 enabled, %d disabled (Start=0)", disabledAL), L"");
+    } else {
+        std::wstring joined;
+        for (size_t i = 0; i < enabledAL.size(); ++i) { if (i) joined += L", "; joined += enabledAL[i]; }
+        addItem(L"ETW", L"Registry WMI\\Autologger\\*", false,
+                format(L"%d still enabled: %s", (int)enabledAL.size(), joined.c_str()),
+                L"--telemetry-nuke --include-red --include-ubpm --ti");
+    }
+
+    auto running = queryRunningEtwTraces();
+    if (running.empty()) {
+        addItem(L"ETW", L"Live ETW Trace Sessions", true, L"0 running", L"");
+    } else {
+        // Distinguish traces whose AutoLogger is ALREADY Start=0 (pending reboot) vs active non-disabled traces
+        std::vector<std::wstring> activeLeaks, bootPending;
+        for (const auto& tr : running) {
+            DWORD st = 1;
+            bool hasKey = readDword(HKEY_LOCAL_MACHINE, alRoot + L"\\" + tr, L"Start", st);
+            if (hasKey && st == 0) bootPending.push_back(tr);
+            else activeLeaks.push_back(tr);
+        }
+        if (activeLeaks.empty()) {
+            std::wstring joined;
+            for (size_t i = 0; i < bootPending.size(); ++i) { if (i) joined += L", "; joined += bootPending[i]; }
+            addItem(L"ETW", L"Live ETW Trace Sessions", false,
+                    format(L"%d kernel-boot trace(s) pending reboot (Start=0 set): %s",
+                           (int)bootPending.size(), joined.c_str()),
+                    L"Reboot Windows to clear kernel-locked boot traces", true);
+        } else {
+            std::wstring joined;
+            for (size_t i = 0; i < activeLeaks.size(); ++i) { if (i) joined += L", "; joined += activeLeaks[i]; }
+            addItem(L"ETW", L"Live ETW Trace Sessions", false,
+                    format(L"%d active trace(s): %s", (int)activeLeaks.size(), joined.c_str()),
+                    L"--telemetry-nuke --include-red --include-ubpm --ti");
+        }
+    }
+
+    // C. EventLog Service & WINEVT Channels
+    std::wstring evStart, evState;
+    bool evAbsent = !queryService(L"EventLog", evStart, evState);
+    bool evClean = evAbsent || (evStart == L"disabled" && evState != L"running");
+    addItem(L"EventLog", L"EventLog Service", evClean,
+            evAbsent ? L"removed" : format(L"start=%s state=%s", evStart.c_str(), evState.c_str()),
+            L"--eventlog-disable --include-red --ti");
+
+    const std::wstring chRoot = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels";
+    int chEn = 0, chDis = 0;
+    for (const auto& ch : enumSubKeys(HKEY_LOCAL_MACHINE, chRoot)) {
+        DWORD en = 0;
+        if (readDword(HKEY_LOCAL_MACHINE, chRoot + L"\\" + ch, L"Enabled", en)) {
+            if (en != 0) ++chEn; else ++chDis;
+        }
+    }
+    addItem(L"EventLog", L"WINEVT Channels", chEn == 0,
+            format(L"%d enabled, %d disabled", chEn, chDis),
+            L"--eventlog-disable --include-red --ti");
+
+    // D. Telemetry / Spying Services
+    static const wchar_t* kSpySvcs[] = {
+        L"DiagTrack", L"dmwappushservice", L"DPS", L"WdiServiceHost", L"WdiSystemHost",
+        L"diagsvc", L"WerSvc", L"wercplsupport", L"DoSvc", L"CDPSvc", L"Wecsvc",
+        L"PcaSvc", L"MapsBroker", L"lfsvc", L"RemoteRegistry", L"NVWMI", L"NvTelemetryContainer"
+    };
+    std::vector<std::wstring> leakySvcs;
+    for (const wchar_t* s : kSpySvcs) {
+        std::wstring st, state;
+        if (queryService(s, st, state) && (state == L"running" || st != L"disabled")) {
+            leakySvcs.push_back(format(L"%s(%s/%s)", s, st.c_str(), state.c_str()));
+        }
+    }
+    if (leakySvcs.empty()) {
+        addItem(L"Service", L"Telemetry & Spying Services (17 checked)", true,
+                L"all disabled or removed", L"");
+    } else {
+        std::wstring joined;
+        for (size_t i = 0; i < leakySvcs.size(); ++i) { if (i) joined += L", "; joined += leakySvcs[i]; }
+        addItem(L"Service", L"Telemetry & Spying Services (17 checked)", false,
+                format(L"%d active/non-disabled: %s", (int)leakySvcs.size(), joined.c_str()),
+                L"--apply --include-red --ti --group telemetry-services,telemetry-extra,gpu-display");
+    }
+
+    // E. Telemetry Scheduled Tasks (read-only schtasks check)
+    std::wstring schOut;
+    DWORD schEc = 0;
+    std::wstring schExe = nativeSystemDir() + L"\\schtasks.exe";
+    std::vector<std::wstring> leakyTasks;
+    if (runHidden(L"\"" + schExe + L"\" /query /fo CSV /nh", schOut, schEc, 15000) && schEc == 0) {
+        static const wchar_t* kTaskPats[] = {
+            L"application experience", L"customer experience", L"device information",
+            L"diskdiagnostic", L"feedback\\siuf", L"flighting\\onesettings",
+            L"windows error reporting", L"autochk\\proxy", L"cloudexperiencehost\\createobjecttask",
+            L"updateorchestrator\\report policies"
+        };
+        std::wistringstream ss(schOut);
+        std::wstring line;
+        while (std::getline(ss, line)) {
+            std::wstring lo = lower(line);
+            if (lo.find(L"\"disabled\"") != std::wstring::npos) continue;
+            for (const wchar_t* pat : kTaskPats) {
+                if (lo.find(pat) != std::wstring::npos) {
+                    // Extract first quoted CSV field (task path)
+                    size_t q1 = line.find(L'"');
+                    size_t q2 = (q1 != std::wstring::npos) ? line.find(L'"', q1 + 1) : std::wstring::npos;
+                    std::wstring tn = (q1 != std::wstring::npos && q2 != std::wstring::npos)
+                                          ? line.substr(q1 + 1, q2 - q1 - 1)
+                                          : trim(line);
+                    leakyTasks.push_back(tn);
+                    break;
+                }
+            }
+        }
+    }
+    if (leakyTasks.empty()) {
+        addItem(L"Task", L"Telemetry & CEIP Scheduled Tasks", true, L"0 active telemetry tasks", L"");
+    } else {
+        std::wstring joined;
+        for (size_t i = 0; i < leakyTasks.size(); ++i) { if (i) joined += L", "; joined += leakyTasks[i]; }
+        addItem(L"Task", L"Telemetry & CEIP Scheduled Tasks", false,
+                format(L"%d active: %s", (int)leakyTasks.size(), joined.c_str()),
+                L"--apply --group telemetry-tasks,telemetry-extra");
+    }
+
+    // F. Hosts Block (key telemetry endpoints)
+    static const wchar_t* kKeyHosts[] = {
+        L"vortex.data.microsoft.com",
+        L"settings-win.data.microsoft.com",
+        L"watson.telemetry.microsoft.com",
+        L"events.data.microsoft.com",
+        L"functional.events.data.microsoft.com",
+        L"edge.activity.windows.com",
+    };
+    int hostsHit = 0;
+    std::vector<std::wstring> missingHosts;
+    for (const wchar_t* h : kKeyHosts) {
+        if (hostsHasEntry(h)) ++hostsHit;
+        else missingHosts.push_back(h);
+    }
+    if (missingHosts.empty()) {
+        addItem(L"Hosts", L"Telemetry Endpoints Blocked", true,
+                format(L"%d/%d core endpoints blocked in hosts", hostsHit, (int)(sizeof(kKeyHosts) / sizeof(kKeyHosts[0]))), L"");
+    } else {
+        std::wstring joined;
+        for (size_t i = 0; i < missingHosts.size(); ++i) { if (i) joined += L", "; joined += missingHosts[i]; }
+        addItem(L"Hosts", L"Telemetry Endpoints Blocked", false,
+                format(L"missing %d endpoint(s): %s", (int)missingHosts.size(), joined.c_str()),
+                L"--apply --group telemetry-hosts");
+    }
+
+    // Output report
+    if (emitJson) {
+        std::wostringstream js;
+        js << L"{\n";
+        js << L"  \"verdict\": \"" << (rep.allClean() ? (rep.pendingReboot > 0 ? L"CLEAN_PENDING_REBOOT" : L"CLEAN") : L"LEAKS_FOUND") << L"\",\n";
+        js << L"  \"passed\": " << rep.passed << L",\n";
+        js << L"  \"leaks\": " << rep.leaks << L",\n";
+        js << L"  \"pendingReboot\": " << rep.pendingReboot << L",\n";
+        js << L"  \"checks\": [\n";
+        for (size_t i = 0; i < rep.items.size(); ++i) {
+            const auto& it = rep.items[i];
+            js << L"    {\"category\":\"" << spyJsonEsc(it.category)
+               << L"\",\"name\":\"" << spyJsonEsc(it.name)
+               << L"\",\"status\":\"" << (it.clean ? L"CLEAN" : (it.pendingReboot ? L"PENDING_REBOOT" : L"LEAK"))
+               << L"\",\"detail\":\"" << spyJsonEsc(it.detail)
+               << L"\",\"fix\":\"" << spyJsonEsc(it.fixHint) << L"\"}"
+               << (i + 1 < rep.items.size() ? L"," : L"") << L"\n";
+        }
+        js << L"  ]\n}";
+        log.info(js.str());
+    } else {
+        log.info(L"=== AtlasKit Zero-Telemetry & Spying Verification ===");
+        for (const auto& it : rep.items) {
+            const wchar_t* tag = it.clean ? L"CLEAN  " : (it.pendingReboot ? L"REBOOT " : L"LEAK   ");
+            std::wstring line = format(L"  [%s] [%-9s] %-36s %s",
+                                       tag, it.category.c_str(), it.name.c_str(), it.detail.c_str());
+            if (it.clean) log.info(line);
+            else if (it.pendingReboot) log.warn(line + L"  (" + it.fixHint + L")");
+            else log.err(line + L"  -> fix: AtlasKit.exe " + it.fixHint);
+        }
+        if (rep.allClean() && rep.pendingReboot == 0) {
+            log.info(format(L"VERDICT: CLEAN - 0 telemetry/spying leaks (%d/%d checks passed)",
+                            rep.passed, (int)rep.items.size()));
+        } else if (rep.allClean()) {
+            log.warn(format(L"VERDICT: CLEAN (REBOOT PENDING) - 0 active leaks, %d kernel trace(s) cleared on next reboot (%d passed)",
+                            rep.pendingReboot, rep.passed));
+        } else {
+            log.err(format(L"VERDICT: LEAKS FOUND - %d leak(s), %d pending reboot, %d passed",
+                           rep.leaks, rep.pendingReboot, rep.passed));
+        }
+    }
+    return rep;
+}
+
 } // namespace ak

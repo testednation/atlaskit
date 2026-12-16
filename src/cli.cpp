@@ -592,10 +592,10 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--clear-standby", L"--close-lockers",
             L"--delete-system-files", L"--diagnose",
             L"--dio-8dot3", L"--dio-ahci-lpm", L"--dio-cloud-filters", L"--dio-compression",
-            L"--autoruns", L"--backup-safety", L"--clean-caches", L"--dism-cleanup",
+            L"--autoruns", L"--backup-safety", L"--check-spying", L"--clean-caches", L"--dism-cleanup",
             L"--etw-disable-all", L"--eventlog-disable",
             L"--gpu-audit", L"--include-ubpm", L"--latency-audit", L"--net-audit", L"--net-bench",
-            L"--power-audit", L"--power-restore", L"--power-tune", L"--reapply-drifted",
+            L"--power-audit", L"--power-restore", L"--power-tune", L"--privacy-verify", L"--reapply-drifted",
             L"--telemetry-audit", L"--telemetry-nuke", L"--trigger-list", L"--trigger-watch",
             L"--dio-defender", L"--dio-defrag-task", L"--dio-diskperf", L"--dio-encryption",
             L"--dio-hags", L"--dio-irq-affinity", L"--dio-last-access", L"--dio-lock-memory",
@@ -788,6 +788,8 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"  --import-profile FILE.conf [--apply]  statically audit external .conf safety & conflicts");
         log.info(L"  --backup-safety [--backup-dir DIR] [--dry-run]  export BCD store & key registry subtrees");
         log.info(L"  --telemetry-audit            live ETW traces (QueryAllTracesW), AutoLoggers, WINEVT channels, hosts & services");
+        log.info(L"  --check-spying [--json]      full pass/fail check if ALL telemetry, spying, AI, ETW, EventLog & hosts are gone");
+        log.info(L"  --privacy-verify [--json]    alias for --check-spying (exit 0 = CLEAN, exit 3 = LEAKS FOUND)");
         log.info(L"  --etw-disable-all [--include-ubpm] [--dry-run]  stop live ETW traces & set all WMI\\Autologger\\* Start=0");
         log.info(L"  --eventlog-disable [--dry-run]  disable WINEVT\\Channels\\* and EventLog service (journalled)");
         log.info(L"  --telemetry-nuke [--include-ubpm] [--dry-run]  total native ETW + EventLog + AutoLogger wipe (journalled)");
@@ -1044,6 +1046,10 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
     }
 
     // ---- 1.19.0 Native Total Telemetry/ETW/EventLog Engine & C++ Trigger Replacement ----
+    if (hasFlag(argc, argv, L"--check-spying") || hasFlag(argc, argv, L"--privacy-verify")) {
+        SpyVerifyReport rep = runSpyVerify(hasFlag(argc, argv, L"--json"), log);
+        return rep.allClean() ? 0 : 3;
+    }
     if (hasFlag(argc, argv, L"--telemetry-audit")) {
         runTelemetryAudit(log);
         return 0;

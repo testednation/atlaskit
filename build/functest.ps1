@@ -1344,6 +1344,17 @@ boot=safe
     Check "1.19 --telemetry-audit reports live ETW traces, AutoLoggers, WINEVT channels, and hosts" `
         ($taOut -match "Live ETW Traces" -and $taOut -match "Registry AutoLoggers" -and $taOut -match "WINEVT Channels") $taOut
 
+    $spyOut = Run $exe @("--check-spying")
+    Check "1.19 --check-spying checks policies, AI/spying, ETW, EventLog, services, tasks, hosts & prints verdict" `
+        ($spyOut -match "Zero-Telemetry & Spying Verification" -and $spyOut -match "VERDICT:") $spyOut
+    $spyJson = Run $exe @("--privacy-verify", "--json")
+    $spyJsonBody = ($spyJson -replace "(?m)^\[[IWE]\] ", "")
+    $spyIdx = $spyJsonBody.IndexOf("{")
+    $spyParsed = $null
+    if ($spyIdx -ge 0) { try { $spyParsed = ($spyJsonBody.Substring($spyIdx) | ConvertFrom-Json) } catch {} }
+    Check "1.19 --privacy-verify --json emits valid JSON with verdict and checks array" `
+        ($null -ne $spyParsed -and $spyParsed.verdict -match "CLEAN|LEAKS_FOUND" -and $spyParsed.checks.Count -ge 20) $spyJson
+
     # Sandbox AutoLogger + Channel disable & undo test in HKCU
     $alTest = "HKCU\Software\AtlasKitFuncTestAL"
     $chTest = "HKCU\Software\AtlasKitFuncTestCH"

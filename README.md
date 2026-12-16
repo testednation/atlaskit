@@ -23,6 +23,7 @@ build\dist\AtlasKit-1.19.0-setup.exe # Inno Setup installer for the same staged 
 ### 1.19.0
 
 - **Native Total Telemetry, ETW & EventLog Engine (`src\telemetry_etw.cpp`):**
+  - `--check-spying` / `--privacy-verify` (`--json`): full 22-check pass/fail verifier across OS diagnostic policies, AI/Copilot/Recall/Click-to-Do/AdID/Activity/Input spying policies, ETW AutoLoggers & live traces (distinguishing active leaks vs kernel-boot traces pending reboot), `EventLog` + `WINEVT\Channels`, 17 telemetry/spying services, CEIP/AppCompat/Feedback scheduled tasks, and hosts block (`VERDICT: CLEAN` exit 0 / `VERDICT: LEAKS FOUND` exit 3 with exact fix commands).
   - `--telemetry-audit`: live Win32 `QueryAllTracesW` ETW trace session inventory, Registry `WMI\Autologger\*` (`Start != 0`) audit, `WINEVT\Channels\*` enabled/disabled count, `EventLog` service status, hosts block check, and active telemetry/logging service list.
   - `--etw-disable-all [--include-ubpm]` / `--eventlog-disable` / `--telemetry-nuke [--include-ubpm]`: natively stops running ETW trace sessions via `ControlTraceW(..., EVENT_TRACE_CONTROL_STOP)` (zero `logman.exe`), disables all `WMI\Autologger\*` entries (`Start=0`, including `EventLog-*`, Kernel/FS loggers, and optional `UBPM`), disables `WINEVT\Channels\*` (`Enabled=0`), and disables `EventLog` (`Start=4`), all journalled for `--undo` (with `--dry-run` preview and `--ti` TrustedInstaller support).
 - **Native C++ Zero-ETW / Zero-UBPM Service & Task Trigger Replacement (`src\telemetry_etw.cpp`):**

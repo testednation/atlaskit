@@ -1526,7 +1526,7 @@ static const int TL_EXTPROF = 2122, TL_STANDBY = 2123, TL_CLOSE = 2124, TL_DIREC
 static const int ST_LOG = 2401, ST_LAT = 2402, ST_AUTO = 2403, ST_PWR = 2404, ST_UNPARK = 2405, ST_PWR_RST = 2406;
 static const int ST_GPU = 2407, ST_NET = 2408, ST_NET_BENCH = 2409, ST_CACHE_DRY = 2410, ST_CACHE_RUN = 2411;
 static const int ST_DIFF = 2412, ST_EXP_PROF = 2413, ST_REAPPLY = 2414, ST_IMP_PROF = 2415, ST_BACKUP = 2416, ST_CLOSE = 2417;
-static const int ST_TEL_AUD = 2418, ST_TEL_NUKE = 2419, ST_TRG_LIST = 2420, ST_TRG_REG = 2421;
+static const int ST_TEL_AUD = 2418, ST_TEL_NUKE = 2419, ST_TRG_LIST = 2420, ST_TRG_REG = 2421, ST_SPY_CHK = 2422;
 
 // ---- Native Direct I/O Optimizer modal dialog (30 settings + BypassIO, PCI MSI-X, TRIM & Benchmark) ----
 static const int DIO_ONECLICK = 2201, DIO_APPLY = 2202, DIO_RESTORE = 2203, DIO_REFRESH = 2204, DIO_BENCH = 2205;
@@ -1997,10 +1997,11 @@ static LRESULT CALLBACK SuitesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         CreateWindowExW(0, L"BUTTON", L"Close",                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 624, 446, 198, 30, hwnd, (HMENU)ST_CLOSE,     nullptr, nullptr);
 
         // Row 5 (1.19): Total Telemetry/ETW/EventLog & Zero-ETW Trigger Watcher
-        CreateWindowExW(0, L"BUTTON", L"Telemetry & ETW Audit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  484, 196, 30, hwnd, (HMENU)ST_TEL_AUD,   nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Nuke ETW & EventLog",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 216, 484, 196, 30, hwnd, (HMENU)ST_TEL_NUKE,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"List Service Triggers", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 420, 484, 196, 30, hwnd, (HMENU)ST_TRG_LIST,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Auto-Reg TriggerWatch", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 624, 484, 198, 30, hwnd, (HMENU)ST_TRG_REG,   nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Verify Zero Spying",    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  484, 156, 30, hwnd, (HMENU)ST_SPY_CHK,   nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Telemetry/ETW Audit",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 174, 484, 156, 30, hwnd, (HMENU)ST_TEL_AUD,   nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Nuke ETW & EventLog",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 336, 484, 158, 30, hwnd, (HMENU)ST_TEL_NUKE,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"List Triggers",         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 500, 484, 156, 30, hwnd, (HMENU)ST_TRG_LIST,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Auto-Reg TriggerWatch", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 662, 484, 160, 30, hwnd, (HMENU)ST_TRG_REG,   nullptr, nullptr);
 
         for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
             SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
@@ -2088,6 +2089,11 @@ static LRESULT CALLBACK SuitesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (id == ST_BACKUP) {
             createSafetyBackup(L"", false, cap);
+            suitesAppendLog(st->edLog, out);
+            return 0;
+        }
+        if (id == ST_SPY_CHK) {
+            runSpyVerify(false, cap);
             suitesAppendLog(st->edLog, out);
             return 0;
         }
