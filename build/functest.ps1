@@ -12,8 +12,8 @@ $exe32 = Join-Path $root "build\AtlasKit32.exe"
 # The shipped manifest, asserted exactly so a half-parsed profile cannot slip through. Counted
 # before any test profile is written: this used to expect 232/1770, which only matched when a
 # leftover throwaway profile from an interrupted run was still in the build profiles folder.
-$ExpectGroups = 255
-$ExpectActions = 2190
+$ExpectGroups = 263
+$ExpectActions = 2383
 $prof = Join-Path $root "build\profiles"
 
 # ProgramData is normally in the environment, but a stripped service shell can leave it
@@ -1077,7 +1077,7 @@ boot=safe
     Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
     $ep = Run $exe @("--extract-profiles", $epDir)
     $epCnt = @(Get-ChildItem (Join-Path $epDir "*.conf") -ErrorAction SilentlyContinue).Count
-    Check "extract-profiles dumps all embedded .conf files" ($ep -match "extracted 18 profile" -and $epCnt -eq 18) $ep
+    Check "extract-profiles dumps all embedded .conf files" ($ep -match "extracted 19 profile" -and $epCnt -eq 19) $ep
     Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
 
     # ------------------------------------------------- 12c. Windows.old scan / fix-acl / extract / Soldier Mode restore
@@ -1278,6 +1278,12 @@ boot=safe
     Check "1.18 win11-ai-shell group previews all 9 actions" ($w11Out -match "win11.taskbar.endtask" -and $w11Out -match "9 previewed") $w11Out
     $gpuGrpOut = Run $exe @("--dry-run", "--group", "gpu-display")
     Check "1.18 gpu-display group previews all 5 actions" ($gpuGrpOut -match "gpu.mpo.disable" -and $gpuGrpOut -match "5 previewed") $gpuGrpOut
+    $aoNet = Run $exe @("--dry-run", "--group", "atlasos-networking")
+    Check "1.21 atlasos-networking group previews its action" ($aoNet -match "atlasos.networking" -and $aoNet -match "1 previewed") $aoNet
+    $aoPriv = Run $exe @("--dry-run", "--group", "atlasos-privacy")
+    Check "1.21 atlasos-privacy group previews AtlasOS privacy tweaks" ($aoPriv -match "atlasos.privacy" -and $aoPriv -match "previewed") $aoPriv
+    $aoApps = Run $exe @("--list")
+    Check "1.21 atlasos-apps group is listed, no CiPolicies action exists" ($aoApps -match "atlasos.apps" -and $aoApps -notmatch "cipolic") $aoApps
 
     # Feature 6: CPU Hybrid Topology & Power Plan audit + dry-run tune
     $pwAud = Run $exe @("--power-audit")

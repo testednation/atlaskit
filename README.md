@@ -10,15 +10,43 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.20.0-x64.exe        # 64-bit
-build\AtlasKit-1.20.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.21.0-x64.exe        # 64-bit
+build\AtlasKit-1.21.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.20.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.20.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.21.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.21.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.21.0
+
+- **AtlasOS tweaks (`profiles/atlasos.conf`, 8 groups, 193 actions, all `default=off`):**
+  ported from the open-source AtlasOS tweak definitions (atlasos.net /
+  github.com/Atlas-OS/Atlas, `docs/catalog/tweaks.md`: 175 category tweaks) and the
+  Atlas install app-removal list, diffed target-by-target against the existing
+  profiles so only tweaks AtlasKit did not already write were added -
+  `atlasos-privacy` (28: app permissions, Office/Paint/Notepad/NVIDIA telemetry,
+  speech/PCA/tailored experiences, sync and diagnostic-tracing policies),
+  `atlasos-performance` (5), `atlasos-usability` (93: Explorer/taskbar/Start/shell
+  defaults, context-menu and annoyance removals, Windows Update pinning/nagging),
+  `atlasos-debloat` (12: Content Delivery Manager, Storage Sense, reserved storage),
+  `atlasos-networking` (1), `atlasos-security` (3), `atlasos-system` (3: pool.ntp.org
+  time servers, performance-counter resync) and `atlasos-apps` (48 installed +
+  provisioned removals from the Atlas list that AtlasKit did not already remove,
+  including the opt-in Edge families at `tier=red`). Every action's `why=` names its
+  Atlas slug. Not ported: Atlas script/toggle-only tweaks (service-host split,
+  power-plan/network-adapter defaults, theme/pins, Client.CBS and Defender/NoTelemetry
+  component packages, core-isolation/mitigations toggles), values AtlasKit cannot
+  express (REG_NONE/MultiString/masked binary), and anything touching Code Integrity
+  policy files or permanently removing Smart App Control.
+- **CiPolicies option: confirmed absent, nothing to remove.** An exhaustive search of
+  `profiles/`, `src/`, `build/`, the README and all git history found no CiPolicies /
+  CodeIntegrity / SiPolicy / `.cip` option in AtlasKit (the only match is the separate
+  HVCI `HypervisorEnforcedCodeIntegrity` toggle, which stays), and the new AtlasOS
+  profile adds nothing of the kind.
+- **Manifest:** 19 embedded profiles (`263` groups, `2,383` actions, `curatedLost=0`).
 
 ### 1.20.0
 
