@@ -751,3 +751,16 @@ itself; pre-existing journals are snapshotted and left alone. Trace:
 - Defender service start-type changes are not attempted: Tamper Protection reverts them.
 - TrustedInstaller impersonation fails on hardened builds; the ACL ownership fallback is used.
 - No code signing, so SmartScreen may warn on first run.
+
+<!-- latest-release:start -->
+## Latest release: AtlasKit v1.21.0
+
+Released 2026-12-17. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.21.0)
+
+Downloads:
+- [AtlasKit-1.21.0-setup.exe](https://gitlab.com/api/v4/projects/90108178/packages/generic/atlaskit/1.21.0/AtlasKit-1.21.0-setup.exe)
+- [AtlasKit-1.21.0-x86.exe](https://gitlab.com/api/v4/projects/90108178/packages/generic/atlaskit/1.21.0/AtlasKit-1.21.0-x86.exe)
+- [AtlasKit-1.21.0-x64.exe](https://gitlab.com/api/v4/projects/90108178/packages/generic/atlaskit/1.21.0/AtlasKit-1.21.0-x64.exe)
+- [AtlasKit-1.21.0.zip](https://gitlab.com/api/v4/projects/90108178/packages/generic/atlaskit/1.21.0/AtlasKit-1.21.0.zip)
+
+<!-- latest-release:end -->
