@@ -1,5 +1,6 @@
 #include "atlas.h"
 #include "engine.h"
+#include "runner.h"
 #include "winold.h"
 #include <fstream>
 #include <cstring>
@@ -481,7 +482,14 @@ bool Engine::undo(const std::wstring& journalPath, int& restored, int& failed, i
         log_.err(L"cannot read journal: " + journalPath);
         return false;
     }
+    bool cancelled = false;
     for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+        if (cancelRequested()) {
+            cancelled = true;
+            log_.warn(L"undo: cancelled - journal NOT retired, run --undo again to finish");
+            break;
+        }
+        yieldBetweenActions();
         const JournalEntry& e = *it;
         std::wstring st;
         if (e.kind == L"reg") {
@@ -589,8 +597,8 @@ bool Engine::undo(const std::wstring& journalPath, int& restored, int& failed, i
     // A journal that was fully replayed is retired, otherwise the next --undo would pick the
     // same run again and never step back a second run. The "undo-" prefix is what
     // latestPath() already skips, so the record stays on disk without being replayed.
-    if (failed == 0) retireJournal(journalPath);
-    return failed == 0;
+    if (failed == 0 && !cancelled) retireJournal(journalPath);
+    return failed == 0 && !cancelled;
 }
 
 } // namespace ak

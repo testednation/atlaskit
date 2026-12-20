@@ -8,6 +8,7 @@
 //   * the removal is journaled as "svcdel" and undo re-creates the service (disabled)
 #include "atlas.h"
 #include "engine.h"
+#include "runner.h"
 
 namespace ak {
 
@@ -282,7 +283,13 @@ bool removeDisabledServices(Journal& j, const CleanupOptions& opt, CleanupStats&
     int walked = 0;
     const int walkTotal = (int)items.size();
     for (const DisabledService& d : items) {
+        if (cancelRequested()) {
+            log.warn(L"cleanup: cancelled - stopping cleanly, journal stays valid");
+            stats.skipped += walkTotal - walked;
+            break;
+        }
         if (progress) progress(walked++, walkTotal);
+        yieldBetweenActions();
         SC_HANDLE svc = OpenServiceW(scm, d.name.c_str(),
                                      SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_STOP |
                                          DELETE | SERVICE_QUERY_STATUS);

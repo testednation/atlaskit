@@ -12,8 +12,8 @@ $exe32 = Join-Path $root "build\AtlasKit32.exe"
 # The shipped manifest, asserted exactly so a half-parsed profile cannot slip through. Counted
 # before any test profile is written: this used to expect 232/1770, which only matched when a
 # leftover throwaway profile from an interrupted run was still in the build profiles folder.
-$ExpectGroups = 263
-$ExpectActions = 2383
+$ExpectGroups = 269
+$ExpectActions = 2529
 $prof = Join-Path $root "build\profiles"
 
 # ProgramData is normally in the environment, but a stripped service shell can leave it
@@ -894,6 +894,7 @@ public class FxUi {
         $uiSrc -match 'CLEANUP_SERVICES_ONLY' -and $uiSrc -match 'deferReboot\s*=\s*!g\.noRebootDelete'
     ) "src/ui_main.cpp doCleanup options"
     Check "the window has a working progress bar" ($probe -match "progress present" -and $probe -match "progressset 7/10") $probe
+    Check "1.22 GUI has Cancel run button and worker-thread runner" ($probe -match "cancel present" -and $probe -match "worker ready" -and $probe -match "workerpump ok" -and $uiSrc -match 'runWorker' -and $uiSrc -match 'WM_AK_LOG' -and $uiSrc -match 'lowerThreadPriority') $probe
     Check "the tooltips explain the red switch and Run everything" ($probe -match "tip red\s+.+tier=red" -and $probe -match "tip runall\s+.+boot=never") $probe
     Check "the tooltips explain the red-only button" ($probe -match "tip redrun\s+.+tier=red") $probe
     Check "a tick survives a filter change" ($probe -match "tickkeep ok") $probe
@@ -1284,6 +1285,39 @@ boot=safe
     Check "1.21 atlasos-privacy group previews AtlasOS privacy tweaks" ($aoPriv -match "atlasos.privacy" -and $aoPriv -match "previewed") $aoPriv
     $aoApps = Run $exe @("--list")
     Check "1.21 atlasos-apps group is listed, no CiPolicies action exists" ($aoApps -match "atlasos.apps" -and $aoApps -notmatch "cipolic") $aoApps
+
+    # 1.22: Win10Tweaker clean-room profile + Optimization suite + live verbose mode
+    $w10ctx = Run $exe @("--dry-run", "--group", "w10t-context-menu")
+    Check "1.22 w10t-context-menu previews Take Ownership / firewall block" ($w10ctx -match "w10t" -and $w10ctx -match "previewed") $w10ctx
+    $w10svc = Run $exe @("--dry-run", "--group", "w10t-services")
+    Check "1.22 w10t-services previews 35 service actions" ($w10svc -match "35 previewed") $w10svc
+    $w10apps = Run $exe @("--list")
+    Check "1.22 w10t groups listed, still no CiPolicies action" ($w10apps -match "w10t-privacy" -and $w10apps -match "w10t-apps" -and $w10apps -notmatch "cipolic") $w10apps
+    $svcPreset = Run $exe @("--svc-preset", "gaming", "--dry-run")
+    Check "1.22 --svc-preset gaming dry-runs from existing service actions" ($svcPreset -match "svc-preset 'gaming'" -and $svcPreset -match "dry-run:") $svcPreset
+    $compact = Run $exe @("--compactos", "status")
+    Check "1.22 --compactos status reports state" ($compact -match "compactos:") $compact
+    $wuClean = Run $exe @("--wu-cleanup", "--dry-run")
+    Check "1.22 --wu-cleanup --dry-run measures caches only" ($wuClean -match "wu-cleanup: dry-run") $wuClean
+    $dupDrv = Run $exe @("--dup-drivers", "--dry-run")
+    Check "1.22 --dup-drivers --dry-run is report-only" ($dupDrv -match "dup-drivers:") $dupDrv
+    $gpedit = Run $exe @("--gpedit-home", "--dry-run")
+    Check "1.22 --gpedit-home --dry-run reports edition/packages" ($gpedit -match "gpedit-home:") $gpedit
+    $ramTrim = Run $exe @("--ram-trim", "--ram-ceiling-mb", "999999", "--dry-run")
+    Check "1.22 --ram-trim respects the ceiling" ($ramTrim -match "ram-trim:" -and $ramTrim -match "under the ceiling") $ramTrim
+    $dupDir = Join-Path $env:TEMP "atlaskit-functest-dupes"
+    Remove-Item $dupDir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $dupDir | Out-Null
+    [IO.File]::WriteAllText((Join-Path $dupDir "a.txt"), "same-content-for-dupe-test")
+    [IO.File]::WriteAllText((Join-Path $dupDir "b.txt"), "same-content-for-dupe-test")
+    [IO.File]::WriteAllText((Join-Path $dupDir "c.txt"), "different")
+    $dupOut = Run $exe @("--dup-files", $dupDir)
+    Check "1.22 --dup-files finds the duplicate pair, report only" ($dupOut -match "1 duplicate group" -and $dupOut -match "report only") $dupOut
+    $dupLink = Run $exe @("--dup-files", $dupDir, "--hardlink-dupes", "--yes")
+    Check "1.22 --dup-files --hardlink-dupes replaces copy with hardlink" ($dupLink -match "hardlinked=1") $dupLink
+    Remove-Item $dupDir -Recurse -Force -ErrorAction SilentlyContinue
+    $verbOut = Run $exe @("--dry-run", "--group", "w10t-interface", "--verbose")
+    Check "1.22 --verbose dry-run still previews cleanly" ($verbOut -match "previewed") $verbOut
 
     # Feature 6: CPU Hybrid Topology & Power Plan audit + dry-run tune
     $pwAud = Run $exe @("--power-audit")

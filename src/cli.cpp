@@ -7,6 +7,8 @@
 #include "directio.h"
 #include "adv_features.h"
 #include "telemetry_etw.h"
+#include "runner.h"
+#include "optimize.h"
 
 namespace {
 using namespace ak;
@@ -282,6 +284,14 @@ int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool 
             ++total;
     int step = 0;
     int lastBand = -1;
+    bool cancelled = false;
+    // Live verbose mode (1.22): start/target before each action, result+ms+ETA after,
+    // heartbeat while one action runs long, summary + slowest at the end, teed to a
+    // timestamped file next to the journal. Heartbeats fire even without --verbose.
+    VerboseRun vrun;
+    vrun.begin(verbose, total, log, jdir, L"apply");
+    if (verbose && !vrun.teePath().empty())
+        log.info(L"verbose log file: " + vrun.teePath());
     ULONGLONG runStart = GetTickCount64();
     DWORD cmode = 0;
     const bool barOnConsole = verbose && GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &cmode);
@@ -310,6 +320,13 @@ int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool 
 
     for (const Action* a : sel) {
         clearBar();
+        if (cancelRequested()) {
+            cancelled = true;
+            skipCount += (int)sel.size() - (okCount + failCount + skipCount);
+            log.warn(L"cancelled (Ctrl+C) - stopping cleanly between actions; "
+                     L"the journal is valid and --undo reverts this partial run");
+            break;
+        }
         if (a->boot == BOOT_NEVER) { log.warn(format(L"SKIP %-34s boot=never", a->id.c_str())); ++skipCount; continue; }
         if (a->tier == TIER_RED && !expert) { log.warn(format(L"SKIP %-34s tier=red needs --include-red", a->id.c_str())); ++skipCount; continue; }
         if (needsYesGate(*a) && !assumeYes) {
@@ -333,6 +350,8 @@ int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool 
         bool linkTarget = targetIsLink(*a);
         std::wstring st;
         ULONGLONG actionStart = GetTickCount64();
+        clearBar();
+        vrun.actionStart(*a, step + 1);
         bool ok = e.apply(*a, j, st);
         ULONGLONG took = GetTickCount64() - actionStart;
         if (ok) {
@@ -345,14 +364,14 @@ int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool 
             ++failCount;
             log.err(format(L"FAIL %-34s %s", a->id.c_str(), st.c_str()));
         }
-        if (verbose)
-            log.info(format(L"  [v] %-34s %-7s %5llu ms  verify=%s", a->id.c_str(),
-                            ok ? L"applied" : L"failed", took,
-                            a->verify.empty() ? L"none" : a->verify.c_str()));
+        clearBar();
+        vrun.actionDone(*a, ok, took, st);
         progress(++step);
+        yieldBetweenActions(); // keep the machine usable during long runs
     }
     progress(total); // a boot=risky skip can leave step short; the pass is still over
     clearBar();
+    vrun.summary(okCount, failCount, skipCount, cancelled);
     if (verbose)
         log.info(format(L"elapsed: %llu ms for %d action(s) (%llu ms each on average)",
                         GetTickCount64() - runStart, total,
@@ -364,11 +383,12 @@ int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool 
     }
     if (dropEmptyJournal(jpath))
         log.info(L"nothing was journalled — empty journal removed, 'undo last run' still points at the previous run");
-    log.info(format(L"applied=%d failed=%d skipped=%d", okCount, failCount, skipCount));
+    log.info(format(L"applied=%d failed=%d skipped=%d%s", okCount, failCount, skipCount,
+                    cancelled ? L" (CANCELLED - partial run, journal is undoable)" : L""));
     if (notUndoableDone)
         log.warn(format(L"%d of the applied changes cannot be fully undone (folders come back "
                         L"empty, links are gone) - the log says which", notUndoableDone));
-    return failCount == 0 ? 0 : 3;
+    return (failCount == 0 && !cancelled) ? 0 : 3;
 }
 
 // --cleanup: services that are already Disabled get removed, and their binaries with them
@@ -470,6 +490,8 @@ int runCleanup(bool dry, const CleanupOptions& opt, bool wantPoint, bool wantTi,
     }
 
     CleanupStats st;
+    VerboseRun vrun;
+    vrun.begin(verbose, (int)items.size(), log, jdir, L"cleanup");
     int lastPercent = -1;
     e.deleteDisabledServices(j, opt, st, [&](int done, int total) {
         if (!verbose || total <= 0) return;
@@ -484,6 +506,7 @@ int runCleanup(bool dry, const CleanupOptions& opt, bool wantPoint, bool wantTi,
         releaseTrustedInstaller();
         log.info(L"reverted to the administrator token");
     }
+    vrun.summary(st.deleted, st.failed, st.skipped, cancelRequested());
     log.info(format(L"cleanup done: services removed=%d failed=%d skipped=%d, files deleted=%d "
                     L"kept=%d locked=%d deferred=%d, processes closed=%d",
                     st.deleted, st.failed, st.skipped, st.filesDeleted, st.filesKept,
@@ -535,7 +558,18 @@ static int holdFile(const std::wstring& path, int seconds) {
     return 0;
 }
 
+static BOOL WINAPI cliCtrlHandler(DWORD type) {
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT) {
+        requestCancel();
+        return TRUE; // loops stop cleanly between actions; journal stays valid
+    }
+    return FALSE;
+}
+
 int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
+    clearCancel();
+    SetConsoleCtrlHandler(cliCtrlHandler, TRUE);
+    lowerThreadPriority(); // CLI runs must not saturate the machine either
     bool dry = hasFlag(argc, argv, L"--dry-run");
     bool verbose = hasFlag(argc, argv, L"--verbose");
     // Red-tier actions run only on an explicit opt-in: --include-red (--expert is the old
@@ -616,6 +650,7 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--selftest", L"--snapshot", L"--soldier", L"--status", L"--ti",
             L"--trustedinstaller", L"--ui-plan", L"--ui-probe", L"--undo", L"--verbose",
             L"--version", L"--winold-fix-acl", L"--winold-restore", L"--winold-scan", L"--yes",
+            L"--wu-cleanup", L"--dup-drivers", L"--hardlink-dupes", L"--ram-trim", L"--gpedit-home", 
             L"-h", L"-v", L"-y",
         };
         static const wchar_t* kValued[] = {
@@ -631,6 +666,8 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--import-profile", L"--backup-dir",
             L"--test-autologger", L"--test-channels",
             L"--trigger-fire", L"--trigger-register", L"--trigger-test-reg", L"--watch-secs",
+            L"--compactos", L"--driver-export", L"--driver-import",
+            L"--dup-files", L"--ram-ceiling-mb", L"--ram-watch-secs", L"--svc-preset",
         };
         for (int i = 1; i < argc; ++i) {
             std::wstring t = argv[i];
@@ -705,7 +742,11 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"  --apply [--all|--group G]    apply; journal always, restore point unless skipped");
         log.info(L"  --apply-all                  everything at once; one writer per target, curated wins");
         log.info(L"  --include-red                opt in to tier=red actions (--expert is the same flag)");
-        log.info(L"  --verbose                    per-action detail and a progress bar while applying");
+        log.info(L"  --verbose                    live verbose mode: action start/target before it runs,");
+        log.info(L"                               result+ms+ETA after, heartbeat on long actions, summary");
+        log.info(L"                               with slowest actions, teed to verbose-<stamp>.log next");
+        log.info(L"                               to the journal. Ctrl+C cancels cleanly between actions;");
+        log.info(L"                               runs are below-normal priority so the PC stays usable");
         log.info(L"  --yes                        also allow unrecoverable red actions (BitLocker,");
         log.info(L"                               boot store / bcd.*) — read the warning first");
         log.info(L"                               without it, red actions are skipped; the GUI checkbox");
@@ -797,6 +838,23 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"  --trigger-fire NAME|\\Task    start a service or scheduled task on demand without UBPM");
         log.info(L"  --trigger-watch [--watch-secs N]  lightweight zero-ETW/zero-UBPM Win32 IP & device trigger watcher");
         log.info(L"  --trigger-register on|off    auto-register/unregister --trigger-watch under HKLM\\...\\Run");
+        log.info(L"  --compactos status|on|off    CompactOS system-file compression (status is read-only;");
+        log.info(L"                               on/off need admin, --dry-run previews)");
+        log.info(L"  --wu-cleanup [--dry-run]     Windows Update + Delivery Optimization cache cleanup");
+        log.info(L"  --dup-drivers [--dry-run]    report superseded duplicate driver packages;");
+        log.info(L"                               --apply --yes deletes superseded ones (never newest,");
+        log.info(L"                               never boot-critical classes)");
+        log.info(L"  --driver-export DIR          export all third-party drivers (pnputil)");
+        log.info(L"  --driver-import DIR          import drivers from DIR (--dry-run previews)");
+        log.info(L"  --dup-files DIR              duplicate-file report (size+SHA-256); add");
+        log.info(L"                               --hardlink-dupes --yes to replace copies with hardlinks");
+        log.info(L"  --ram-trim [--ram-ceiling-mb N] [--ram-watch-secs S] [--dry-run]");
+        log.info(L"                               purge standby RAM, only above the ceiling if given;");
+        log.info(L"                               watch mode re-checks every 5 s (off unless invoked)");
+        log.info(L"  --svc-preset gaming|office|maximum [--apply] [--dry-run]");
+        log.info(L"                               services configurator by usage character, built from");
+        log.info(L"                               existing service actions (journalled, undoable)");
+        log.info(L"  --gpedit-home [--dry-run]    enable gpedit.msc on Home editions from inbox packages");
         return 0;
     }
 
@@ -1258,6 +1316,46 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         std::wstring dir = trim(flagValue(argc, argv, L"--backup-dir"));
         SafetyBackupResult br = createSafetyBackup(dir, dry, log);
         return br.ok ? 0 : 3;
+    }
+
+    // ---- 1.22.0 Optimization suite (clean-room Win10Tweaker-category equivalents) ----
+    if (hasFlag(argc, argv, L"--compactos")) {
+        std::wstring mode = lower(trim(flagValue(argc, argv, L"--compactos")));
+        if (mode.empty()) mode = L"status";
+        return compactOs(mode, dry, log);
+    }
+    if (hasFlag(argc, argv, L"--wu-cleanup")) return wuStorageCleanup(dry, log);
+    if (hasFlag(argc, argv, L"--dup-drivers"))
+        return duplicateDrivers(dry || !hasFlag(argc, argv, L"--apply"), assumeYes, log);
+    if (hasFlag(argc, argv, L"--driver-export"))
+        return driverExport(trim(flagValue(argc, argv, L"--driver-export")), log);
+    if (hasFlag(argc, argv, L"--driver-import"))
+        return driverImport(trim(flagValue(argc, argv, L"--driver-import")),
+                            dry || !hasFlag(argc, argv, L"--apply"), log);
+    if (hasFlag(argc, argv, L"--dup-files"))
+        return duplicateFiles(trim(flagValue(argc, argv, L"--dup-files")),
+                              hasFlag(argc, argv, L"--hardlink-dupes"), assumeYes, log);
+    if (hasFlag(argc, argv, L"--ram-trim")) {
+        std::wstring ceilS = trim(flagValue(argc, argv, L"--ram-ceiling-mb"));
+        std::wstring watchS = trim(flagValue(argc, argv, L"--ram-watch-secs"));
+        return ramTrim(ceilS.empty() ? 0 : (ULONGLONG)_wtoi64(ceilS.c_str()),
+                       watchS.empty() ? 0 : _wtoi(watchS.c_str()), dry, log);
+    }
+    if (hasFlag(argc, argv, L"--gpedit-home")) return gpeditHome(dry, log);
+    if (hasFlag(argc, argv, L"--svc-preset")) {
+        std::wstring pname = trim(flagValue(argc, argv, L"--svc-preset"));
+        std::wstring desc;
+        auto sel = servicePreset(m, pname, desc);
+        if (desc.empty()) {
+            log.err(L"unknown service preset: " + pname + L" (use gaming | office | maximum)");
+            return 2;
+        }
+        log.info(format(L"svc-preset '%s': %s (%d service action(s))", pname.c_str(),
+                        desc.c_str(), (int)sel.size()));
+        for (const Action* a : sel)
+            log.info(format(L"  %-28s service %s -> disabled", a->id.c_str(), a->svcName.c_str()));
+        bool runDry = dry || !hasFlag(argc, argv, L"--apply");
+        return runApply(sel, runDry, expert, wantPoint, wantTi, assumeYes, verbose, e, log);
     }
 
     // ---- Windows.old scan / ACL fix / extract / restore ----

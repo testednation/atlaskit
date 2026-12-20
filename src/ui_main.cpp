@@ -8,6 +8,11 @@
 #include "directio.h"
 #include "adv_features.h"
 #include "telemetry_etw.h"
+#include "runner.h"
+#include "optimize.h"
+#include <atomic>
+#include <array>
+#include <memory>
 #include <cwchar>
 #include <cstdio>
 #include <commctrl.h>
@@ -30,7 +35,11 @@ static const int ID_RUN_ALL = 1105, ID_CLEANUP = 1106, ID_RUN_RED = 1107;
 static const int ID_CHK_FORCE = 1108, ID_CHK_OWNED = 1109, ID_CHK_VERBOSE = 1110;
 static const int ID_WINOLD = 1111, ID_TOOLS = 1112, ID_STANDBY = 1113;
 static const int ID_STATUS = 1201, ID_CHK_RESTORE = 1202, ID_CHK_RESTORE_DISABLE = 1203;
-static const int ID_CHK_TI = 1204, ID_CHK_RED = 1205, ID_PROGRESS = 1206;
+static const int ID_CHK_TI = 1204, ID_CHK_RED = 1205, ID_PROGRESS = 1206, ID_CANCEL = 1207;
+// Worker -> UI marshalling (1.22 anti-freeze): long work runs on a below-normal
+// worker thread; it never touches an HWND directly, it posts these instead.
+static const UINT WM_AK_LOG = WM_APP + 1, WM_AK_PROGRESS = WM_APP + 2,
+                  WM_AK_STATUS = WM_APP + 3, WM_AK_DONE = WM_APP + 4;
 
 struct UiState {
     Manifest m;
@@ -49,7 +58,10 @@ struct UiState {
     HWND bWinOld = nullptr, bTools = nullptr, bStandby = nullptr;
     HWND chkRestore = nullptr, chkTi = nullptr, chkRed = nullptr;
     HWND chkForce = nullptr, chkOwned = nullptr;
-    HWND progress = nullptr, chkVerbose = nullptr;
+    HWND progress = nullptr, chkVerbose = nullptr, bCancel = nullptr;
+    HWND mainHwnd = nullptr;
+    DWORD uiThreadId = 0;
+    std::atomic<bool> busy{false}; // a worker run is in flight (Cancel is live)
     HWND tip = nullptr;     // one tooltip control, tools added per widget
     HWND tipItem = nullptr; // tracking tip for the group list (per-item text, so no static tool)
     std::wstring tipItemText;
@@ -86,7 +98,15 @@ static const COLORREF C_GREEN = RGB(120, 200, 130);
 static const COLORREF C_AMBER = RGB(230, 180, 80);
 static const COLORREF C_RED = RGB(230, 110, 110);
 
+static bool onUiThread() { return GetCurrentThreadId() == g.uiThreadId; }
+
 static void uiLog(int level, const std::wstring& msg) {
+    if (!onUiThread() && g.mainHwnd) {
+        // Worker thread: marshal, never touch the edit control directly.
+        auto* payload = new std::pair<int, std::wstring>(level, msg);
+        if (!PostMessageW(g.mainHwnd, WM_AK_LOG, 0, (LPARAM)payload)) delete payload;
+        return;
+    }
     if (!g.logView) return;
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -98,12 +118,23 @@ static void uiLog(int level, const std::wstring& msg) {
 }
 
 static void setStatus(const std::wstring& s) {
+    if (!onUiThread() && g.mainHwnd) {
+        auto* payload = new std::wstring(s);
+        if (!PostMessageW(g.mainHwnd, WM_AK_STATUS, 0, (LPARAM)payload)) delete payload;
+        return;
+    }
     if (g.status) SetWindowTextW(g.status, s.c_str());
 }
 
 // Progress for the long passes: 0..total, with the count and percentage in the status line.
 // total <= 0 puts the bar back to zero (idle).
+struct ProgressMsg { int done, total; std::wstring what; };
 static void setProgress(int done, int total, const wchar_t* what) {
+    if (!onUiThread() && g.mainHwnd) {
+        auto* payload = new ProgressMsg{done, total, what ? what : L""};
+        if (!PostMessageW(g.mainHwnd, WM_AK_PROGRESS, 0, (LPARAM)payload)) delete payload;
+        return;
+    }
     if (!g.progress) return;
     if (total <= 0) {
         SendMessageW(g.progress, PBM_SETPOS, 0, 0);
@@ -115,6 +146,72 @@ static void setProgress(int done, int total, const wchar_t* what) {
     SendMessageW(g.progress, PBM_SETPOS, done, 0);
     setStatus(format(L"%s  %d/%d (%d%%)", what, done, total, total ? done * 100 / total : 0));
     UpdateWindow(g.progress);
+}
+
+// ---- 1.22 worker-thread runner: the anti-freeze core ----
+// Every long GUI operation (apply, cleanup, undo, verify/report, restore point,
+// sub-dialog suites) runs through runWorker(): below-normal priority, Cancel live,
+// conflicting controls disabled, log/progress/status marshalled via PostMessage so
+// the UI thread keeps pumping and Windows never ghosts the window as Not Responding.
+struct UiJob {
+    std::function<void()> work;
+    std::function<void()> done; // runs on the UI thread after work()
+    HWND notify = nullptr;      // window that receives WM_AK_DONE
+};
+static void setRunControlsEnabled(bool enabled) {
+    for (HWND c : {g.bPreview, g.bApply, g.bUndo, g.bReport, g.bRunAll, g.bCleanup,
+                   g.bRunRed, g.bWinOld, g.bTools, g.bStandby, g.chkRestore, g.chkTi,
+                   g.chkRed, g.chkForce, g.chkOwned, g.groups, g.list, g.filter})
+        if (c) EnableWindow(c, enabled ? TRUE : FALSE);
+    if (g.bCancel) EnableWindow(g.bCancel, enabled ? FALSE : TRUE);
+}
+static DWORD WINAPI uiWorkerProc(void* p) {
+    auto* job = (UiJob*)p;
+    lowerThreadPriority();
+    job->work();
+    if (!PostMessageW(job->notify, WM_AK_DONE, 0, (LPARAM)job)) {
+        // Notify window gone (should not happen: close is blocked while busy).
+        g.busy.store(false);
+        delete job;
+    }
+    return 0;
+}
+// Returns false (and logs) when a run is already in flight.
+static bool runWorker(HWND notify, std::function<void()> work,
+                      std::function<void()> done = nullptr) {
+    if (g.busy.exchange(true)) {
+        uiLog(2, L"a run is already in progress - Cancel it or wait for it to finish");
+        return false;
+    }
+    clearCancel();
+    setRunControlsEnabled(false);
+    setStatus(L"working... (window stays responsive; Cancel stops cleanly between steps)");
+    auto* job = new UiJob{std::move(work), std::move(done), notify};
+    HANDLE th = CreateThread(nullptr, 0, uiWorkerProc, job, 0, nullptr);
+    if (!th) {
+        g.busy.store(false);
+        setRunControlsEnabled(true);
+        delete job;
+        uiLog(3, L"could not start the worker thread");
+        return false;
+    }
+    CloseHandle(th);
+    return true;
+}
+// Shared WM_AK_DONE handling for the main window and every sub-dialog.
+static void handleWorkerDone(LPARAM lp) {
+    auto* job = (UiJob*)lp;
+    g.busy.store(false);
+    setRunControlsEnabled(true);
+    if (job->done) job->done();
+    delete job;
+}
+static bool blockCloseWhileBusy(HWND hwnd) {
+    if (!g.busy.load()) return false;
+    uiLog(2, L"a run is in progress - Cancel it first, then close");
+    MessageBoxW(hwnd, L"A run is in progress.\nCancel it first (main window Cancel "
+                       L"button), then close.", L"AtlasKit", MB_ICONINFORMATION);
+    return true;
 }
 
 // Tooltips (TOOLTIPS_CLASS) - one control, one tool per widget. TTF_SUBCLASS picks up the
@@ -515,24 +612,31 @@ static void layout(HWND hwnd) {
     } else {
         ShowWindow(g.logView, SW_HIDE);
     }
-    MoveWindow(g.progress, pad, H - statusH - progH - 2, W - 2 * pad - 150, progH, TRUE);
+    MoveWindow(g.progress, pad, H - statusH - progH - 2, W - 2 * pad - 246, progH, TRUE);
+    if (g.bCancel)
+        MoveWindow(g.bCancel, W - pad - 240, H - statusH - progH - 7, 90, 22, TRUE);
     if (g.chkVerbose)
         MoveWindow(g.chkVerbose, W - pad - 144, H - statusH - progH - 6, 144, 20, TRUE);
     MoveWindow(g.status, 0, H - statusH, W, statusH, TRUE);
 }
 static void previewSelected() {
-    Engine e(LogFn{uiLog});
-    int shown = 0;
-    for (const Action* a : checkedActions()) {
-        if (a->boot == BOOT_NEVER) {
-            uiLog(2, format(L"%s: boot=never - refused by policy", a->id.c_str()));
-            continue;
+    std::vector<const Action*> sel = checkedActions();
+    runWorker(g.mainHwnd, [sel]() {
+        Engine e(LogFn{uiLog});
+        int shown = 0;
+        for (const Action* a : sel) {
+            if (cancelRequested()) { uiLog(2, L"preview cancelled"); break; }
+            if (a->boot == BOOT_NEVER) {
+                uiLog(2, format(L"%s: boot=never - refused by policy", a->id.c_str()));
+                continue;
+            }
+            uiLog(1, format(L"%s  [%s/%s]\r\n  %s", a->id.c_str(), tierName(a->tier), bootName(a->boot),
+                            e.preview(*a).c_str()));
+            ++shown;
+            yieldBetweenActions();
         }
-        uiLog(1, format(L"%s  [%s/%s]\r\n  %s", a->id.c_str(), tierName(a->tier), bootName(a->boot),
-                        e.preview(*a).c_str()));
-        ++shown;
-    }
-    setStatus(format(L"preview: %d action(s) checked", shown));
+        setStatus(format(L"preview: %d action(s) checked", shown));
+    });
 }
 
 // A red-tier action is the same class of change that makes people reinstall Windows,
@@ -788,100 +892,122 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& sel, const
                       plain, plainList.c_str());
     if (MessageBoxW(hwnd, msg.c_str(), L"AtlasKit", MB_ICONQUESTION | MB_OKCANCEL) != IDOK) return;
 
-    std::wstring jdir = dataDir() + L"\\journal";
-    ensureDir(jdir);
-    g.journalPath = newJournalPath(jdir);
-    if (!g.journal.open(g.journalPath)) {
-        uiLog(3, L"cannot create journal: " + g.journalPath);
-        return;
-    }
-    g.journalOpen = true;
-    uiLog(1, L"journal: " + g.journalPath);
-
-    Engine e(LogFn{uiLog});
-    if (g.makeRestorePoint)
-        e.createRestorePoint(L"AtlasKit: before applying tweaks");
-    else
-        uiLog(2, L"restore point skipped - the journal still records every change");
-
-    // Borrow TrustedInstaller only for the mutation phase.
-    bool ti = tiBegin();
-
-    g.applied = g.failed = g.notUndoable = 0;
-    // The bar is measured against the actions that will really run, so a red-tier pass with the
-    // opt-in off does not sit at 0% forever.
-    int runTotal = 0, done = 0;
-    for (const Action* a : sel)
-        if (a->boot != BOOT_NEVER && !(a->tier == TIER_RED && !g.includeRed) &&
-            !(a->boot == BOOT_RISKY && !winreOk))
-            ++runTotal;
-    setProgress(0, runTotal, L"applying");
-    for (const Action* a : sel) {
-        if (a->boot == BOOT_NEVER) {
-            uiLog(2, format(L"skip %s (boot=never)", a->id.c_str()));
-            continue;
+    // 1.22 anti-freeze: journal, restore point, apply loop and verify loop all run
+    // on the worker thread. The UI keeps pumping; Cancel stops between actions and
+    // the journal stays valid, so a partial run is undoable and reported as partial.
+    std::vector<const Action*> runSel = sel;
+    bool snapRed = g.includeRed, snapVerbose = g.verbose;
+    bool snapRestore = g.makeRestorePoint;
+    runWorker(hwnd, [runSel, winreOk, snapRed, snapVerbose, snapRestore]() {
+        std::wstring jdir = dataDir() + L"\\journal";
+        ensureDir(jdir);
+        g.journalPath = newJournalPath(jdir);
+        if (!g.journal.open(g.journalPath)) {
+            uiLog(3, L"cannot create journal: " + g.journalPath);
+            return;
         }
-        if (a->tier == TIER_RED && !g.includeRed) {
-            uiLog(2, format(L"skip %s (tier=red, opt-in off)", a->id.c_str()));
-            continue;
-        }
-        if (a->boot == BOOT_RISKY && !winreOk) {
-            uiLog(2, format(L"skip %s (boot=risky, Windows RE unavailable)", a->id.c_str()));
-            continue;
-        }
-        bool linkTarget = targetIsLink(*a);   // before apply: the path must still exist
-        std::wstring st;
-        ULONGLONG actionStart = GetTickCount64();
-        if (e.apply(*a, g.journal, st)) {
-            ++g.applied;
-            if (!isUndoable(*a)) ++g.notUndoable;
-            uiLog(1, format(L"ok   %-26s%-16s %s", a->id.c_str(),
-                            isUndoable(*a) ? L""
-                                          : (L"(" + std::wstring(undoNote(*a, linkTarget)) + L")").c_str(),
-                            st.c_str()));
+        g.journalOpen = true;
+        uiLog(1, L"journal: " + g.journalPath);
+        Engine e(LogFn{uiLog});
+        if (snapRestore) {
+            uiLog(1, L"creating restore point (waiting on System Restore / VSS)...");
+            e.createRestorePoint(L"AtlasKit: before applying tweaks");
         } else {
-            ++g.failed;
-            uiLog(3, format(L"fail %-26s %s", a->id.c_str(), st.c_str()));
+            uiLog(2, L"restore point skipped - the journal still records every change");
         }
-        if (g.verbose) {
-            // targetOf() separates path and value with a newline for the infotip; a log line
-            // wants one line, so the break becomes a space.
-            std::wstring tgt = targetOf(*a);
-            for (auto& ch : tgt)
-                if (ch == L'\n') ch = L' ';
-            uiLog(1, format(L"     %s  %llu ms  verify=%s", tgt.c_str(),
-                            GetTickCount64() - actionStart,
-                            a->verify.empty() ? L"none" : a->verify.c_str()));
+        bool ti = tiBegin();
+        g.applied = g.failed = g.notUndoable = 0;
+        int runTotal = 0, done = 0, skipped = 0;
+        for (const Action* a : runSel)
+            if (a->boot != BOOT_NEVER && !(a->tier == TIER_RED && !snapRed) &&
+                !(a->boot == BOOT_RISKY && !winreOk))
+                ++runTotal;
+        VerboseRun vrun;
+        vrun.begin(snapVerbose, runTotal, LogFn{uiLog}, jdir, L"apply");
+        if (snapVerbose && !vrun.teePath().empty())
+            uiLog(1, L"verbose log file: " + vrun.teePath());
+        setProgress(0, runTotal, L"applying");
+        bool cancelled = false;
+        for (const Action* a : runSel) {
+            if (cancelRequested()) {
+                cancelled = true;
+                skipped += (int)runSel.size() - (g.applied + g.failed + skipped);
+                uiLog(2, L"cancelled - stopping cleanly between actions; the journal "
+                         L"is valid and Undo reverts this partial run");
+                break;
+            }
+            if (a->boot == BOOT_NEVER) {
+                uiLog(2, format(L"skip %s (boot=never)", a->id.c_str()));
+                ++skipped;
+                continue;
+            }
+            if (a->tier == TIER_RED && !snapRed) {
+                uiLog(2, format(L"skip %s (tier=red, opt-in off)", a->id.c_str()));
+                ++skipped;
+                continue;
+            }
+            if (a->boot == BOOT_RISKY && !winreOk) {
+                uiLog(2, format(L"skip %s (boot=risky, Windows RE unavailable)", a->id.c_str()));
+                ++skipped;
+                continue;
+            }
+            bool linkTarget = targetIsLink(*a);
+            std::wstring st;
+            ULONGLONG actionStart = GetTickCount64();
+            vrun.actionStart(*a, done + 1);
+            setStatus(format(L"applying %d/%d: %s - %s", done + 1, runTotal,
+                             a->id.c_str(), a->title.c_str()));
+            bool ok = e.apply(*a, g.journal, st);
+            ULONGLONG took = GetTickCount64() - actionStart;
+            if (ok) {
+                ++g.applied;
+                if (!isUndoable(*a)) ++g.notUndoable;
+                uiLog(1, format(L"ok   %-26s%-16s %s", a->id.c_str(),
+                                isUndoable(*a) ? L""
+                                              : (L"(" + std::wstring(undoNote(*a, linkTarget)) + L")").c_str(),
+                                st.c_str()));
+            } else {
+                ++g.failed;
+                uiLog(3, format(L"fail %-26s %s", a->id.c_str(), st.c_str()));
+            }
+            vrun.actionDone(*a, ok, took, st);
+            setProgress(++done, runTotal, L"applying");
+            yieldBetweenActions();
         }
-        setProgress(++done, runTotal, L"applying");
-        UpdateWindow(g.logView);
-    }
-    g.journal.close();
-    g.journalOpen = false;
-    if (dropEmptyJournal(g.journalPath)) {
-        g.journalPath.clear();
-        uiLog(2, L"nothing was journalled - no journal written, undo still targets the last real run");
-    }
-
-    int verified = 0, verifiedFail = 0;
-    for (const Action* a : sel) {
-        std::wstring st;
-        if (a->verify.empty()) continue;
-        if (e.verify(*a, st)) ++verified;
-        else {
-            ++verifiedFail;
-            uiLog(2, format(L"verify %-24s %s", a->id.c_str(), st.c_str()));
+        g.journal.close();
+        g.journalOpen = false;
+        if (dropEmptyJournal(g.journalPath)) {
+            g.journalPath.clear();
+            uiLog(2, L"nothing was journalled - no journal written, undo still targets the last real run");
         }
-    }
-    tiEnd(ti);
-    setProgress(runTotal, runTotal, L"done");
-    uiLog(1, format(L"done: applied=%d failed=%d verified=%d verifyFailed=%d", g.applied, g.failed,
-                    verified, verifiedFail));
-    if (g.notUndoable)
-        uiLog(2, format(L"%d applied change(s) cannot be fully undone - the journal logs them, undo "
-                        L"restores what it can (folders come back empty, links are gone)", g.notUndoable));
-    setStatus(format(L"applied %d, failed %d - journal: %s", g.applied, g.failed,
-                     g.journalPath.empty() ? L"none (nothing changed)" : g.journalPath.c_str()));
+        int verified = 0, verifiedFail = 0;
+        if (!cancelled) {
+            setStatus(L"verifying applied actions...");
+            for (const Action* a : runSel) {
+                if (cancelRequested()) { cancelled = true; break; }
+                std::wstring st;
+                if (a->verify.empty()) continue;
+                if (e.verify(*a, st)) ++verified;
+                else {
+                    ++verifiedFail;
+                    uiLog(2, format(L"verify %-24s %s", a->id.c_str(), st.c_str()));
+                }
+                yieldBetweenActions();
+            }
+        }
+        tiEnd(ti);
+        vrun.summary(g.applied, g.failed, skipped, cancelled);
+        setProgress(runTotal, runTotal, cancelled ? L"cancelled" : L"done");
+        uiLog(1, format(L"done: applied=%d failed=%d skipped=%d verified=%d verifyFailed=%d%s",
+                        g.applied, g.failed, skipped, verified, verifiedFail,
+                        cancelled ? L" (CANCELLED - partial run)" : L""));
+        if (g.notUndoable)
+            uiLog(2, format(L"%d applied change(s) cannot be fully undone - the journal logs them, undo "
+                            L"restores what it can (folders come back empty, links are gone)", g.notUndoable));
+        setStatus(format(L"applied %d, failed %d%s - journal: %s", g.applied, g.failed,
+                         cancelled ? L" (cancelled, partial)" : L"",
+                         g.journalPath.empty() ? L"none (nothing changed)" : g.journalPath.c_str()));
+    });
 }
 
 static void doApply(HWND hwnd) {
@@ -960,118 +1086,134 @@ static void doRunAll(HWND hwnd) {
 }
 
 // Cleanup: remove services that are already Disabled, and their binaries when safe.
+// Scan + locker check on the worker, confirm on the UI thread, mutation on the worker.
 static void doCleanup(HWND hwnd) {
-    Engine e(LogFn{uiLog});
-    std::vector<DisabledService> items;
-    e.scanDisabledServices(items);
-    if (items.empty()) {
-        MessageBoxW(hwnd, L"No service is currently in the Disabled state.", L"AtlasKit",
-                    MB_ICONINFORMATION);
-        return;
-    }
-
+    struct Scan { std::vector<DisabledService> items; std::vector<Locker> lockers; };
+    auto scan = std::make_shared<Scan>();
     CleanupOptions opt;
     opt.files = g.keepFiles ? CLEANUP_SERVICES_ONLY
                             : (g.ownedFiles ? CLEANUP_FILES_ALL : CLEANUP_FILES_SAFE);
     opt.forceClose = g.forceClose;
-    opt.closeLockers = g.forceClose;   // force implies asking first
+    opt.closeLockers = g.forceClose;
     opt.deferReboot = !g.noRebootDelete;
-
-    std::wstring list, targets;
-    std::vector<std::wstring> files;
-    int fileCount = 0, held = 0;
-    for (size_t i = 0; i < items.size(); ++i) {
-        const DisabledService& d = items[i];
-        bool del = d.fileExists && !d.fileBusy &&
-                   (opt.files == CLEANUP_FILES_ALL || !d.systemFile);
-        if (del) { ++fileCount; files.push_back(d.imageFile); }
-        else if (d.fileExists) ++held;
-        if (i < 12) {
-            list += L"  " + d.name;
-            if (del) list += L"  (+ binary)";
-            list += L"\n";
-        }
-    }
-    if (items.size() > 12) list += format(L"  ... and %d more\n", (int)(items.size() - 12));
-
-    // Name whoever is holding the binaries: closing a program is the user's decision, and a
-    // silent taskkill is exactly the kind of thing this tool must not do.
-    std::vector<Locker> lockers;
-    std::wstring lockStatus;
-    if (!files.empty()) findLockers(files, lockers, lockStatus);
-    std::wstring lockText;
-    for (const Locker& l : lockers)
-        lockText += format(L"  %s (pid %lu)%s\n",
-                           (l.app.empty() ? l.exe : l.app).c_str(), l.pid,
-                           l.critical ? L" - system process, never closed" : L"");
-    if (!lockText.empty())
-        lockText = L"\nThese programs hold one of those files open:\n" + lockText +
-                   (g.forceClose
-                        ? L"They will be asked to close, then terminated if they refuse.\n"
-                        : L"They are left alone unless you tick \"Force-close apps holding the "
-                          L"files\".\n");
-
-    // Deleting a file is the one thing undo cannot put back, so say so before the click.
-    std::wstring permWarn = g.ownedFiles
-        ? L"\n*** Windows-owned binaries will be DELETED PERMANENTLY. ***\n"
-          L"Undo re-creates the services, but it cannot restore a deleted file.\n"
-        : L"";
-
-    std::wstring msg = format(
-        L"Delete %d disabled service(s) and %d unused binary file(s)?\n\n%s%s\n"
-        L"Shared binaries, protected system files and Windows-owned binaries (%d) are kept%s.\n%s"
-        L"A file that stays locked is queued for deletion at the next reboot.\n\n"
-        L"Removed services can be re-created by Undo (as Disabled); closed programs have to be "
-        L"started again by hand.",
-        (int)items.size(), fileCount, list.c_str(), lockText.c_str(), held,
-        g.ownedFiles ? L"" : L" unless \"Also delete Windows-owned binaries\" is ticked",
-        permWarn.c_str());
-    if (MessageBoxW(hwnd, msg.c_str(), L"AtlasKit - cleanup", MB_ICONWARNING | MB_OKCANCEL) != IDOK)
-        return;
-    if (!isAdmin()) {
-        MessageBoxW(hwnd, L"Cleanup needs administrator rights.\nStart AtlasKit elevated.",
-                    L"AtlasKit", MB_ICONWARNING);
-        return;
-    }
-
-    std::wstring jdir = dataDir() + L"\\journal";
-    ensureDir(jdir);
-    g.journalPath = newJournalPath(jdir);
-    if (!g.journal.open(g.journalPath)) {
-        uiLog(3, L"cannot create journal: " + g.journalPath);
-        return;
-    }
-    g.journalOpen = true;
-    uiLog(1, L"journal: " + g.journalPath);
-
-    if (g.makeRestorePoint) e.createRestorePoint(L"AtlasKit: before removing disabled services");
-    bool ti = tiBegin();
-    CleanupStats st;
-    // Cleanup walks a list of services, so it owns the bar for the duration: the Engine reports
-    // each service it has reached.
-    const int totalSvc = (int)items.size();
-    setProgress(0, totalSvc, L"cleanup");
-    e.deleteDisabledServices(g.journal, opt, st, [totalSvc](int done, int) {
-        setProgress(done, totalSvc, L"cleanup");
-    });
-    setProgress(totalSvc, totalSvc, L"done");
-    g.journal.close();
-    g.journalOpen = false;
-    if (dropEmptyJournal(g.journalPath)) g.journalPath.clear();
-    tiEnd(ti);
-
-    uiLog(st.failed == 0 ? 1 : 2,
-          format(L"cleanup: services removed=%d failed=%d skipped=%d, files deleted=%d kept=%d "
-                 L"locked=%d deferred=%d, processes closed=%d",
-                 st.deleted, st.failed, st.skipped, st.filesDeleted, st.filesKept, st.filesLocked,
-                 st.filesDeferred, st.lockersClosed));
-    setStatus(format(L"cleanup: %d service(s), %d file(s) removed, %d closed, %d at reboot - %s",
-                     st.deleted, st.filesDeleted, st.lockersClosed, st.filesDeferred,
-                     g.journalPath.empty() ? L"nothing changed" : g.journalPath.c_str()));
+    bool snapForce = g.forceClose, snapOwned = g.ownedFiles;
+    bool snapRestore = g.makeRestorePoint, snapVerbose = g.verbose;
+    runWorker(hwnd,
+        [scan, opt]() {
+            Engine e(LogFn{uiLog});
+            setStatus(L"scanning disabled services...");
+            e.scanDisabledServices(scan->items);
+            std::vector<std::wstring> files;
+            for (const auto& d : scan->items) {
+                bool del = d.fileExists && !d.fileBusy &&
+                           (opt.files == CLEANUP_FILES_ALL || !d.systemFile);
+                if (del) files.push_back(d.imageFile);
+            }
+            if (!files.empty()) {
+                setStatus(L"checking which programs hold those binaries open...");
+                std::wstring lockStatus;
+                findLockers(files, scan->lockers, lockStatus);
+            }
+        },
+        [hwnd, scan, opt, snapForce, snapOwned, snapRestore, snapVerbose]() {
+            const auto& items = scan->items;
+            if (items.empty()) {
+                MessageBoxW(hwnd, L"No service is currently in the Disabled state.", L"AtlasKit",
+                            MB_ICONINFORMATION);
+                return;
+            }
+            std::wstring list;
+            int fileCount = 0, held = 0;
+            for (size_t i = 0; i < items.size(); ++i) {
+                const DisabledService& d = items[i];
+                bool del = d.fileExists && !d.fileBusy &&
+                           (opt.files == CLEANUP_FILES_ALL || !d.systemFile);
+                if (del) ++fileCount;
+                else if (d.fileExists) ++held;
+                if (i < 12) {
+                    list += L"  " + d.name;
+                    if (del) list += L"  (+ binary)";
+                    list += L"\n";
+                }
+            }
+            if (items.size() > 12) list += format(L"  ... and %d more\n", (int)(items.size() - 12));
+            std::wstring lockText;
+            for (const Locker& l : scan->lockers)
+                lockText += format(L"  %s (pid %lu)%s\n",
+                                   (l.app.empty() ? l.exe : l.app).c_str(), l.pid,
+                                   l.critical ? L" - system process, never closed" : L"");
+            if (!lockText.empty())
+                lockText = L"\nThese programs hold one of those files open:\n" + lockText +
+                           (snapForce
+                                ? L"They will be asked to close, then terminated if they refuse.\n"
+                                : L"They are left alone unless you tick \"Force-close apps holding the "
+                                  L"files\".\n");
+            std::wstring permWarn = snapOwned
+                ? L"\n*** Windows-owned binaries will be DELETED PERMANENTLY. ***\n"
+                  L"Undo re-creates the services, but it cannot restore a deleted file.\n"
+                : L"";
+            std::wstring msg = format(
+                L"Delete %d disabled service(s) and %d unused binary file(s)?\n\n%s%s\n"
+                L"Shared binaries, protected system files and Windows-owned binaries (%d) are kept%s.\n%s"
+                L"A file that stays locked is queued for deletion at the next reboot.\n\n"
+                L"Removed services can be re-created by Undo (as Disabled); closed programs have to be "
+                L"started again by hand.",
+                (int)items.size(), fileCount, list.c_str(), lockText.c_str(), held,
+                snapOwned ? L"" : L" unless \"Also delete Windows-owned binaries\" is ticked",
+                permWarn.c_str());
+            if (MessageBoxW(hwnd, msg.c_str(), L"AtlasKit - cleanup", MB_ICONWARNING | MB_OKCANCEL) != IDOK)
+                return;
+            if (!isAdmin()) {
+                MessageBoxW(hwnd, L"Cleanup needs administrator rights.\nStart AtlasKit elevated.",
+                            L"AtlasKit", MB_ICONWARNING);
+                return;
+            }
+            int totalSvc = (int)items.size();
+            runWorker(hwnd, [opt, totalSvc, snapRestore, snapVerbose]() {
+                std::wstring jdir = dataDir() + L"\\journal";
+                ensureDir(jdir);
+                g.journalPath = newJournalPath(jdir);
+                if (!g.journal.open(g.journalPath)) {
+                    uiLog(3, L"cannot create journal: " + g.journalPath);
+                    return;
+                }
+                g.journalOpen = true;
+                uiLog(1, L"journal: " + g.journalPath);
+                Engine e(LogFn{uiLog});
+                if (snapRestore) {
+                    uiLog(1, L"creating restore point (waiting on System Restore / VSS)...");
+                    e.createRestorePoint(L"AtlasKit: before removing disabled services");
+                }
+                bool ti = tiBegin();
+                CleanupStats st;
+                VerboseRun vrun;
+                vrun.begin(snapVerbose, totalSvc, LogFn{uiLog}, jdir, L"cleanup");
+                setProgress(0, totalSvc, L"cleanup");
+                e.deleteDisabledServices(g.journal, opt, st, [totalSvc](int done, int) {
+                    setProgress(done, totalSvc, L"cleanup");
+                    setStatus(format(L"cleanup %d/%d - Cancel stops cleanly", done, totalSvc));
+                });
+                setProgress(totalSvc, totalSvc, cancelRequested() ? L"cancelled" : L"done");
+                g.journal.close();
+                g.journalOpen = false;
+                if (dropEmptyJournal(g.journalPath)) g.journalPath.clear();
+                tiEnd(ti);
+                vrun.summary(st.deleted, st.failed, st.skipped, cancelRequested());
+                uiLog(st.failed == 0 ? 1 : 2,
+                      format(L"cleanup: services removed=%d failed=%d skipped=%d, files deleted=%d kept=%d "
+                             L"locked=%d deferred=%d, processes closed=%d%s",
+                             st.deleted, st.failed, st.skipped, st.filesDeleted, st.filesKept, st.filesLocked,
+                             st.filesDeferred, st.lockersClosed,
+                             cancelRequested() ? L" (CANCELLED - partial)" : L""));
+                setStatus(format(L"cleanup: %d service(s), %d file(s) removed, %d closed, %d at reboot - %s",
+                                 st.deleted, st.filesDeleted, st.lockersClosed, st.filesDeferred,
+                                 g.journalPath.empty() ? L"nothing changed" : g.journalPath.c_str()));
+            });
+        });
 }
 
 static void doUndo(HWND hwnd) {
-    setProgress(0, 0, L""); // the previous run's bar must not read as progress for this one
+    setProgress(0, 0, L"");
     std::wstring jp = g.journalPath.empty() ? Journal::latestPath() : g.journalPath;
     if (jp.empty()) {
         MessageBoxW(hwnd, L"No journal found - nothing to undo.", L"AtlasKit", MB_ICONINFORMATION);
@@ -1080,35 +1222,45 @@ static void doUndo(HWND hwnd) {
     std::wstring msg = L"Undo the changes recorded in:\n" + jp + L"\n\nIrreversible items (appx, tasks, "
                        L"deletions) are reported, not re-created.";
     if (MessageBoxW(hwnd, msg.c_str(), L"AtlasKit", MB_ICONQUESTION | MB_OKCANCEL) != IDOK) return;
-    Engine e(LogFn{uiLog});
-    int restored = 0, failed = 0, irr = 0;
-    bool ok = e.undo(jp, restored, failed, irr);
-    uiLog(ok ? 1 : 2, format(L"undo: restored=%d failed=%d irreversible=%d", restored, failed, irr));
-    setStatus(format(L"undo: restored %d, failed %d, irreversible %d", restored, failed, irr));
+    runWorker(hwnd, [jp]() {
+        Engine e(LogFn{uiLog});
+        int restored = 0, failed = 0, irr = 0;
+        setStatus(L"undoing journal (Cancel stops; journal stays for a re-run)...");
+        bool ok = e.undo(jp, restored, failed, irr);
+        uiLog(ok ? 1 : 2, format(L"undo: restored=%d failed=%d irreversible=%d%s", restored, failed, irr,
+                                 cancelRequested() ? L" (CANCELLED - partial)" : L""));
+        setStatus(format(L"undo: restored %d, failed %d, irreversible %d", restored, failed, irr));
+    });
 }
 
 static void doReport(HWND hwnd) {
     setProgress(0, 0, L"");
-    Engine e(LogFn{uiLog});
-    std::wstring detail;
-    bool re = e.winReAvailable(detail);
-    uiLog(1, format(L"admin: %s - WinRE: %s", isAdmin() ? L"yes" : L"no", re ? L"available" : L"NOT available"));
-
-    int ok = 0, bad = 0, missing = 0;
-    for (const auto& a : g.m.actions) {
-        if (a.verify.empty() || !a.usable()) continue;
-        std::wstring st;
-        bool pass = e.verify(a, st);
-        if (pass) ++ok;
-        else if (st == L"not set") ++missing;
-        else ++bad;
-        if (!pass) uiLog(2, format(L"check %-26s %s", a.id.c_str(), st.c_str()));
-    }
-    uiLog(1, format(L"verification: %d ok, %d not applied, %d mismatch", ok, missing, bad));
-    OptScore sc = computeOptScore(g.m, e);
-    printOptScore(sc, LogFn{uiLog});
-    setStatus(format(L"report: score %d/100 | %d ok, %d not applied, %d mismatch", sc.total, ok,
-                     missing, bad));
+    runWorker(hwnd, []() {
+        Engine e(LogFn{uiLog});
+        std::wstring detail;
+        bool re = e.winReAvailable(detail);
+        uiLog(1, format(L"admin: %s - WinRE: %s", isAdmin() ? L"yes" : L"no", re ? L"available" : L"NOT available"));
+        int ok = 0, bad = 0, missing = 0, total = 0;
+        for (const auto& a : g.m.actions) if (!a.verify.empty() && a.usable()) ++total;
+        int done = 0;
+        for (const auto& a : g.m.actions) {
+            if (cancelRequested()) { uiLog(2, L"report cancelled"); break; }
+            if (a.verify.empty() || !a.usable()) continue;
+            std::wstring st;
+            bool pass = e.verify(a, st);
+            if (pass) ++ok;
+            else if (st == L"not set") ++missing;
+            else ++bad;
+            if (!pass) uiLog(2, format(L"check %-26s %s", a.id.c_str(), st.c_str()));
+            setProgress(++done, total, L"verifying");
+            yieldBetweenActions();
+        }
+        uiLog(1, format(L"verification: %d ok, %d not applied, %d mismatch", ok, missing, bad));
+        OptScore sc = computeOptScore(g.m, e);
+        printOptScore(sc, LogFn{uiLog});
+        setStatus(format(L"report: score %d/100 | %d ok, %d not applied, %d mismatch", sc.total, ok,
+                         missing, bad));
+    });
 }
 
 static std::wstring pickFolderDialog(HWND owner, const wchar_t* title) {
@@ -1125,17 +1277,18 @@ static std::wstring pickFolderDialog(HWND owner, const wchar_t* title) {
 }
 
 static void doStandbyFlush(HWND hwnd) {
-    (void)hwnd;
-    ULONGLONG freed = 0;
-    std::wstring st;
-    bool ok = clearStandbyMemory(freed, st);
-    uiLog(ok ? 1 : 3, L"standby: " + st);
-    setStatus(L"standby: " + st);
+    runWorker(hwnd, []() {
+        ULONGLONG freed = 0;
+        std::wstring st;
+        bool ok = clearStandbyMemory(freed, st);
+        uiLog(ok ? 1 : 3, L"standby: " + st);
+        setStatus(L"standby: " + st);
+    });
 }
 
 // ---- Windows.old modal dialog (Scan / Fix ACLs / Extract / Restore / Soldier Mode) ----
 struct WinOldDlgState {
-    HWND mainHwnd = nullptr;
+    HWND mainHwnd = nullptr, dlgHwnd = nullptr;
     HWND edSrc = nullptr, edUser = nullptr, edFilter = nullptr;
     HWND lv = nullptr, cbConflict = nullptr, stInfo = nullptr, prog = nullptr;
     HWND cApps = nullptr, cAppData = nullptr, cReg = nullptr, cShort = nullptr;
@@ -1158,6 +1311,11 @@ static const int WO_SOLDIER = 2024, WO_CLOSE = 2025;
 
 static void setWinOldProg(WinOldDlgState* st, int done, int total) {
     if (!st || !st->prog) return;
+    if (!onUiThread() && st->dlgHwnd) {
+        auto* payload = new ProgressMsg{done, total, L""};
+        if (!PostMessageW(st->dlgHwnd, WM_AK_PROGRESS, 0, (LPARAM)payload)) delete payload;
+        return;
+    }
     if (total <= 0) { SendMessageW(st->prog, PBM_SETPOS, 0, 0); return; }
     SendMessageW(st->prog, PBM_SETRANGE32, 0, total);
     SendMessageW(st->prog, PBM_SETPOS, done < 0 ? 0 : (done > total ? total : done), 0);
@@ -1234,31 +1392,40 @@ static void populateWinOldScan(WinOldDlgState* st) {
     setWinOldProg(st, 0, 0);
     WinOldOptions wo = readWinOldDlgOpts(st, false, true);
     wo.appFilter.clear();
-    if (!scanWinOld(wo, st->scan, LogFn{uiLog})) {
-        SetWindowTextW(st->stInfo, L"Windows.old not found or unreadable.");
-        st->scanned = false;
-        return;
-    }
-    st->scanned = true;
-    int missDrv = 0, missSvc = 0;
-    for (const auto& d : st->scan.drivers) if (!d.alreadyLive) ++missDrv;
-    for (const auto& s : st->scan.services) if (!s.existsLive) ++missSvc;
-    std::wstring summary = format(
-        L"Found %d apps/AppData, %d shortcuts, %d PATH/env diffs, %d OEM drivers (%d missing), "
-        L"%d 3rd-party services (%d missing), %d ACL-blocked | Hives: SW=%s SYS=%s USR=%s",
-        (int)st->scan.apps.size(), (int)st->scan.shortcuts.size(), (int)st->scan.envDiffs.size(),
-        (int)st->scan.drivers.size(), missDrv, (int)st->scan.services.size(), missSvc,
-        st->scan.aclBlockedDirs, st->scan.hasSoftwareHive ? L"ok" : L"no",
-        st->scan.hasSystemHive ? L"ok" : L"no", st->scan.hasUserHive ? L"ok" : L"no");
-    SetWindowTextW(st->stInfo, summary.c_str());
-    uiLog(1, L"winold-scan: " + summary);
-    renderWinOldList(st);
+    auto ok = std::make_shared<bool>(false);
+    runWorker(st->dlgHwnd,
+        [st, wo, ok]() {
+            setStatus(L"scanning Windows.old...");
+            *ok = scanWinOld(wo, st->scan, LogFn{uiLog});
+        },
+        [st, ok]() {
+            if (!*ok) {
+                SetWindowTextW(st->stInfo, L"Windows.old not found or unreadable.");
+                st->scanned = false;
+                return;
+            }
+            st->scanned = true;
+            int missDrv = 0, missSvc = 0;
+            for (const auto& d : st->scan.drivers) if (!d.alreadyLive) ++missDrv;
+            for (const auto& sv : st->scan.services) if (!sv.existsLive) ++missSvc;
+            std::wstring summary = format(
+                L"Found %d apps/AppData, %d shortcuts, %d PATH/env diffs, %d OEM drivers (%d missing), "
+                L"%d 3rd-party services (%d missing), %d ACL-blocked | Hives: SW=%s SYS=%s USR=%s",
+                (int)st->scan.apps.size(), (int)st->scan.shortcuts.size(), (int)st->scan.envDiffs.size(),
+                (int)st->scan.drivers.size(), missDrv, (int)st->scan.services.size(), missSvc,
+                st->scan.aclBlockedDirs, st->scan.hasSoftwareHive ? L"ok" : L"no",
+                st->scan.hasSystemHive ? L"ok" : L"no", st->scan.hasUserHive ? L"ok" : L"no");
+            SetWindowTextW(st->stInfo, summary.c_str());
+            uiLog(1, L"winold-scan: " + summary);
+            renderWinOldList(st);
+        });
 }
 
 static LRESULT CALLBACK WinOldWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
         auto* st = gWo;
+        st->dlgHwnd = hwnd;
         BOOL dark = g.dark ? TRUE : FALSE;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
 
@@ -1383,23 +1550,27 @@ static LRESULT CALLBACK WinOldWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (id == WO_CLOSE) { DestroyWindow(hwnd); return 0; }
         if (id == WO_FIXACL) {
             WinOldOptions wo = readWinOldDlgOpts(st, false, false);
-            int fd = 0, ff = 0, fl = 0;
-            fixWinOldAcls(wo.sourceRoot, false, fd, ff, fl, LogFn{uiLog},
-                          [st](int d, int t) { setWinOldProg(st, d, t); });
-            populateWinOldScan(st);
+            runWorker(hwnd, [st, wo]() {
+                int fd = 0, ff = 0, fl = 0;
+                fixWinOldAcls(wo.sourceRoot, false, fd, ff, fl, LogFn{uiLog},
+                              [st](int d, int t) { setWinOldProg(st, d, t); });
+            }, [st]() { populateWinOldScan(st); });
             return 0;
         }
         if (id == WO_EXTRACT) {
             std::wstring dest = pickFolderDialog(hwnd, L"Choose folder to extract Windows.old apps, .reg exports, and drivers:");
             if (dest.empty()) return 0;
             WinOldOptions wo = readWinOldDlgOpts(st, false, false);
-            WinOldStats ws;
-            extractWinOld(wo, dest, ws, LogFn{uiLog},
-                          [st](int d, int t) { setWinOldProg(st, d, t); });
-            MessageBoxW(hwnd, format(L"Extracted %d app(s), %d file(s), %d reg key(s), %d driver(s) to:\n%s",
-                                     ws.appsProcessed, ws.filesCopied, ws.regKeysExported,
-                                     ws.driversProcessed, dest.c_str()).c_str(),
-                        L"AtlasKit - Extract Complete", MB_ICONINFORMATION);
+            auto ws = std::make_shared<WinOldStats>();
+            runWorker(hwnd, [st, wo, dest, ws]() {
+                extractWinOld(wo, dest, *ws, LogFn{uiLog},
+                              [st](int d, int t) { setWinOldProg(st, d, t); });
+            }, [hwnd, dest, ws]() {
+                MessageBoxW(hwnd, format(L"Extracted %d app(s), %d file(s), %d reg key(s), %d driver(s) to:\n%s",
+                                         ws->appsProcessed, ws->filesCopied, ws->regKeysExported,
+                                         ws->driversProcessed, dest.c_str()).c_str(),
+                            L"AtlasKit - Extract Complete", MB_ICONINFORMATION);
+            });
             return 0;
         }
         if (id == WO_DRY || id == WO_RESTORE || id == WO_SOLDIER) {
@@ -1419,36 +1590,41 @@ static LRESULT CALLBACK WinOldWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
             }
             WinOldOptions wo = readWinOldDlgOpts(st, isSoldier, isDry);
-            Journal j;
-            std::wstring jp;
-            if (!isDry) {
-                std::wstring jdir = dataDir() + L"\\journal";
-                ensureDir(jdir);
-                jp = newJournalPath(jdir);
-                if (!j.open(jp)) {
-                    MessageBoxW(hwnd, L"Cannot create journal.", L"AtlasKit", MB_ICONERROR);
-                    return 0;
+            auto ws = std::make_shared<WinOldStats>();
+            auto jp = std::make_shared<std::wstring>();
+            runWorker(hwnd, [st, wo, isDry, ws, jp]() {
+                Journal j;
+                if (!isDry) {
+                    std::wstring jdir = dataDir() + L"\\journal";
+                    ensureDir(jdir);
+                    *jp = newJournalPath(jdir);
+                    if (!j.open(*jp)) {
+                        uiLog(3, L"cannot create journal: " + *jp);
+                        return;
+                    }
+                    g.journalPath = *jp;
                 }
-                g.journalPath = jp;
-            }
-            WinOldStats ws;
-            restoreWinOld(wo, j, ws, LogFn{uiLog},
-                          [st](int d, int t) { setWinOldProg(st, d, t); });
-            if (!isDry) {
-                j.close();
-                if (dropEmptyJournal(jp)) g.journalPath.clear();
-                MessageBoxW(hwnd, format(L"Restore complete:\nApps: %d | Files: %d | Reg values: %d | "
-                                         L"Shortcuts: %d | Env/PATH: %d | Drivers: %d | Services: %d",
-                                         ws.appsProcessed, ws.filesCopied, ws.regValuesRestored,
-                                         ws.shortcutsRestored, ws.envMerged, ws.driversProcessed,
-                                         ws.servicesRestored).c_str(),
-                            L"AtlasKit - Windows.old", MB_ICONINFORMATION);
-                populateWinOldScan(st);
-            } else {
-                SetWindowTextW(st->stInfo, format(L"Dry-run: %d apps, %d files, %d reg vals, %d drivers, %d services (see main log)",
-                                                  ws.appsProcessed, ws.filesCopied, ws.regValuesRestored,
-                                                  ws.driversProcessed, ws.servicesRestored).c_str());
-            }
+                restoreWinOld(wo, j, *ws, LogFn{uiLog},
+                              [st](int d, int t) { setWinOldProg(st, d, t); });
+                if (!isDry) {
+                    j.close();
+                    if (dropEmptyJournal(*jp)) g.journalPath.clear();
+                }
+            }, [hwnd, st, isDry, ws]() {
+                if (!isDry) {
+                    MessageBoxW(hwnd, format(L"Restore complete:\nApps: %d | Files: %d | Reg values: %d | "
+                                             L"Shortcuts: %d | Env/PATH: %d | Drivers: %d | Services: %d",
+                                             ws->appsProcessed, ws->filesCopied, ws->regValuesRestored,
+                                             ws->shortcutsRestored, ws->envMerged, ws->driversProcessed,
+                                             ws->servicesRestored).c_str(),
+                                L"AtlasKit - Windows.old", MB_ICONINFORMATION);
+                    populateWinOldScan(st);
+                } else {
+                    SetWindowTextW(st->stInfo, format(L"Dry-run: %d apps, %d files, %d reg vals, %d drivers, %d services (see main log)",
+                                                      ws->appsProcessed, ws->filesCopied, ws->regValuesRestored,
+                                                      ws->driversProcessed, ws->servicesRestored).c_str());
+                }
+            });
             return 0;
         }
         return 0;
@@ -1464,6 +1640,19 @@ static LRESULT CALLBACK WinOldWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_DRAWITEM:
         return SendMessageW(gWo->mainHwnd, WM_DRAWITEM, wp, lp);
+    case WM_AK_PROGRESS: {
+        auto* payload = (ProgressMsg*)lp;
+        setWinOldProg(gWo, payload->done, payload->total);
+        delete payload;
+        return 0;
+    }
+    case WM_AK_DONE:
+        handleWorkerDone(lp);
+        return 0;
+    case WM_CLOSE:
+        if (blockCloseWhileBusy(hwnd)) return 0;
+        DestroyWindow(hwnd);
+        return 0;
     case WM_DESTROY:
         if (gWo) gWo->closed = true;
         return 0;
@@ -1500,6 +1689,7 @@ static void openWinOldDialog(HWND parent) {
     MSG msg;
     while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            if (g.busy.load()) continue; // Cancel the run first
             DestroyWindow(dlg);
             continue;
         }
@@ -1527,6 +1717,8 @@ static const int ST_LOG = 2401, ST_LAT = 2402, ST_AUTO = 2403, ST_PWR = 2404, ST
 static const int ST_GPU = 2407, ST_NET = 2408, ST_NET_BENCH = 2409, ST_CACHE_DRY = 2410, ST_CACHE_RUN = 2411;
 static const int ST_DIFF = 2412, ST_EXP_PROF = 2413, ST_REAPPLY = 2414, ST_IMP_PROF = 2415, ST_BACKUP = 2416, ST_CLOSE = 2417;
 static const int ST_TEL_AUD = 2418, ST_TEL_NUKE = 2419, ST_TRG_LIST = 2420, ST_TRG_REG = 2421, ST_SPY_CHK = 2422;
+static const int ST_OPT_COMPACT = 2423, ST_OPT_WU = 2424, ST_OPT_DUPDRV = 2425, ST_OPT_DUPFILE = 2426,
+                 ST_OPT_RAM = 2427, ST_OPT_GPEDIT = 2428, ST_OPT_SVC = 2429, ST_OPT_CANCEL = 2430;
 
 // ---- Native Direct I/O Optimizer modal dialog (30 settings + BypassIO, PCI MSI-X, TRIM & Benchmark) ----
 static const int DIO_ONECLICK = 2201, DIO_APPLY = 2202, DIO_RESTORE = 2203, DIO_REFRESH = 2204, DIO_BENCH = 2205;
@@ -1574,7 +1766,7 @@ static const DirectIoDef kDioDefs[30] = {
 };
 
 struct DirectIoDlgState {
-    HWND mainHwnd = nullptr;
+    HWND mainHwnd = nullptr, dlgHwnd = nullptr;
     HWND chkDry = nullptr, chkAuditAfter = nullptr, chkUsn = nullptr;
     HWND lvOpts = nullptr, lvDrives = nullptr, edLog = nullptr, stBar = nullptr;
     std::vector<DirectIoDrive> drives;
@@ -1583,6 +1775,11 @@ struct DirectIoDlgState {
 static DirectIoDlgState* gDio = nullptr;
 
 static void dioAppendLog(DirectIoDlgState* st, int lvl, const std::wstring& msg) {
+    if (!onUiThread() && st && st->dlgHwnd) {
+        auto* payload = new std::pair<int, std::wstring>(lvl, msg);
+        if (!PostMessageW(st->dlgHwnd, WM_AK_LOG, 0, (LPARAM)payload)) delete payload;
+        return;
+    }
     uiLog(lvl, msg);
     if (!st || !st->edLog) return;
     const wchar_t* pfx = (lvl == 3) ? L"[ERR] " : (lvl == 2 ? L"[WARN] " : L"");
@@ -1653,16 +1850,13 @@ static DirectIoOptions dioReadOpts(DirectIoDlgState* st) {
     return o;
 }
 
-static void dioRefreshStatus(DirectIoDlgState* st, bool includeSlowQueries) {
-    if (st->stBar) SetWindowTextW(st->stBar, L"Inspecting 30 live Windows Direct I/O settings...");
-    DirectIoStatus ds = queryDirectIoStatus(includeSlowQueries);
-
+static void dioRenderStatus(DirectIoDlgState* st, const std::shared_ptr<DirectIoStatus>& ds) {
     std::set<std::wstring> ticked;
     int oldN = ListView_GetItemCount(st->lvDrives);
     for (int i = 0; i < oldN && i < (int)st->drives.size(); ++i)
         if (ListView_GetCheckState(st->lvDrives, i)) ticked.insert(st->drives[i].letter);
 
-    st->drives = ds.fixedDrives;
+    st->drives = ds->fixedDrives;
     ListView_DeleteAllItems(st->lvDrives);
     for (size_t i = 0; i < st->drives.size(); ++i) {
         const auto& d = st->drives[i];
@@ -1681,7 +1875,7 @@ static void dioRefreshStatus(DirectIoDlgState* st, bool includeSlowQueries) {
 
     int opt = 0;
     for (int i = 0; i < 30; ++i) {
-        for (const auto& it : ds.items) {
+        for (const auto& it : ds->items) {
             if (it.key == kDioDefs[i].key) {
                 if (it.state == DirectIoState::Optimized) ++opt;
                 std::wstring badge = format(L"[%s]", directIoStateName(it.state));
@@ -1692,14 +1886,23 @@ static void dioRefreshStatus(DirectIoDlgState* st, bool includeSlowQueries) {
         }
     }
     SetWindowTextW(st->stBar, format(L"Ready | %d/30 optimized | %llu MB RAM | %lu CPUs | %d PCI I/O devices",
-                                     opt, (unsigned long long)ds.ramTotalMB,
-                                     (unsigned long)ds.logicalCpus, (int)ds.pciDevices.size()).c_str());
+                                     opt, (unsigned long long)ds->ramTotalMB,
+                                     (unsigned long)ds->logicalCpus, (int)ds->pciDevices.size()).c_str());
+}
+
+static void dioRefreshStatus(DirectIoDlgState* st, bool includeSlowQueries) {
+    if (st->stBar) SetWindowTextW(st->stBar, L"Inspecting 30 live Windows Direct I/O settings (worker thread)...");
+    auto ds = std::make_shared<DirectIoStatus>();
+    runWorker(st->dlgHwnd,
+        [ds, includeSlowQueries]() { *ds = queryDirectIoStatus(includeSlowQueries); },
+        [st, ds]() { dioRenderStatus(st, ds); });
 }
 
 static LRESULT CALLBACK DirectIoWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
         auto* st = gDio;
+        st->dlgHwnd = hwnd;
         BOOL dark = g.dark ? TRUE : FALSE;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
 
@@ -1817,23 +2020,29 @@ static LRESULT CALLBACK DirectIoWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             return 0;
         }
         if (id == DIO_AUDIT) {
-            LogFn log;
-            log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
-            runDirectIoFilterAudit(log);
-            runDirectIoBypassAudit(log);
+            runWorker(hwnd, [st]() {
+                LogFn log;
+                log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
+                runDirectIoFilterAudit(log);
+                runDirectIoBypassAudit(log);
+            });
             return 0;
         }
         if (id == DIO_PCI) {
-            LogFn log;
-            log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
-            runDirectIoPciAudit(log);
+            runWorker(hwnd, [st]() {
+                LogFn log;
+                log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
+                runDirectIoPciAudit(log);
+            });
             return 0;
         }
         if (id == DIO_TRIMNOW) {
             DirectIoOptions o = dioReadOpts(st);
-            LogFn log;
-            log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
-            runDirectIoTrimNow(o.scratchDrives, o.dryRun, log);
+            runWorker(hwnd, [st, o]() {
+                LogFn log;
+                log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
+                runDirectIoTrimNow(o.scratchDrives, o.dryRun, log);
+            });
             return 0;
         }
         if (id == DIO_BENCH) {
@@ -1841,16 +2050,20 @@ static LRESULT CALLBACK DirectIoWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             std::wstring target = o.scratchDrives.empty() ? L"" : o.scratchDrives[0];
             SetWindowTextW(st->stBar, L"Running native Win32 unbuffered/Q32 Direct I/O benchmark (32 MB)...");
             UpdateWindow(st->stBar);
-            LogFn log;
-            log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
-            auto br = runDirectIoBenchmark(target, 32, log);
-            if (br.ok) {
-                SetWindowTextW(st->stBar, format(L"Bench: SeqR %.0f MB/s | SeqW %.0f MB/s | 4K Q1 %.0f IOPS (%.0f us) | Q32 %.0f IOPS",
-                                                 br.seqReadMBs, br.seqWriteMBs, br.rand4kReadQ1Iops,
-                                                 br.rand4kReadQ1AvgUs, br.rand4kReadQ32Iops).c_str());
-            } else {
-                SetWindowTextW(st->stBar, (L"Benchmark failed: " + br.error).c_str());
-            }
+            auto br = std::make_shared<DirectIoBenchResult>();
+            runWorker(hwnd, [st, target, br]() {
+                LogFn log;
+                log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
+                *br = runDirectIoBenchmark(target, 32, log);
+            }, [st, br]() {
+                if (br->ok) {
+                    SetWindowTextW(st->stBar, format(L"Bench: SeqR %.0f MB/s | SeqW %.0f MB/s | 4K Q1 %.0f IOPS (%.0f us) | Q32 %.0f IOPS",
+                                                     br->seqReadMBs, br->seqWriteMBs, br->rand4kReadQ1Iops,
+                                                     br->rand4kReadQ1AvgUs, br->rand4kReadQ32Iops).c_str());
+                } else {
+                    SetWindowTextW(st->stBar, (L"Benchmark failed: " + br->error).c_str());
+                }
+            });
             return 0;
         }
         if (id == DIO_ONECLICK || id == DIO_APPLY || id == DIO_RESTORE) {
@@ -1876,14 +2089,19 @@ static LRESULT CALLBACK DirectIoWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 if (MessageBoxW(hwnd, q.c_str(), L"AtlasKit - Direct I/O Optimizer", MB_ICONQUESTION | MB_YESNO) != IDYES)
                     return 0;
             }
-            LogFn log;
-            log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
-            DirectIoSummary sum = (id == DIO_RESTORE) ? restoreDirectIo(opts, log) : applyDirectIo(opts, log);
-            SetWindowTextW(st->stBar, format(L"%s: %d OK, %d warning(s), %d error(s)%s",
-                                             (id == DIO_RESTORE) ? L"Restore" : L"Optimize",
-                                             sum.succeeded, sum.warnings, sum.errors,
-                                             (!opts.dryRun && sum.rebootRecommended) ? L" | Reboot recommended" : L"").c_str());
-            if (!opts.dryRun) dioRefreshStatus(st, false);
+            auto sum = std::make_shared<DirectIoSummary>();
+            bool isRestore = (id == DIO_RESTORE);
+            runWorker(hwnd, [st, opts, isRestore, sum]() {
+                LogFn log;
+                log.sink = [st](int lvl, const std::wstring& m) { dioAppendLog(st, lvl, m); };
+                *sum = isRestore ? restoreDirectIo(opts, log) : applyDirectIo(opts, log);
+            }, [st, opts, isRestore, sum]() {
+                SetWindowTextW(st->stBar, format(L"%s: %d OK, %d warning(s), %d error(s)%s",
+                                                 isRestore ? L"Restore" : L"Optimize",
+                                                 sum->succeeded, sum->warnings, sum->errors,
+                                                 (!opts.dryRun && sum->rebootRecommended) ? L" | Reboot recommended" : L"").c_str());
+                if (!opts.dryRun) dioRefreshStatus(st, false);
+            });
             return 0;
         }
         return 0;
@@ -1899,6 +2117,19 @@ static LRESULT CALLBACK DirectIoWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     }
     case WM_DRAWITEM:
         return SendMessageW(gDio->mainHwnd, WM_DRAWITEM, wp, lp);
+    case WM_AK_LOG: {
+        auto* payload = (std::pair<int, std::wstring>*)lp;
+        dioAppendLog(gDio, payload->first, payload->second);
+        delete payload;
+        return 0;
+    }
+    case WM_AK_DONE:
+        handleWorkerDone(lp);
+        return 0;
+    case WM_CLOSE:
+        if (blockCloseWhileBusy(hwnd)) return 0;
+        DestroyWindow(hwnd);
+        return 0;
     case WM_DESTROY:
         if (gDio) gDio->closed = true;
         return 0;
@@ -1935,6 +2166,7 @@ static void openDirectIoDialog(HWND parent) {
     MSG msg;
     while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            if (g.busy.load()) continue; // Cancel the run first
             DestroyWindow(dlg);
             continue;
         }
@@ -1947,7 +2179,7 @@ static void openDirectIoDialog(HWND parent) {
 }
 
 struct SuitesDlgState {
-    HWND mainHwnd = nullptr;
+    HWND mainHwnd = nullptr, dlgHwnd = nullptr;
     HWND edLog = nullptr;
     bool closed = false;
 };
@@ -1960,10 +2192,30 @@ static void suitesAppendLog(HWND ed, const std::wstring& text) {
     SendMessageW(ed, EM_SCROLLCARET, 0, 0);
 }
 
+// Run a Suites action on the worker thread, capturing its log lines; the dialog
+// log is updated live via uiLog marshalling and in full when the run finishes.
+static void suitesRun(HWND hwnd, SuitesDlgState* st,
+                      std::function<void(const LogFn&)> work,
+                      std::function<void()> after = nullptr) {
+    auto out = std::make_shared<std::wstring>();
+    runWorker(hwnd, [out, work]() {
+        LogFn cap;
+        cap.sink = [out](int lvl, const std::wstring& m) {
+            uiLog(lvl, m);
+            *out += m + L"\r\n";
+        };
+        work(cap);
+    }, [st, out, after]() {
+        suitesAppendLog(st->edLog, *out);
+        if (after) after();
+    });
+}
+
 static LRESULT CALLBACK SuitesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
         auto* st = gSt;
+        st->dlgHwnd = hwnd;
         BOOL dark = g.dark ? TRUE : FALSE;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
 
@@ -2003,6 +2255,16 @@ static LRESULT CALLBACK SuitesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         CreateWindowExW(0, L"BUTTON", L"List Triggers",         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 500, 484, 156, 30, hwnd, (HMENU)ST_TRG_LIST,  nullptr, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Auto-Reg TriggerWatch", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 662, 484, 160, 30, hwnd, (HMENU)ST_TRG_REG,   nullptr, nullptr);
 
+        // Row 6 (1.22): Optimization suite - clean-room Win10Tweaker-category
+        // equivalents, report/dry-run first; Cancel stops the worker cleanly.
+        CreateWindowExW(0, L"BUTTON", L"CompactOS Status",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  522, 120, 30, hwnd, (HMENU)ST_OPT_COMPACT, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"WU Storage (Dry)",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 138, 522, 120, 30, hwnd, (HMENU)ST_OPT_WU,      nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Dup Drivers Report", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 264, 522, 130, 30, hwnd, (HMENU)ST_OPT_DUPDRV,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Dup Files...",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 400, 522, 104, 30, hwnd, (HMENU)ST_OPT_DUPFILE, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"RAM Trim",           WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 510, 522, 92,  30, hwnd, (HMENU)ST_OPT_RAM,     nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"GPedit Home (Dry)",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 608, 522, 120, 30, hwnd, (HMENU)ST_OPT_GPEDIT,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Cancel Run",         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 734, 522, 88,  30, hwnd, (HMENU)ST_OPT_CANCEL,  nullptr, nullptr);
+
         for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
             SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
         themeButtons(hwnd);
@@ -2011,97 +2273,91 @@ static LRESULT CALLBACK SuitesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_COMMAND: {
         auto* st = gSt;
         int id = LOWORD(wp);
-        if (id == ST_CLOSE) { DestroyWindow(hwnd); return 0; }
-        std::wstring out;
-        LogFn cap;
-        cap.sink = [&](int lvl, const std::wstring& m) {
-            uiLog(lvl, m);
-            out += m + L"\r\n";
-        };
-        if (id == ST_LAT) { runLatencyAudit(cap); suitesAppendLog(st->edLog, out); return 0; }
-        if (id == ST_AUTO) { auto a = scanAutoruns(); printAutoruns(a, cap); suitesAppendLog(st->edLog, out); return 0; }
-        if (id == ST_GPU) { runGpuDisplayAudit(cap); suitesAppendLog(st->edLog, out); return 0; }
-        if (id == ST_NET) { runNetworkAudit(cap); suitesAppendLog(st->edLog, out); return 0; }
-        if (id == ST_PWR) { scanPowerTopology(cap); suitesAppendLog(st->edLog, out); return 0; }
+        if (id == ST_CLOSE) {
+            if (blockCloseWhileBusy(hwnd)) return 0;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (id == ST_OPT_CANCEL) {
+            if (g.busy.load()) { requestCancel(); uiLog(2, L"cancel requested (Suites)"); }
+            return 0;
+        }
+        // Every action below runs on the worker thread via suitesRun(); only
+        // confirmations and folder pickers stay on the UI thread.
+        if (id == ST_LAT) { suitesRun(hwnd, st, [](const LogFn& cap) { runLatencyAudit(cap); }); return 0; }
+        if (id == ST_AUTO) { suitesRun(hwnd, st, [](const LogFn& cap) { auto a = scanAutoruns(); printAutoruns(a, cap); }); return 0; }
+        if (id == ST_GPU) { suitesRun(hwnd, st, [](const LogFn& cap) { runGpuDisplayAudit(cap); }); return 0; }
+        if (id == ST_NET) { suitesRun(hwnd, st, [](const LogFn& cap) { runNetworkAudit(cap); }); return 0; }
+        if (id == ST_PWR) { suitesRun(hwnd, st, [](const LogFn& cap) { scanPowerTopology(cap); }); return 0; }
         if (id == ST_UNPARK) {
-            PowerTuneOptions po;
-            po.parkMode = L"off";
-            tunePowerPlan(po, cap);
-            scanPowerTopology(cap);
-            suitesAppendLog(st->edLog, out);
+            suitesRun(hwnd, st, [](const LogFn& cap) {
+                PowerTuneOptions po; po.parkMode = L"off";
+                tunePowerPlan(po, cap); scanPowerTopology(cap);
+            });
             return 0;
         }
         if (id == ST_PWR_RST) {
-            PowerTuneOptions po;
-            po.restoreDefaults = true;
-            tunePowerPlan(po, cap);
-            scanPowerTopology(cap);
-            suitesAppendLog(st->edLog, out);
+            suitesRun(hwnd, st, [](const LogFn& cap) {
+                PowerTuneOptions po; po.restoreDefaults = true;
+                tunePowerPlan(po, cap); scanPowerTopology(cap);
+            });
             return 0;
         }
-        if (id == ST_NET_BENCH) { runNetworkBenchmark(L"1.1.1.1", 443, 5, cap); suitesAppendLog(st->edLog, out); return 0; }
-        if (id == ST_CACHE_DRY) { cleanSystemCaches(true, false, L"", cap); suitesAppendLog(st->edLog, out); return 0; }
+        if (id == ST_NET_BENCH) { suitesRun(hwnd, st, [](const LogFn& cap) { runNetworkBenchmark(L"1.1.1.1", 443, 5, cap); }); return 0; }
+        if (id == ST_CACHE_DRY) { suitesRun(hwnd, st, [](const LogFn& cap) { cleanSystemCaches(true, false, L"", cap); }); return 0; }
         if (id == ST_CACHE_RUN) {
             if (MessageBoxW(hwnd, L"Clean DirectX/NVIDIA/AMD shader caches, Temp folders, and Windows Update download cache?",
                             L"AtlasKit - Clean Caches", MB_ICONQUESTION | MB_YESNO) != IDYES)
                 return 0;
-            cleanSystemCaches(false, false, L"", cap);
-            suitesAppendLog(st->edLog, out);
+            suitesRun(hwnd, st, [](const LogFn& cap) { cleanSystemCaches(false, false, L"", cap); });
             return 0;
         }
         if (id == ST_DIFF) {
             std::wstring dir = pickFolderDialog(hwnd, L"Choose folder for AtlasKit diff JSON export:");
             if (dir.empty()) return 0;
-            DiffExportStats ds;
-            exportDiffJson(g.m, dir + L"\\atlaskit-diff-" + nowStamp() + L".json", ds, cap);
-            suitesAppendLog(st->edLog, out);
+            suitesRun(hwnd, st, [dir](const LogFn& cap) {
+                DiffExportStats ds;
+                exportDiffJson(g.m, dir + L"\\atlaskit-diff-" + nowStamp() + L".json", ds, cap);
+            });
             return 0;
         }
         if (id == ST_EXP_PROF) {
             std::wstring dir = pickFolderDialog(hwnd, L"Choose folder for portable .conf profile export:");
             if (dir.empty()) return 0;
-            int cnt = 0;
-            exportCurrentProfile(g.m, dir + L"\\atlaskit-live-" + nowStamp() + L".conf", cnt, cap);
-            suitesAppendLog(st->edLog, out);
+            suitesRun(hwnd, st, [dir](const LogFn& cap) {
+                int cnt = 0;
+                exportCurrentProfile(g.m, dir + L"\\atlaskit-live-" + nowStamp() + L".conf", cnt, cap);
+            });
             return 0;
         }
         if (id == ST_REAPPLY) {
-            std::vector<std::wstring> empty;
-            reapplyDrifted(g.m, empty, false, g.includeRed, g.makeRestorePoint, cap);
-            suitesAppendLog(st->edLog, out);
+            bool red = g.includeRed, rp = g.makeRestorePoint;
+            suitesRun(hwnd, st, [red, rp](const LogFn& cap) {
+                std::vector<std::wstring> empty;
+                reapplyDrifted(g.m, empty, false, red, rp, cap);
+            });
             return 0;
         }
         if (id == ST_IMP_PROF) {
             std::wstring dir = pickFolderDialog(hwnd, L"Choose folder containing .conf profile(s) to audit:");
             if (dir.empty()) return 0;
-            WIN32_FIND_DATAW fd{};
-            HANDLE h = FindFirstFileW((dir + L"\\*.conf").c_str(), &fd);
-            if (h == INVALID_HANDLE_VALUE) {
-                suitesAppendLog(st->edLog, L"No .conf files found in " + dir);
-                return 0;
-            }
-            do {
-                validateImportProfile(dir + L"\\" + fd.cFileName, g.m, cap);
-            } while (FindNextFileW(h, &fd));
-            FindClose(h);
-            suitesAppendLog(st->edLog, out);
+            suitesRun(hwnd, st, [dir](const LogFn& cap) {
+                WIN32_FIND_DATAW fd{};
+                HANDLE h = FindFirstFileW((dir + L"\\*.conf").c_str(), &fd);
+                if (h == INVALID_HANDLE_VALUE) {
+                    cap.warn(L"No .conf files found in " + dir);
+                    return;
+                }
+                do {
+                    validateImportProfile(dir + L"\\" + fd.cFileName, g.m, cap);
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            });
             return 0;
         }
-        if (id == ST_BACKUP) {
-            createSafetyBackup(L"", false, cap);
-            suitesAppendLog(st->edLog, out);
-            return 0;
-        }
-        if (id == ST_SPY_CHK) {
-            runSpyVerify(false, cap);
-            suitesAppendLog(st->edLog, out);
-            return 0;
-        }
-        if (id == ST_TEL_AUD) {
-            runTelemetryAudit(cap);
-            suitesAppendLog(st->edLog, out);
-            return 0;
-        }
+        if (id == ST_BACKUP) { suitesRun(hwnd, st, [](const LogFn& cap) { createSafetyBackup(L"", false, cap); }); return 0; }
+        if (id == ST_SPY_CHK) { suitesRun(hwnd, st, [](const LogFn& cap) { runSpyVerify(false, cap); }); return 0; }
+        if (id == ST_TEL_AUD) { suitesRun(hwnd, st, [](const LogFn& cap) { runTelemetryAudit(cap); }); return 0; }
         if (id == ST_TEL_NUKE) {
             int ans = MessageBoxW(hwnd,
                 L"Stop all live ETW traces, disable all WMI\\Autologger keys, disable WINEVT channels, and disable EventLog?\n\n"
@@ -2116,22 +2372,24 @@ static LRESULT CALLBACK SuitesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             no.includeUbpm = (ans == IDYES);
             no.disableEventLogChannels = true;
             no.disableEventLogService = true;
-            std::wstring jdir = dataDir() + L"\\journal";
-            ensureDir(jdir);
-            std::wstring jp = newJournalPath(jdir);
-            Journal j;
-            if (j.open(jp)) {
-                runTelemetryNuke(no, &j, cap);
-                j.close();
-                if (!dropEmptyJournal(jp)) g.journalPath = jp;
-            }
-            suitesAppendLog(st->edLog, out);
+            suitesRun(hwnd, st, [no](const LogFn& cap) {
+                std::wstring jdir = dataDir() + L"\\journal";
+                ensureDir(jdir);
+                std::wstring jp = newJournalPath(jdir);
+                Journal j;
+                if (j.open(jp)) {
+                    runTelemetryNuke(no, &j, cap);
+                    j.close();
+                    if (!dropEmptyJournal(jp)) g.journalPath = jp;
+                }
+            });
             return 0;
         }
         if (id == ST_TRG_LIST) {
-            auto trs = enumerateServiceTriggers();
-            printServiceTriggers(trs, cap);
-            suitesAppendLog(st->edLog, out);
+            suitesRun(hwnd, st, [](const LogFn& cap) {
+                auto trs = enumerateServiceTriggers();
+                printServiceTriggers(trs, cap);
+            });
             return 0;
         }
         if (id == ST_TRG_REG) {
@@ -2140,21 +2398,36 @@ static LRESULT CALLBACK SuitesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 L"YES = Register (on)   NO = Unregister (off)   CANCEL = Abort",
                 L"AtlasKit - Trigger Watcher Auto-Register", MB_ICONQUESTION | MB_YESNOCANCEL);
             if (ans == IDCANCEL) return 0;
-            std::wstring status;
-            std::wstring jdir = dataDir() + L"\\journal";
-            ensureDir(jdir);
-            std::wstring jp = newJournalPath(jdir);
-            Journal j;
-            j.open(jp);
-            bool ok = registerTriggerWatcher(ans == IDYES, false, L"", &j, status);
-            j.close();
-            if (!dropEmptyJournal(jp)) g.journalPath = jp;
-            cap.info(L"trigger-register: " + status);
-            suitesAppendLog(st->edLog, out);
-            MessageBoxW(hwnd, status.c_str(), L"AtlasKit - Trigger Watcher",
-                        ok ? MB_ICONINFORMATION : MB_ICONERROR);
+            auto status = std::make_shared<std::wstring>();
+            auto ok = std::make_shared<bool>(false);
+            suitesRun(hwnd, st, [ans, status, ok](const LogFn& cap) {
+                std::wstring jdir = dataDir() + L"\\journal";
+                ensureDir(jdir);
+                std::wstring jp = newJournalPath(jdir);
+                Journal j;
+                j.open(jp);
+                *ok = registerTriggerWatcher(ans == IDYES, false, L"", &j, *status);
+                j.close();
+                if (!dropEmptyJournal(jp)) g.journalPath = jp;
+                cap.info(L"trigger-register: " + *status);
+            }, [hwnd, status, ok]() {
+                MessageBoxW(hwnd, status->c_str(), L"AtlasKit - Trigger Watcher",
+                            *ok ? MB_ICONINFORMATION : MB_ICONERROR);
+            });
             return 0;
         }
+        // ---- 1.22 Optimization row (report/dry-run first) ----
+        if (id == ST_OPT_COMPACT) { suitesRun(hwnd, st, [](const LogFn& cap) { compactOs(L"status", false, cap); }); return 0; }
+        if (id == ST_OPT_WU) { suitesRun(hwnd, st, [](const LogFn& cap) { wuStorageCleanup(true, cap); }); return 0; }
+        if (id == ST_OPT_DUPDRV) { suitesRun(hwnd, st, [](const LogFn& cap) { duplicateDrivers(true, false, cap); }); return 0; }
+        if (id == ST_OPT_DUPFILE) {
+            std::wstring dir = pickFolderDialog(hwnd, L"Choose folder to scan for duplicate files (report only):");
+            if (dir.empty()) return 0;
+            suitesRun(hwnd, st, [dir](const LogFn& cap) { duplicateFiles(dir, false, false, cap); });
+            return 0;
+        }
+        if (id == ST_OPT_RAM) { suitesRun(hwnd, st, [](const LogFn& cap) { ramTrim(0, 0, false, cap); }); return 0; }
+        if (id == ST_OPT_GPEDIT) { suitesRun(hwnd, st, [](const LogFn& cap) { gpeditHome(true, cap); }); return 0; }
         return 0;
     }
     case WM_CTLCOLORBTN:
@@ -2168,6 +2441,13 @@ static LRESULT CALLBACK SuitesWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_DRAWITEM:
         return SendMessageW(gSt->mainHwnd, WM_DRAWITEM, wp, lp);
+    case WM_AK_DONE:
+        handleWorkerDone(lp);
+        return 0;
+    case WM_CLOSE:
+        if (blockCloseWhileBusy(hwnd)) return 0;
+        DestroyWindow(hwnd);
+        return 0;
     case WM_DESTROY:
         if (gSt) gSt->closed = true;
         return 0;
@@ -2193,7 +2473,7 @@ static void openSuitesDialog(HWND parent) {
     gSt = &st;
     RECT pr{};
     GetWindowRect(parent, &pr);
-    int w = 850, h = 562;
+    int w = 850, h = 600;
     int x = pr.left + ((pr.right - pr.left) - w) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
     EnableWindow(parent, FALSE);
@@ -2204,6 +2484,7 @@ static void openSuitesDialog(HWND parent) {
     MSG msg;
     while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            if (g.busy.load()) continue; // Cancel the run first
             DestroyWindow(dlg);
             continue;
         }
@@ -2216,7 +2497,7 @@ static void openSuitesDialog(HWND parent) {
 }
 
 struct ToolsDlgState {
-    HWND mainHwnd = nullptr;
+    HWND mainHwnd = nullptr, dlgHwnd = nullptr;
     HWND edText = nullptr, chkApplyNow = nullptr, edDriftTime = nullptr;
     HWND chkKeepFiles = nullptr, chkNoReboot = nullptr, cbHist = nullptr;
     std::vector<HistoryItem> history;
@@ -2226,32 +2507,33 @@ struct ToolsDlgState {
 static ToolsDlgState* gTl = nullptr;
 
 static void refreshToolsSummary(ToolsDlgState* st) {
+    auto txt = std::make_shared<std::wstring>();
+    runWorker(st->dlgHwnd, [txt]() {
     Engine e(LogFn{uiLog});
     HardwareInfo hw = scanHardware();
     OptScore sc = computeOptScore(g.m, e);
     auto recs = buildRecommendations(hw, g.m, e);
-    std::wstring txt;
-    txt += format(L"Optimization Score: %d/100  (Perf %d%% | Gaming %d%% | Network %d%% | Privacy %d%% | System %d%%)\r\n",
+    *txt += format(L"Optimization Score: %d/100  (Perf %d%% | Gaming %d%% | Network %d%% | Privacy %d%% | System %d%%)\r\n",
                   sc.total, sc.performance, sc.gaming, sc.network, sc.privacy, sc.system);
-    txt += format(L"CPU: %s (%lu cores) | RAM: %llu/%llu MB free (%lu%% used)\r\n",
+    *txt += format(L"CPU: %s (%lu cores) | RAM: %llu/%llu MB free (%lu%% used)\r\n",
                   hw.cpuName.c_str(), (unsigned long)hw.logicalCores,
                   (unsigned long long)hw.ramFreeMB, (unsigned long long)hw.ramTotalMB,
                   (unsigned long)hw.ramLoadPct);
     for (const auto& gp : hw.gpus)
-        txt += format(L"GPU: %s [%s]%s\r\n", gp.name.c_str(), gp.provider.c_str(),
+        *txt += format(L"GPU: %s [%s]%s\r\n", gp.name.c_str(), gp.provider.c_str(),
                       gp.vramMB ? format(L" (%llu MB VRAM)", (unsigned long long)gp.vramMB).c_str() : L"");
-    txt += format(L"Disk: %s | Chassis: %s | OS: %s %s (build %s)\r\n",
+    *txt += format(L"Disk: %s | Chassis: %s | OS: %s %s (build %s)\r\n",
                   hw.systemDriveIsSsd ? L"SSD/NVMe" : L"HDD",
                   hw.hasBattery ? L"Laptop" : L"Desktop",
                   hw.osName.c_str(), hw.osDisplayVer.c_str(), hw.osBuild.c_str());
-    txt += format(L"Flags: HAGS=%s  GameMode=%s  VBS=%s  HVCI=%s  UCPD=%s\r\n\r\n",
+    *txt += format(L"Flags: HAGS=%s  GameMode=%s  VBS=%s  HVCI=%s  UCPD=%s\r\n\r\n",
                   hw.hagsEnabled ? L"on" : L"off", hw.gameModeEnabled ? L"on" : L"off",
                   hw.vbsEnabled ? L"on" : L"off", hw.hvciEnabled ? L"on" : L"off",
                   hw.ucpdActive ? L"ACTIVE" : L"disabled");
-    txt += format(L"Hardware-Aware Recommendations (%d):\r\n", (int)recs.size());
+    *txt += format(L"Hardware-Aware Recommendations (%d):\r\n", (int)recs.size());
     for (const auto& r : recs)
-        txt += format(L"  [%s] %-26s %s\r\n", tierName(r.tier), r.target.c_str(), r.reason.c_str());
-    SetWindowTextW(st->edText, txt.c_str());
+        *txt += format(L"  [%s] %-26s %s\r\n", tierName(r.tier), r.target.c_str(), r.reason.c_str());
+    }, [st, txt]() { SetWindowTextW(st->edText, txt->c_str()); });
 }
 
 static void refreshToolsHistory(ToolsDlgState* st) {
@@ -2267,31 +2549,40 @@ static void refreshToolsHistory(ToolsDlgState* st) {
 }
 
 static void applyPresetSelection(HWND dlg, const wchar_t* name, bool runNow) {
-    HardwareInfo hw = scanHardware();
-    std::wstring desc;
-    auto sel = selectPreset(g.m, name, hw, g.includeRed, desc);
-    g.checkedOn.clear();
-    g.checkedOff.clear();
-    for (const auto& a : g.m.actions) g.checkedOff.insert(a.id);
-    for (const Action* a : sel) {
-        g.checkedOn.insert(a->id);
-        g.checkedOff.erase(a->id);
-    }
-    g.groupFilter.clear();
-    g.filterText.clear();
-    if (g.groups) SendMessageW(g.groups, LB_SETCURSEL, 0, 0);
-    if (g.filter) SetWindowTextW(g.filter, L"");
-    populate();
-    uiLog(1, format(L"preset '%s' loaded: %d actions ticked (%s)", name, (int)sel.size(), desc.c_str()));
-    setStatus(format(L"preset '%s' loaded (%d actions ticked)", name, (int)sel.size()));
-    if (gTl) gTl->applyAfterClose = runNow;
-    DestroyWindow(dlg);
+    std::wstring pname = name;
+    bool red = g.includeRed;
+    auto sel = std::make_shared<std::vector<const Action*>>();
+    auto desc = std::make_shared<std::wstring>();
+    runWorker(dlg, [pname, red, sel, desc]() {
+        HardwareInfo hw = scanHardware();
+        *sel = selectPreset(g.m, pname.c_str(), hw, red, *desc);
+    }, [dlg, pname, runNow, sel, desc]() {
+        g.checkedOn.clear();
+        g.checkedOff.clear();
+        for (const auto& a : g.m.actions) g.checkedOff.insert(a.id);
+        for (const Action* a : *sel) {
+            g.checkedOn.insert(a->id);
+            g.checkedOff.erase(a->id);
+        }
+        g.groupFilter.clear();
+        g.filterText.clear();
+        if (g.groups) SendMessageW(g.groups, LB_SETCURSEL, 0, 0);
+        if (g.filter) SetWindowTextW(g.filter, L"");
+        populate();
+        uiLog(1, format(L"preset '%s' loaded: %d actions ticked (%s)", pname.c_str(),
+                        (int)sel->size(), desc->c_str()));
+        setStatus(format(L"preset '%s' loaded (%d actions ticked)", pname.c_str(),
+                         (int)sel->size()));
+        if (gTl) gTl->applyAfterClose = runNow;
+        DestroyWindow(dlg);
+    });
 }
 
 static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
         auto* st = gTl;
+        st->dlgHwnd = hwnd;
         BOOL dark = g.dark ? TRUE : FALSE;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
 
@@ -2370,13 +2661,13 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         auto* st = gTl;
         int id = LOWORD(wp);
         bool runNow = SendMessageW(st->chkApplyNow, BM_GETCHECK, 0, 0) == BST_CHECKED;
-        if (id == TL_CLOSE)   { DestroyWindow(hwnd); return 0; }
+        if (id == TL_CLOSE)   { if (blockCloseWhileBusy(hwnd)) return 0; DestroyWindow(hwnd); return 0; }
         if (id == TL_REFRESH) { refreshToolsSummary(st); return 0; }
         if (id == TL_PSTARTER) { applyPresetSelection(hwnd, L"starter", runNow); return 0; }
         if (id == TL_PGAMING)  { applyPresetSelection(hwnd, L"gaming",  runNow); return 0; }
         if (id == TL_PPRIV)    { applyPresetSelection(hwnd, L"privacy", runNow); return 0; }
         if (id == TL_PDEBLOAT) { applyPresetSelection(hwnd, L"debloat", runNow); return 0; }
-        if (id == TL_STANDBY)  { doStandbyFlush(hwnd); refreshToolsSummary(st); return 0; }
+        if (id == TL_STANDBY)  { doStandbyFlush(hwnd); return 0; }
         if (id == TL_DIRECTIO) { openDirectIoDialog(hwnd); refreshToolsSummary(st); return 0; }
         if (id == TL_SUITES)   { openSuitesDialog(hwnd); refreshToolsSummary(st); return 0; }
         if (id == TL_KEEP_FILES) {
@@ -2455,115 +2746,153 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         }
         if (id == TL_DIAG) {
-            std::wstring out;
-            LogFn capture;
-            capture.sink = [&](int lvl, const std::wstring& m) {
-                uiLog(lvl, m);
-                out += m + L"\r\n";
-            };
-            runDiagnose(g.m, capture);
-            SetWindowTextW(st->edText, out.c_str());
+            auto out = std::make_shared<std::wstring>();
+            runWorker(hwnd, [out]() {
+                LogFn capture;
+                capture.sink = [out](int lvl, const std::wstring& m) {
+                    uiLog(lvl, m);
+                    *out += m + L"\r\n";
+                };
+                runDiagnose(g.m, capture);
+            }, [st, out]() { SetWindowTextW(st->edText, out->c_str()); });
             return 0;
         }
         if (id == TL_SNAP) {
-            Engine e(LogFn{uiLog});
-            std::wstring out;
-            int ok = 0, bad = 0;
-            for (const auto& a : g.m.actions) {
-                if (!a.usable() || a.verify.empty()) continue;
-                std::wstring vst;
-                if (e.verify(a, vst)) { ++ok; continue; }
-                ++bad;
-                std::wstring line = format(L"MISMATCH %-28s [%s] %s (want %s)", a.id.c_str(),
-                                           tierName(a.tier), vst.c_str(), a.verify.c_str());
-                uiLog(2, line);
-                out += line + L"\r\n";
-            }
-            std::wstring sum = format(L"Snapshot: %d check(s) hold, %d mismatch(es)\r\n\r\n", ok, bad);
-            uiLog(1, format(L"snapshot: %d check(s) hold, %d mismatch(es)", ok, bad));
-            SetWindowTextW(st->edText, (sum + out).c_str());
+            auto out = std::make_shared<std::wstring>();
+            runWorker(hwnd, [out]() {
+                Engine e(LogFn{uiLog});
+                int ok = 0, bad = 0;
+                for (const auto& a : g.m.actions) {
+                    if (cancelRequested()) { uiLog(2, L"snapshot cancelled"); break; }
+                    if (!a.usable() || a.verify.empty()) continue;
+                    std::wstring vst;
+                    if (e.verify(a, vst)) { ++ok; continue; }
+                    ++bad;
+                    std::wstring line = format(L"MISMATCH %-28s [%s] %s (want %s)", a.id.c_str(),
+                                               tierName(a.tier), vst.c_str(), a.verify.c_str());
+                    uiLog(2, line);
+                    *out += line + L"\r\n";
+                    yieldBetweenActions();
+                }
+                std::wstring sum = format(L"Snapshot: %d check(s) hold, %d mismatch(es)\r\n\r\n", ok, bad);
+                uiLog(1, format(L"snapshot: %d check(s) hold, %d mismatch(es)", ok, bad));
+                *out = sum + *out;
+            }, [st, out]() { SetWindowTextW(st->edText, out->c_str()); });
             return 0;
         }
         if (id == TL_DEADREC) {
             if (MessageBoxW(hwnd, L"Remove Disabled service records whose binary is already missing?\n(Journalled as svcdel so Undo can re-create them.)",
                             L"AtlasKit - Cleanup Dead Records", MB_ICONQUESTION | MB_YESNO) != IDYES)
                 return 0;
-            std::wstring jdir = dataDir() + L"\\journal";
-            ensureDir(jdir);
-            std::wstring jp = newJournalPath(jdir);
-            Journal j;
-            if (!j.open(jp)) { MessageBoxW(hwnd, L"Cannot create journal.", L"AtlasKit", MB_ICONERROR); return 0; }
-            CleanupStats cs;
-            int gone = repairDeadRecords(j, cs, LogFn{uiLog}, false);
-            j.close();
-            if (dropEmptyJournal(jp)) jp.clear();
-            else g.journalPath = jp;
-            MessageBoxW(hwnd, format(L"Removed %d dead service record(s).", gone < 0 ? 0 : gone).c_str(),
-                        L"AtlasKit - Dead Records", MB_ICONINFORMATION);
-            refreshToolsHistory(st);
+            auto gone = std::make_shared<int>(-1);
+            auto journalOk = std::make_shared<bool>(true);
+            runWorker(hwnd, [gone, journalOk]() {
+                std::wstring jdir = dataDir() + L"\\journal";
+                ensureDir(jdir);
+                std::wstring jp = newJournalPath(jdir);
+                Journal j;
+                if (!j.open(jp)) { *journalOk = false; return; }
+                CleanupStats cs;
+                *gone = repairDeadRecords(j, cs, LogFn{uiLog}, false);
+                j.close();
+                if (dropEmptyJournal(jp)) jp.clear();
+                else g.journalPath = jp;
+            }, [hwnd, st, gone, journalOk]() {
+                if (!*journalOk) {
+                    MessageBoxW(hwnd, L"Cannot create journal.", L"AtlasKit", MB_ICONERROR);
+                    return;
+                }
+                MessageBoxW(hwnd, format(L"Removed %d dead service record(s).", *gone < 0 ? 0 : *gone).c_str(),
+                            L"AtlasKit - Dead Records", MB_ICONINFORMATION);
+                refreshToolsHistory(st);
+            });
             return 0;
         }
         if (id == TL_DRIFT_ON || id == TL_DRIFT_OFF) {
             wchar_t tbuf[32] = {0};
             GetWindowTextW(st->edDriftTime, tbuf, 32);
-            std::wstring status;
-            bool ok = installDriftCheck(id == TL_DRIFT_ON, trim(tbuf), status);
-            uiLog(ok ? 1 : 3, L"drift-check: " + status);
-            MessageBoxW(hwnd, status.c_str(), L"AtlasKit - Drift Check",
-                        ok ? MB_ICONINFORMATION : MB_ICONERROR);
+            std::wstring when = trim(tbuf);
+            bool on = (id == TL_DRIFT_ON);
+            auto status = std::make_shared<std::wstring>();
+            auto ok = std::make_shared<bool>(false);
+            runWorker(hwnd, [on, when, status, ok]() {
+                *ok = installDriftCheck(on, when, *status);
+                uiLog(*ok ? 1 : 3, L"drift-check: " + *status);
+            }, [hwnd, status, ok]() {
+                MessageBoxW(hwnd, status->c_str(), L"AtlasKit - Drift Check",
+                            *ok ? MB_ICONINFORMATION : MB_ICONERROR);
+            });
             return 0;
         }
         if (id == TL_SR_OFF || id == TL_SR_ON) {
             bool enableSr = (id == TL_SR_ON);
-            Action a;
-            a.id = L"restore.toggle";
-            a.kind = K_RESTORE;
-            a.tier = TIER_AMBER;
-            a.boot = BOOT_SAFE;
-            a.regData = enableSr ? L"on" : L"off";
-            std::wstring jdir = dataDir() + L"\\journal";
-            ensureDir(jdir);
-            std::wstring jp = newJournalPath(jdir);
-            Journal j;
-            if (!j.open(jp)) { MessageBoxW(hwnd, L"Cannot create journal.", L"AtlasKit", MB_ICONERROR); return 0; }
-            Engine e(LogFn{uiLog});
-            std::wstring res;
-            bool ok = e.apply(a, j, res);
-            j.close();
-            if (!dropEmptyJournal(jp)) g.journalPath = jp;
-            uiLog(ok ? 1 : 3, L"system-restore: " + res);
-            MessageBoxW(hwnd, res.c_str(), L"AtlasKit - System Restore Policy",
-                        ok ? MB_ICONINFORMATION : MB_ICONERROR);
-            refreshToolsHistory(st);
+            auto res = std::make_shared<std::wstring>();
+            auto ok = std::make_shared<bool>(false);
+            auto journalOk = std::make_shared<bool>(true);
+            runWorker(hwnd, [enableSr, res, ok, journalOk]() {
+                Action a;
+                a.id = L"restore.toggle";
+                a.kind = K_RESTORE;
+                a.tier = TIER_AMBER;
+                a.boot = BOOT_SAFE;
+                a.regData = enableSr ? L"on" : L"off";
+                std::wstring jdir = dataDir() + L"\\journal";
+                ensureDir(jdir);
+                std::wstring jp = newJournalPath(jdir);
+                Journal j;
+                if (!j.open(jp)) { *journalOk = false; return; }
+                Engine e(LogFn{uiLog});
+                *ok = e.apply(a, j, *res);
+                j.close();
+                if (!dropEmptyJournal(jp)) g.journalPath = jp;
+                uiLog(*ok ? 1 : 3, L"system-restore: " + *res);
+            }, [hwnd, st, res, ok, journalOk]() {
+                if (!*journalOk) {
+                    MessageBoxW(hwnd, L"Cannot create journal.", L"AtlasKit", MB_ICONERROR);
+                    return;
+                }
+                MessageBoxW(hwnd, res->c_str(), L"AtlasKit - System Restore Policy",
+                            *ok ? MB_ICONINFORMATION : MB_ICONERROR);
+                refreshToolsHistory(st);
+            });
             return 0;
         }
         if (id == TL_HIST_REF) { refreshToolsHistory(st); return 0; }
         if (id == TL_HIST_UNDO) {
             int sel = (int)SendMessageW(st->cbHist, CB_GETCURSEL, 0, 0);
             if (sel < 0 || sel >= (int)st->history.size()) return 0;
-            const auto& h = st->history[sel];
+            HistoryItem h = st->history[sel];
             if (MessageBoxW(hwnd, format(L"Undo the changes recorded in:\n%s?", h.fullPath.c_str()).c_str(),
                             L"AtlasKit - Undo Journal", MB_ICONQUESTION | MB_YESNO) != IDYES)
                 return 0;
-            Engine e(LogFn{uiLog});
-            int r = 0, f = 0, irr = 0;
-            bool ok = e.undo(h.fullPath, r, f, irr);
-            uiLog(ok ? 1 : 2, format(L"undo (%s): restored=%d failed=%d irreversible=%d",
-                                     h.fileName.c_str(), r, f, irr));
-            MessageBoxW(hwnd, format(L"Undo complete: restored=%d, failed=%d, irreversible=%d", r, f, irr).c_str(),
-                        L"AtlasKit - Undo", MB_ICONINFORMATION);
-            refreshToolsHistory(st);
+            auto counts = std::make_shared<std::array<int, 3>>(std::array<int, 3>{0, 0, 0});
+            auto ok = std::make_shared<bool>(false);
+            runWorker(hwnd, [h, counts, ok]() {
+                Engine e(LogFn{uiLog});
+                *ok = e.undo(h.fullPath, (*counts)[0], (*counts)[1], (*counts)[2]);
+                uiLog(*ok ? 1 : 2, format(L"undo (%s): restored=%d failed=%d irreversible=%d",
+                                          h.fileName.c_str(), (*counts)[0], (*counts)[1], (*counts)[2]));
+            }, [hwnd, st, counts]() {
+                MessageBoxW(hwnd, format(L"Undo complete: restored=%d, failed=%d, irreversible=%d",
+                                         (*counts)[0], (*counts)[1], (*counts)[2]).c_str(),
+                            L"AtlasKit - Undo", MB_ICONINFORMATION);
+                refreshToolsHistory(st);
+            });
             return 0;
         }
         if (id == TL_EXTPROF) {
             std::wstring dest = pickFolderDialog(hwnd, L"Choose folder to extract embedded AtlasKit .conf profiles:");
             if (dest.empty()) return 0;
-            int cnt = 0;
-            std::wstring status;
-            bool ok = extractEmbeddedProfiles(dest, cnt, status);
-            uiLog(ok ? 1 : 3, L"extract-profiles: " + status);
-            MessageBoxW(hwnd, status.c_str(), L"AtlasKit - Extract Profiles",
-                        ok ? MB_ICONINFORMATION : MB_ICONERROR);
+            auto status = std::make_shared<std::wstring>();
+            auto ok = std::make_shared<bool>(false);
+            runWorker(hwnd, [dest, status, ok]() {
+                int cnt = 0;
+                *ok = extractEmbeddedProfiles(dest, cnt, *status);
+                uiLog(*ok ? 1 : 3, L"extract-profiles: " + *status);
+            }, [hwnd, status, ok]() {
+                MessageBoxW(hwnd, status->c_str(), L"AtlasKit - Extract Profiles",
+                            *ok ? MB_ICONINFORMATION : MB_ICONERROR);
+            });
             return 0;
         }
         return 0;
@@ -2579,6 +2908,13 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     }
     case WM_DRAWITEM:
         return SendMessageW(gTl->mainHwnd, WM_DRAWITEM, wp, lp);
+    case WM_AK_DONE:
+        handleWorkerDone(lp);
+        return 0;
+    case WM_CLOSE:
+        if (blockCloseWhileBusy(hwnd)) return 0;
+        DestroyWindow(hwnd);
+        return 0;
     case WM_DESTROY:
         if (gTl) gTl->closed = true;
         return 0;
@@ -2615,6 +2951,7 @@ static void openToolsDialog(HWND parent) {
     MSG msg;
     while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            if (g.busy.load()) continue; // Cancel the run first
             DestroyWindow(dlg);
             continue;
         }
@@ -2715,10 +3052,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g.progress, PBM_SETBKCOLOR, 0, (LPARAM)C_PANEL);
         SendMessageW(g.progress, PBM_SETBARCOLOR, 0, (LPARAM)C_GREEN);
         SendMessageW(g.progress, PBM_SETPOS, 0, 0);
+        g.mainHwnd = hwnd;
+        g.bCancel = CreateWindowExW(0, L"BUTTON", L"Cancel run", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                    0, 0, 0, 0, hwnd, (HMENU)ID_CANCEL, nullptr, nullptr);
+        EnableWindow(g.bCancel, FALSE); // live only while a worker run is in flight
 
         for (HWND c : {g.groups, g.filter, g.list, g.logView, g.status, g.bPreview, g.bApply, g.bUndo,
                        g.bReport, g.bRunAll, g.bCleanup, g.bRunRed, g.bWinOld, g.bTools, g.bStandby,
-                       g.chkRestore, g.chkTi, g.chkRed, g.chkForce, g.chkOwned, g.chkVerbose})
+                       g.chkRestore, g.chkTi, g.chkRed, g.chkForce, g.chkOwned, g.chkVerbose,
+                       g.bCancel})
             SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
 
         g.tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
@@ -2765,6 +3107,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                           L"into live Windows (including one-click Soldier Mode) without reinstalling.");
         addTip(g.bTools, L"Hardware scan, 0-100 Optimization Score, hardware-aware recommendations,\n"
                          L"one-click presets (Starter / Gaming / Privacy / Debloat), profile extract & history.");
+        addTip(g.bCancel, L"Stop the current run cleanly between actions. The journal stays\n"
+                          L"valid, so Undo reverts the partial run. A single long action\n"
+                          L"(AppX/DISM/restore point) finishes first - the log heartbeat\n"
+                          L"names what it is waiting on.");
+        addTip(g.chkVerbose, L"Live verbose mode: each action's start, target, result, time\n"
+                             L"and ETA in the log, plus a summary with the slowest actions,\n"
+                             L"teed to a verbose-<stamp>.log file next to the journal.");
         addTip(g.bStandby, L"Immediately flush the Windows standby memory list (NtSetSystemInformation)\n"
                            L"to reclaim cached RAM without rebooting.");
 
@@ -2815,6 +3164,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         uiLog(1, L"AtlasKit ready. Preview first, then Apply checked - or Run everything in one pass.");
         return 0;
     }
+    case WM_AK_LOG: {
+        auto* payload = (std::pair<int, std::wstring>*)lp;
+        uiLog(payload->first, payload->second);
+        delete payload;
+        return 0;
+    }
+    case WM_AK_STATUS: {
+        auto* payload = (std::wstring*)lp;
+        setStatus(*payload);
+        delete payload;
+        return 0;
+    }
+    case WM_AK_PROGRESS: {
+        auto* payload = (ProgressMsg*)lp;
+        setProgress(payload->done, payload->total, payload->what.c_str());
+        delete payload;
+        return 0;
+    }
+    case WM_AK_DONE:
+        handleWorkerDone(lp);
+        return 0;
+    case WM_CLOSE:
+        if (blockCloseWhileBusy(hwnd)) return 0;
+        DestroyWindow(hwnd);
+        return 0;
     case WM_TIMER:
         if (wp == TIMER_TIP) {
             KillTimer(hwnd, TIMER_TIP);
@@ -2887,8 +3261,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == ID_CHK_VERBOSE) {
             g.verbose = SendMessageW(g.chkVerbose, BM_GETCHECK, 0, 0) == BST_CHECKED;
             settingPut(L"verbose", g.verbose ? L"on" : L"off");
-            uiLog(1, g.verbose ? L"verbose log: on - each action also prints its target and time"
+            uiLog(1, g.verbose ? L"verbose log: ON - live start/target/result/ETA per action, "
+                                 L"heartbeat on long actions, summary + slowest, teed to a "
+                                 L"verbose-<stamp>.log next to the journal (saved as a preference)"
                                : L"verbose log: off - saved as a preference");
+            return 0;
+        }
+        if (id == ID_CANCEL) {
+            if (g.busy.load()) {
+                requestCancel();
+                EnableWindow(g.bCancel, FALSE);
+                uiLog(2, L"cancel requested - stopping cleanly after the current action "
+                         L"(a long AppX/DISM/restore-point step finishes first)");
+                setStatus(L"cancelling after the current action...");
+            }
             return 0;
         }
         if (id == ID_CLEANUP) { doCleanup(hwnd); return 0; }
@@ -3046,6 +3432,40 @@ static int probeTips() {
         printf("progressset %d/10\n", (int)SendMessageW(g.progress, PBM_GETPOS, 0, 0));
         setProgress(0, 0, L"");
     }
+    printf("cancel %s\n", g.bCancel && IsWindow(g.bCancel) ? "present" : "missing");
+    printf("worker %s\n", g.mainHwnd && g.uiThreadId == GetCurrentThreadId() ? "ready" : "missing");
+    // Anti-freeze proof: a 2 s worker job must not block this thread - its log
+    // line (marshalled via PostMessage) is dispatched while it is still running,
+    // and WM_AK_DONE arrives only after. This is the exact mechanism every long
+    // GUI run uses; real AppX/DISM load still needs a real-Windows smoke test.
+    bool pumpOk = false;
+    {
+        auto doneFlag = std::make_shared<std::atomic<bool>>(false);
+        ULONGLONG t0 = GetTickCount64();
+        if (runWorker(g.mainHwnd, []() {
+                uiLog(1, L"workerpump: worker started");
+                Sleep(2000);
+                uiLog(1, L"workerpump: worker finishing");
+            }, [doneFlag]() { doneFlag->store(true); })) {
+            bool sawLogWhileBusy = false;
+            while (!doneFlag->load() && GetTickCount64() - t0 < 15000) {
+                MSG msg;
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    if (msg.message == WM_AK_LOG && g.busy.load()) sawLogWhileBusy = true;
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                Sleep(10);
+            }
+            pumpOk = doneFlag->load() && sawLogWhileBusy &&
+                     (GetTickCount64() - t0 >= 1900);
+            printf("workerpump %s (log dispatched while worker busy=%d, elapsed=%llu ms)\n",
+                   pumpOk ? "ok" : "FAIL", sawLogWhileBusy ? 1 : 0,
+                   (unsigned long long)(GetTickCount64() - t0));
+        } else {
+            printf("workerpump FAIL (runWorker refused)\n");
+        }
+    }
     printf("detail_tip rows and groups raise the tracking tip on hover\n");
     printf("infotip %s\n", GetWindowSubclass(g.list, RowTipProc, 2, nullptr) ? "on" : "off");
     {
@@ -3088,10 +3508,11 @@ static int probeTips() {
                id.c_str(), (int)before, (int)after);
         populate();
     }
-    return (ok == total && tickOk) ? 0 : 1;
+    return (ok == total && tickOk && pumpOk) ? 0 : 1;
 }
 
 int runGui(HINSTANCE inst, const Manifest& m, const LogFn* sharedLog) {
+    g.uiThreadId = GetCurrentThreadId();
     g.m = m;
     g.bg = CreateSolidBrush(C_BG);
     g.bgPanel = CreateSolidBrush(C_PANEL);

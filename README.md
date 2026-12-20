@@ -10,15 +10,82 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.21.0-x64.exe        # 64-bit
-build\AtlasKit-1.21.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.22.0-x64.exe        # 64-bit
+build\AtlasKit-1.22.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.21.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.21.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.22.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.22.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.22.0
+
+- **Anti-freeze: nothing long runs on the UI thread any more.** Apply, cleanup
+  (scan + locker check + mutation), undo, verify/status report, preview, restore
+  point creation, and every sub-dialog suite (Windows.old scan/fix/extract/restore,
+  Direct I/O audit/benchmark/apply/refresh, System Suites, Tools diagnose/snapshot/
+  dead-records/drift/System Restore/history-undo/preset scan) now run on a
+  below-normal-priority worker thread (background I/O priority where the OS allows
+  it), yielding between actions so the machine stays usable. The worker never
+  touches a window directly: log lines, progress and status are marshalled to the
+  UI thread with `PostMessage`, so the message loop keeps pumping and Windows no
+  longer ghosts AtlasKit as "Not Responding" during AppX removals, service-stop
+  waits, DISM or restore-point creation. A **Cancel run** button (also in System
+  Suites) stops cleanly between actions - the journal stays valid, the partial run
+  is reported as partial, and Undo reverts it. Conflicting controls are disabled
+  during a run; closing a window mid-run is refused until you cancel. Long single
+  actions emit a heartbeat naming what they are waiting on (AppX deployment,
+  Service Control Manager, DISM, VSS...). CLI runs get the same treatment:
+  below-normal priority, heartbeat lines, and Ctrl+C cancels cleanly between
+  actions instead of killing the process mid-journal.
+- **Live verbose mode (expanded).** The GUI **Verbose log** checkbox and CLI
+  `--verbose` now stream each action's start (id, title, concrete target) *before*
+  it runs, its result + elapsed time + running count/percent/ETA after, heartbeat
+  lines while one action runs long, and an end-of-run summary (applied/failed/
+  skipped, total time, slowest actions). The verbose stream is teed to a
+  timestamped `verbose-<stamp>.log` next to the journal and the path is named in
+  the log. Verbose off keeps the old concise log (heartbeats still show, so a long
+  action never looks hung); the existing `--verbose` flag and saved preference keep
+  working, and a saved preference still does not turn diagnostics into thousands
+  of lines.
+- **Win 10 Tweaker tweaks, clean-room (`profiles/win10tweaker.conf`, 6 groups,
+  146 actions, all `default=off`).** Equivalents of the public Win 10 Tweaker
+  category descriptions (win10tweaker.ru) that AtlasKit did not already cover,
+  diffed target-by-target against all 19 existing profiles so nothing duplicates
+  or fights an existing action: `w10t-privacy` (21: telemetry/task-scheduler
+  spies, diagnostic-data caps, per-user capability consent), `w10t-context-menu`
+  (33: Take Ownership on files, Block/Unblock program in Windows Firewall,
+  Open with Notepad, legacy WMP/Paint/Photos/Share/Rotate entry removals),
+  `w10t-interface` (20: taskbar transparency, thinner scrollbars, Explorer
+  settings, dark theme, notifications), `w10t-system` (22: missing UAC variants,
+  Edge SmartScreen/PUA at `tier=red`, USB autorun, warning suppression, useless
+  network-protocol services), `w10t-services` (35 safe-to-disable services) and
+  `w10t-apps` (15 tile-app removals incl. Windows Store/winget at `tier=red`).
+  Every `why=` names its Win10Tweaker category. No Win 10 Tweaker code, text or
+  assets were used - clean-room from the public category descriptions only.
+  Already covered and deliberately not duplicated: Defender removal
+  (`defender-remover.conf`), shortcut arrows, autoruns/startup manager, cache
+  cleaner, most telemetry tasks/services and tile apps. Not ported, with reasons
+  in the profile header: restoring removed tile apps (AppX actions uninstall
+  only), registry cleaning, and anything touching Code Integrity policy files.
+- **Native Optimization suite (`src/optimize.cpp`, GUI System Suites row + CLI):**
+  `--compactos status|on|off` (CompactOS system-file compression),
+  `--wu-cleanup` (Windows Update + Delivery Optimization storage, dry-run first),
+  `--dup-drivers` (superseded duplicate driver-package report; `--apply --yes`
+  deletes superseded only, never the newest or boot-critical classes),
+  `--driver-export DIR` / `--driver-import DIR`, `--dup-files DIR`
+  (size + SHA-256 duplicate report; `--hardlink-dupes --yes` replaces extra
+  copies with hardlinks, same-volume only, system paths refused),
+  `--ram-trim [--ram-ceiling-mb N] [--ram-watch-secs S]` (standby-list trim with
+  a user ceiling, optional watcher, off unless invoked),
+  `--svc-preset gaming|office|maximum` (services configurator by usage character,
+  built from existing service actions so it is journalled/undoable), and
+  `--gpedit-home` (Group Policy on Home editions from the inbox servicing
+  packages, dry-run first). Everything destructive is report/dry-run first,
+  below-normal priority, and cancellable.
+- **Manifest:** 20 embedded profiles (`269` groups, `2,529` actions, `curatedLost=0`).
 
 ### 1.21.0
 
@@ -758,9 +825,9 @@ itself; pre-existing journals are snapshotted and left alone. Trace:
 Released 2026-12-17. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.21.0)
 
 Downloads:
-- [AtlasKit-1.21.0-setup.exe](https://gitlab.com/api/v4/projects/90108178/packages/generic/atlaskit/1.21.0/AtlasKit-1.21.0-setup.exe)
-- [AtlasKit-1.21.0-x86.exe](https://gitlab.com/api/v4/projects/90108178/packages/generic/atlaskit/1.21.0/AtlasKit-1.21.0-x86.exe)
-- [AtlasKit-1.21.0-x64.exe](https://gitlab.com/api/v4/projects/90108178/packages/generic/atlaskit/1.21.0/AtlasKit-1.21.0-x64.exe)
-- [AtlasKit-1.21.0.zip](https://gitlab.com/api/v4/projects/90108178/packages/generic/atlaskit/1.21.0/AtlasKit-1.21.0.zip)
+- [AtlasKit-1.22.0-setup.exe](https://gitlab.com/api/v4/projects/90108178/packages/generic/atlaskit/1.21.0/AtlasKit-1.22.0-setup.exe)
+- [AtlasKit-1.22.0-x86.exe](https://gitlab.com/api/v4/projects/90108178/packages/generic/atlaskit/1.21.0/AtlasKit-1.22.0-x86.exe)
+- [AtlasKit-1.22.0-x64.exe](https://gitlab.com/api/v4/projects/90108178/packages/generic/atlaskit/1.21.0/AtlasKit-1.22.0-x64.exe)
+- [AtlasKit-1.22.0.zip](https://gitlab.com/api/v4/projects/90108178/packages/generic/atlaskit/1.21.0/AtlasKit-1.22.0.zip)
 
 <!-- latest-release:end -->

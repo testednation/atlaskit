@@ -760,8 +760,8 @@ CpuTopology scanPowerTopology(const LogFn& log) {
                 auto* info = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf.data() + off);
                 if (info->Relationship == RelationProcessorCore) {
                     ++t.physicalCores;
-                    effClasses.insert(info->Processor.EfficiencyClass);
-                    if (info->Processor.EfficiencyClass > maxEff) maxEff = info->Processor.EfficiencyClass;
+                    effClasses.insert(((const BYTE*)&info->Processor)[1] /* EfficiencyClass: named in new headers, Reserved[0] in old MinGW */);
+                    if (((const BYTE*)&info->Processor)[1] /* EfficiencyClass: named in new headers, Reserved[0] in old MinGW */ > maxEff) maxEff = ((const BYTE*)&info->Processor)[1] /* EfficiencyClass: named in new headers, Reserved[0] in old MinGW */;
                 }
                 if (info->Size == 0) break;
                 off += info->Size;
@@ -772,7 +772,7 @@ CpuTopology scanPowerTopology(const LogFn& log) {
                 while (off < len) {
                     auto* info = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf.data() + off);
                     if (info->Relationship == RelationProcessorCore) {
-                        if (info->Processor.EfficiencyClass == maxEff) ++t.pCores;
+                        if (((const BYTE*)&info->Processor)[1] /* EfficiencyClass: named in new headers, Reserved[0] in old MinGW */ == maxEff) ++t.pCores;
                         else ++t.eCores;
                     }
                     if (info->Size == 0) break;
