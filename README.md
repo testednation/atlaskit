@@ -1,5 +1,7 @@
 # AtlasKit
 
+**by Shternware by Merkosoft — Software that shines.**
+
 Windows 11 AI removal, telemetry removal and Ancels-style performance tweaks in one
 dependency-free Win32 executable. Every change is journalled, and the journal is the
 product: if AtlasKit cannot put something back, it says so before it runs.
@@ -10,15 +12,79 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.22.0-x64.exe        # 64-bit
-build\AtlasKit-1.22.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.23.0-x64.exe        # 64-bit
+build\AtlasKit-1.23.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.22.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.22.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.23.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.23.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.23.0
+
+- **Shternware co-branding:** AtlasKit is now "by Shternware by Merkosoft —
+  Software that shines." (About dialog, README, installer publisher, version-info
+  CompanyName). AtlasKit name, icon, AppId and data paths are unchanged, so
+  upgrades and undo journals keep working.
+- **Tile-app restore** (`--apps-list`, `--app-restore NAME|all`, `--store-recovery`,
+  Tools > App Restore): lists known tile apps as installed / staged / provisioned /
+  gone; re-registers staged packages natively via
+  `IPackageManager::RegisterPackageAsync` (Add-AppxPackage fallback), per-app or
+  restore-all, dry-run first, journalled. Packages whose files are truly gone are
+  reported honestly as Microsoft Store / winget-only, with a Store/winget recovery
+  path (re-register Store/App Installer, wsreset).
+- **Startup manager** (`--startup list|add|disable|enable`, `--startup-jump`,
+  Tools > Startup Manager): Run/RunOnce (HKLM/HKCU/WOW6432 + disabled), Startup
+  folders (reversible move-aside), logon/boot scheduled tasks, auto-start services
+  summary; publisher + missing-exe flags, StartupApproved (Task Manager) state,
+  search/filter, jump-to-location, add entry including elevated logon task with
+  highest privileges and optional delay. All toggles reversible and journalled.
+- **Cleanup centre** (`--cleanup-scan`, `--cleanup-clean ID[,ID]`, Tools > Cleanup
+  Centre): 18 selectable categories with per-category size preview — user/Windows
+  Temp, WU download + Delivery Optimization caches, DirectX/NVIDIA/AMD/Intel shader
+  caches, thumbnail/icon caches, font cache, WER reports, crash dumps, Recycle Bin,
+  opt-in Edge/Chrome/Firefox caches, Windows.old and WinSxS component store as
+  report-only. Scan/delete on the worker thread with Cancel, junction-safe, only
+  ticked categories deleted, journalled.
+- **Registry orphan cleaner** (`--reg-orphans`, `--reg-orphans-clean ID|all --yes`,
+  Tools > Registry Orphans): report-first, conservative scan for invalid uninstall
+  entries, stale App Paths, MUI cache for missing binaries, dead COM
+  InprocServer32 paths and missing SharedDLLs refcounts. Nothing is pre-ticked; a
+  `.reg` backup is exported before any deletion and `--undo` imports it back.
+- **Services intelligent configurator** (`--svc-auto [--apply]`, Tools > Services
+  Auto): detects usage signals (game launchers, Office, dev tools/WSL, Hyper-V,
+  Bluetooth, printers, Server), recommends gaming/office/dev/maximum, protects
+  in-use services, shows the exact service-by-service diff vs current state, and
+  applies through the journalled service actions. New `dev` preset for
+  `--svc-preset` too.
+- **Optimization dialog** (Tools > Optimization): dedicated GUI home for the 1.22
+  suite — CompactOS status/on/off, WU cleanup, duplicate drivers, driver
+  export/import, duplicate files/hardlink, RAM trim with ceiling, gpedit-home —
+  each with status, dry-run preview where destructive, progress/Cancel/verbose.
+  Optional tray-less **RAM watcher** at logon (`--ram-watcher on|off`, off by
+  default), weekly **auto-cleanup task** creator (`--auto-cleanup on|off`), and
+  automation switches **`/clean`** (silent safe cleanup) and **`/kill`** (RAM trim)
+  for scheduled tasks. Slash tokens are now normalized and validated instead of
+  being silently ignored.
+- **Context-menu manager** (`--context-menu`, `--context-menu-on/off ID`,
+  Tools > Context Menu): live ON/OFF state per verb group (Take Ownership, Block/
+  Unblock in Firewall, Open with Notepad, WMP/Photos/Paint/Rotate/Share removals)
+  read back from the registry; apply/revert per item, journalled (removed handlers
+  recreated best-effort).
+- **Settings export/import** (`--export-settings FILE`, `--import-settings FILE
+  [--apply]`, Tools buttons): portable `.aksettings` with checklist selections,
+  applied-state (verify-holding actions), preferences and Win10Tweaker-category
+  grouping; import previews the diff, applies whitelisted preferences and loads
+  the ticks for review before Apply.
+- **Anti-freeze hardening:** every new dialog scans/applies on the worker thread
+  with marshalled log/progress, live Cancel and close-blocking; `--ui-probe` now
+  also reports the centres. Fixed the autoruns-disable journal entry format so
+  undo restores the exact value.
+- **Manifest:** unchanged — 20 embedded profiles (`269` groups, `2,529` actions,
+  `curatedLost=0`). No CiPolicies/CodeIntegrity option. Clean-room only; no
+  Win 10 Tweaker code, text or assets.
 
 ### 1.22.0
 

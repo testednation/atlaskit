@@ -29,9 +29,9 @@
 #endif
 
 #define AppName        "AtlasKit"
-#define AppPublisher   "AtlasKit"
+#define AppPublisher   "Shternware by Merkosoft"
 #define AppExeName     "AtlasKit.exe"
-#define AppDescription "Windows 11 AI removal and tweaks"
+#define AppDescription "Windows 11 AI removal and tweaks - Software that shines."
 
 [Setup]
 AppId={{8E4C1F62-3B7A-4D19-9A55-6C0E2F7B4A31}

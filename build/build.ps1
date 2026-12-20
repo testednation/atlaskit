@@ -65,7 +65,7 @@ function Build-Target {
     $libs = @("-lwindowsapp", "-ltaskschd", "-ldismapi", "-lole32", "-loleaut32", "-luuid",
               "-ladvapi32", "-lbcrypt", "-lpowrprof", "-ldwmapi", "-lcomctl32", "-luxtheme",
               "-lshlwapi", "-lshell32", "-luser32", "-lgdi32", "-lrstrtmgr",
-              "-liphlpapi", "-lws2_32", "-lpsapi")
+              "-liphlpapi", "-lws2_32", "-lpsapi", "-lversion")
 
     Write-Host "compiling $($sources.Count) source file(s) for $Name..."
     & "$bin\$Triple-g++.exe" @flags @sources (Join-Path $obj "atlas-kit.res") @libs

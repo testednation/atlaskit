@@ -9,6 +9,7 @@
 #include "telemetry_etw.h"
 #include "runner.h"
 #include "optimize.h"
+#include "centres.h"
 
 namespace {
 using namespace ak;
@@ -567,6 +568,22 @@ static BOOL WINAPI cliCtrlHandler(DWORD type) {
 }
 
 int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
+    // Automation switches /clean and /kill (Win10Tweaker-style): normalize slash
+    // tokens to --flags BEFORE validation. An unknown slash token used to be
+    // silently ignored and fall through to the default apply path.
+    static std::vector<std::wstring> argStore;
+    static std::vector<wchar_t*> argPtrs;
+    argStore.clear(); argPtrs.clear();
+    for (int i = 0; i < argc; ++i) {
+        std::wstring t = argv[i];
+        if (i > 0 && t.size() > 1 && t[0] == L'/' &&
+            t.find(L'\\') == std::wstring::npos && t.find(L':') == std::wstring::npos)
+            t = L"--" + t.substr(1);
+        argStore.push_back(t);
+    }
+    for (auto& t : argStore) argPtrs.push_back(t.data());
+    argc = (int)argPtrs.size();
+    argv = argPtrs.data();
     clearCancel();
     SetConsoleCtrlHandler(cliCtrlHandler, TRUE);
     lowerThreadPriority(); // CLI runs must not saturate the machine either
@@ -650,7 +667,10 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--selftest", L"--snapshot", L"--soldier", L"--status", L"--ti",
             L"--trustedinstaller", L"--ui-plan", L"--ui-probe", L"--undo", L"--verbose",
             L"--version", L"--winold-fix-acl", L"--winold-restore", L"--winold-scan", L"--yes",
-            L"--wu-cleanup", L"--dup-drivers", L"--hardlink-dupes", L"--ram-trim", L"--gpedit-home", 
+            L"--wu-cleanup", L"--dup-drivers", L"--hardlink-dupes", L"--ram-trim", L"--gpedit-home",
+            L"--apps-list", L"--store-recovery", L"--cleanup-scan", L"--reg-orphans",
+            L"--svc-auto", L"--context-menu", L"--ram-watch-loop", L"--clean", L"--kill",
+            L"--startup-elevated",
             L"-h", L"-v", L"-y",
         };
         static const wchar_t* kValued[] = {
@@ -668,6 +688,11 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--trigger-fire", L"--trigger-register", L"--trigger-test-reg", L"--watch-secs",
             L"--compactos", L"--driver-export", L"--driver-import",
             L"--dup-files", L"--ram-ceiling-mb", L"--ram-watch-secs", L"--svc-preset",
+            L"--app-restore", L"--startup", L"--startup-name", L"--startup-cmd",
+            L"--startup-delay", L"--startup-jump", L"--cleanup-clean",
+            L"--reg-orphans-clean", L"--context-menu-on", L"--context-menu-off",
+            L"--export-settings", L"--import-settings", L"--ram-watcher",
+            L"--auto-cleanup",
         };
         for (int i = 1; i < argc; ++i) {
             std::wstring t = argv[i];
@@ -729,7 +754,8 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
     }
 
     if (hasFlag(argc, argv, L"--help") || hasFlag(argc, argv, L"-h")) {
-        log.info(L"AtlasKit " AK_VERSION L" — Windows 11 AI removal and tweaks (no third-party dependencies)");
+        log.info(L"AtlasKit " AK_VERSION L" by Shternware by Merkosoft - Software that shines.");
+        log.info(L"Windows 11 AI removal and tweaks (no third-party dependencies)");
         log.info(L"  --list                       print every action with its tier and boot class");
         log.info(L"  --report                     counts plus which checks already pass (--status is the same)");
         log.info(L"  --snapshot [--group G]       re-run every verify= check, print only the mismatches");
@@ -855,6 +881,32 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"                               services configurator by usage character, built from");
         log.info(L"                               existing service actions (journalled, undoable)");
         log.info(L"  --gpedit-home [--dry-run]    enable gpedit.msc on Home editions from inbox packages");
+        log.info(L"  --apps-list                  tile apps: installed / staged / provisioned / gone");
+        log.info(L"  --app-restore NAME|all       re-register staged tile app(s) [--dry-run]");
+        log.info(L"  --store-recovery [--dry-run] Microsoft Store / winget recovery path");
+        log.info(L"  --startup list               startup manager: Run keys, folders, logon tasks,");
+        log.info(L"                               auto-start services (with publisher + missing-exe flags)");
+        log.info(L"  --startup disable|enable ID  reversible startup toggle (registry/folder/task)");
+        log.info(L"  --startup add --startup-name N --startup-cmd CMD [--startup-elevated]");
+        log.info(L"                               [--startup-delay SECS]  add entry (elevated = logon task)");
+        log.info(L"  --startup-jump ID            open the entry's location (Explorer/regedit/tasks)");
+        log.info(L"  --cleanup-scan               cleanup centre: per-category reclaimable sizes");
+        log.info(L"  --cleanup-clean ID[,ID]      delete only those categories [--dry-run]");
+        log.info(L"  --reg-orphans                registry orphan report (uninstall/App Paths/MUI/COM/");
+        log.info(L"                               SharedDLLs) - report only, nothing deleted");
+        log.info(L"  --reg-orphans-clean ID|all   delete ticked orphans after .reg backup [--dry-run]");
+        log.info(L"  --svc-auto [--apply]         detect usage (games/Office/dev/printer/BT/Hyper-V),");
+        log.info(L"                               recommend a services preset, show the diff, apply journalled");
+        log.info(L"  --svc-preset dev             dev preset also available (search/Hyper-V/printing stay)");
+        log.info(L"  --context-menu               context-menu manager: live ON/OFF state per verb");
+        log.info(L"  --context-menu-on ID[,ID]    turn verb group(s) on [--dry-run]");
+        log.info(L"  --context-menu-off ID[,ID]   turn verb group(s) off / revert [--dry-run]");
+        log.info(L"  --export-settings FILE       portable settings: selections + applied-state + prefs");
+        log.info(L"  --import-settings FILE       preview import diff; --apply also applies ticked-on");
+        log.info(L"  --ram-watcher on|off         tray-less RAM watcher at logon [--ram-ceiling-mb N]");
+        log.info(L"  --auto-cleanup on|off        weekly scheduled silent /clean task");
+        log.info(L"  /clean  /kill                automation switches: silent safe cleanup / RAM trim");
+        log.info(L"                               (--clean / --kill spellings work too; --dry-run previews)");
         return 0;
     }
 
@@ -1318,6 +1370,206 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         return br.ok ? 0 : 3;
     }
 
+
+    // ---- 1.23.0 centres ----
+    auto openCentreJournal = [&]() {
+        std::wstring jdir = dataDir() + L"\\journal";
+        ensureDir(jdir);
+        return newJournalPath(jdir);
+    };
+    auto printRows = [&](const std::vector<CentreRow>& rows) {
+        for (const auto& r : rows)
+            log.info(format(L"  [%-24s] %-34s %-22s %s", r.id.c_str(), r.c1.c_str(),
+                            r.c2.c_str(), r.c3.c_str()));
+    };
+    if (hasFlag(argc, argv, L"--clean")) return automationClean(dry, log);
+    if (hasFlag(argc, argv, L"--kill")) return automationKill(dry, log);
+    if (hasFlag(argc, argv, L"--apps-list")) { printRows(scanAppRestore(m, log)); return 0; }
+    if (hasFlag(argc, argv, L"--app-restore")) {
+        std::wstring v = trim(flagValue(argc, argv, L"--app-restore"));
+        bool all = lower(v) == L"all";
+        std::vector<std::wstring> ids;
+        if (!all) for (const auto& x : split(v, L',')) if (!trim(x).empty()) ids.push_back(trim(x));
+        if (!all && ids.empty()) { log.err(L"--app-restore needs NAME or all"); return 2; }
+        Journal j; std::wstring jp = openCentreJournal();
+        bool opened = !dry && j.open(jp);
+        int rc = restoreApps(m, ids, all, dry, opened ? &j : nullptr, log);
+        if (opened) { j.close(); if (!dropEmptyJournal(jp)) log.info(L"journal: " + jp); }
+        return rc;
+    }
+    if (hasFlag(argc, argv, L"--store-recovery")) return storeRecovery(dry, log);
+    if (hasFlag(argc, argv, L"--startup-jump")) {
+        std::wstring st;
+        bool ok = jumpToStartupLocation(trim(flagValue(argc, argv, L"--startup-jump")), st);
+        log.info(L"startup-jump: " + st);
+        return ok ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--startup")) {
+        std::wstring mode = lower(trim(flagValue(argc, argv, L"--startup")));
+        if (mode.empty() || mode == L"list") { printRows(scanStartup(log)); return 0; }
+        if (mode == L"add") {
+            std::wstring name = trim(flagValue(argc, argv, L"--startup-name"));
+            std::wstring cmd = trim(flagValue(argc, argv, L"--startup-cmd"));
+            bool elev = hasFlag(argc, argv, L"--startup-elevated");
+            int delay = _wtoi(trim(flagValue(argc, argv, L"--startup-delay")).c_str());
+            Journal j; std::wstring jp = openCentreJournal();
+            bool opened = !dry && j.open(jp);
+            std::wstring st;
+            bool ok = addStartupEntry(name, cmd, elev, delay, dry, opened ? &j : nullptr, st);
+            if (opened) { j.close(); dropEmptyJournal(jp); }
+            log.info(L"startup add: " + st);
+            return ok ? 0 : 3;
+        }
+        if (mode == L"disable" || mode == L"enable") {
+            // Selector is the token after the mode value.
+            std::wstring sel;
+            for (int i = 1; i + 2 < argc; ++i)
+                if (_wcsicmp(argv[i], L"--startup") == 0) { sel = argv[i + 2]; break; }
+            if (sel.empty() || sel[0] == L'-') {
+                log.err(L"--startup " + mode + L" needs an entry id (see --startup list)");
+                return 2;
+            }
+            Journal j; std::wstring jp = openCentreJournal();
+            bool opened = !dry && j.open(jp);
+            std::wstring st;
+            bool ok = setStartupEnabled(sel, mode == L"enable", dry, opened ? &j : nullptr, st);
+            if (opened) { j.close(); dropEmptyJournal(jp); }
+            log.info(L"startup " + mode + L": " + st);
+            return ok ? 0 : 3;
+        }
+        log.err(L"unknown --startup mode: " + mode + L" (list|add|disable|enable)");
+        return 2;
+    }
+    if (hasFlag(argc, argv, L"--cleanup-scan")) { scanCleanupCentre(log); return 0; }
+    if (hasFlag(argc, argv, L"--cleanup-clean")) {
+        auto ids = flagValues(argc, argv, L"--cleanup-clean");
+        if (ids.empty()) { log.err(L"--cleanup-clean needs category id(s), see --cleanup-scan"); return 2; }
+        Journal j; std::wstring jp = openCentreJournal();
+        bool opened = !dry && j.open(jp);
+        int rc = cleanCleanupCentre(ids, dry, opened ? &j : nullptr, log);
+        if (opened) { j.close(); dropEmptyJournal(jp); }
+        return rc;
+    }
+    if (hasFlag(argc, argv, L"--reg-orphans")) { printRows(scanRegOrphans(log)); return 0; }
+    if (hasFlag(argc, argv, L"--reg-orphans-clean")) {
+        std::wstring v = trim(flagValue(argc, argv, L"--reg-orphans-clean"));
+        std::vector<std::wstring> ids;
+        if (lower(v) == L"all") {
+            for (const auto& r : scanRegOrphans(log)) ids.push_back(r.id);
+        } else {
+            // Ids contain '|' and backslashes but no commas: split on ';' or take whole.
+            for (const auto& x : split(v, L';')) if (!trim(x).empty()) ids.push_back(trim(x));
+        }
+        if (ids.empty()) { log.err(L"--reg-orphans-clean needs id(s) or all"); return 2; }
+        if (!dry && !assumeYes) {
+            log.err(L"--reg-orphans-clean deletes registry items (after a .reg backup); "
+                    L"add --yes to confirm, or --dry-run to preview");
+            return 2;
+        }
+        Journal j; std::wstring jp = openCentreJournal();
+        bool opened = !dry && j.open(jp);
+        std::wstring backup;
+        int rc = cleanRegOrphans(ids, dry, opened ? &j : nullptr, backup, log);
+        if (opened) { j.close(); if (!dropEmptyJournal(jp)) log.info(L"journal: " + jp); }
+        return rc;
+    }
+    if (hasFlag(argc, argv, L"--svc-auto")) {
+        SvcAutoResult rec = svcAutoRecommend(m, log);
+        bool runDry = dry || !hasFlag(argc, argv, L"--apply");
+        if (rec.actions.empty()) { log.warn(L"svc-auto: nothing to apply"); return 0; }
+        return runApply(rec.actions, runDry, expert, wantPoint, wantTi, assumeYes, verbose,
+                        e, log);
+    }
+    if (hasFlag(argc, argv, L"--context-menu")) { printRows(scanContextMenu(m, log)); return 0; }
+    if (hasFlag(argc, argv, L"--context-menu-on") || hasFlag(argc, argv, L"--context-menu-off")) {
+        bool on = hasFlag(argc, argv, L"--context-menu-on");
+        auto ids = flagValues(argc, argv, on ? L"--context-menu-on" : L"--context-menu-off");
+        if (ids.empty()) { log.err(L"context-menu toggle needs verb group id(s)"); return 2; }
+        Journal j; std::wstring jp = openCentreJournal();
+        bool opened = !dry && j.open(jp);
+        int rc = setContextMenu(m, ids, on, dry, opened ? &j : nullptr, log);
+        if (opened) { j.close(); dropEmptyJournal(jp); }
+        return rc;
+    }
+    if (hasFlag(argc, argv, L"--export-settings")) {
+        std::wstring path = trim(flagValue(argc, argv, L"--export-settings"));
+        if (path.empty()) { log.err(L"--export-settings needs a file path"); return 2; }
+        std::set<std::wstring> on, off;
+        return exportSettings(m, path, on, off, log) ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--import-settings")) {
+        std::wstring path = trim(flagValue(argc, argv, L"--import-settings"));
+        if (path.empty()) { log.err(L"--import-settings needs a file path"); return 2; }
+        SettingsImport imp = previewImportSettings(m, path, log);
+        if (!imp.ok) return 3;
+        // Preferences are applied on import (whitelisted keys only).
+        {
+            std::wstring text;
+            HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                char buf[65536]; DWORD got = 0;
+                while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got)
+                    for (DWORD i = 0; i < got; ++i) text += (wchar_t)(unsigned char)buf[i];
+                CloseHandle(h);
+            }
+            static const wchar_t* kKeys[] = {L"restorePoint", L"trustedInstaller",
+                L"includeRed", L"forceClose", L"ownedFiles", L"keepFiles",
+                L"noRebootDelete", L"verbose"};
+            for (const auto& line0 : split(text, L'\n')) {
+                std::wstring line = trim(line0);
+                if (!iStartsWith(line, L"setting.")) continue;
+                size_t eq = line.find(L'=');
+                if (eq == std::wstring::npos) continue;
+                std::wstring key = line.substr(8, eq - 8), val = trim(line.substr(eq + 1));
+                for (const wchar_t* k : kKeys)
+                    if (lower(key) == lower(k) && (val == L"on" || val == L"off")) {
+                        settingPut(k, val);
+                        log.info(L"  preference " + std::wstring(k) + L" = " + val);
+                    }
+            }
+        }
+        if (hasFlag(argc, argv, L"--apply") && !imp.tickOn.empty()) {
+            std::vector<const Action*> sel;
+            std::set<std::wstring> want;
+            for (const auto& id : imp.tickOn) want.insert(lower(id));
+            for (const auto& a : m.actions)
+                if (a.usable() && want.count(lower(a.id))) sel.push_back(&a);
+            log.info(format(L"import-settings: applying %d ticked-on action(s)",
+                            (int)sel.size()));
+            return runApply(sel, dry, expert, wantPoint, wantTi, assumeYes, verbose, e, log);
+        }
+        log.info(L"import-settings: preview only (add --apply to apply ticked-on actions)");
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--ram-watcher")) {
+        std::wstring mode = lower(trim(flagValue(argc, argv, L"--ram-watcher")));
+        std::wstring ceilS = trim(flagValue(argc, argv, L"--ram-ceiling-mb"));
+        Journal j; std::wstring jp = openCentreJournal();
+        bool opened = !dry && j.open(jp);
+        std::wstring st;
+        bool ok = setRamWatcher(mode == L"on",
+                                ceilS.empty() ? 1024 : (ULONGLONG)_wtoi64(ceilS.c_str()),
+                                dry, opened ? &j : nullptr, st);
+        if (opened) { j.close(); dropEmptyJournal(jp); }
+        log.info(L"ram-watcher: " + st);
+        return ok ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--ram-watch-loop")) {
+        std::wstring ceilS = trim(flagValue(argc, argv, L"--ram-ceiling-mb"));
+        return ramWatchLoop(ceilS.empty() ? 1024 : (ULONGLONG)_wtoi64(ceilS.c_str()), log);
+    }
+    if (hasFlag(argc, argv, L"--auto-cleanup")) {
+        std::wstring mode = lower(trim(flagValue(argc, argv, L"--auto-cleanup")));
+        Journal j; std::wstring jp = openCentreJournal();
+        bool opened = !dry && j.open(jp);
+        std::wstring st;
+        bool ok = setAutoCleanupTask(mode == L"on", L"03:30", dry, opened ? &j : nullptr, st);
+        if (opened) { j.close(); dropEmptyJournal(jp); }
+        log.info(L"auto-cleanup: " + st);
+        return ok ? 0 : 3;
+    }
+
     // ---- 1.22.0 Optimization suite (clean-room Win10Tweaker-category equivalents) ----
     if (hasFlag(argc, argv, L"--compactos")) {
         std::wstring mode = lower(trim(flagValue(argc, argv, L"--compactos")));
@@ -1347,7 +1599,7 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         std::wstring desc;
         auto sel = servicePreset(m, pname, desc);
         if (desc.empty()) {
-            log.err(L"unknown service preset: " + pname + L" (use gaming | office | maximum)");
+            log.err(L"unknown service preset: " + pname + L" (use gaming | office | dev | maximum)");
             return 2;
         }
         log.info(format(L"svc-preset '%s': %s (%d service action(s))", pname.c_str(),

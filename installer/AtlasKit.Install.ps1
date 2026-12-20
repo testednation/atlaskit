@@ -23,7 +23,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Version = "1.22.0"          # keep in step with AK_VERSION in src/atlas.h
+$Version = "1.23.0"          # keep in step with AK_VERSION in src/atlas.h
 $here = $PSScriptRoot
 
 function Test-Admin {
@@ -175,7 +175,7 @@ if (-not $NoRegistry) {
     $entry = @{
         DisplayName     = "AtlasKit"
         DisplayVersion  = $Version
-        Publisher       = "AtlasKit"
+        Publisher       = "Shternware by Merkosoft"
         InstallLocation = $Target
         DisplayIcon     = $installedExe
         UninstallString = "`"$Target\uninstall.cmd`""

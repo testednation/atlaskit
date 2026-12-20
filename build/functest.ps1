@@ -185,7 +185,7 @@ try {
     Check "the exe name carries the version (x64 and x86)" ((Test-Path $verExe) -and (Test-Path $verExe32)) "$verNum"
     Check "the stable alias is the same build as the versioned file" ((FileHash $verExe) -eq (FileHash $exe))
     $pe = (Get-Item $verExe).VersionInfo
-    Check "VERSIONINFO is embedded in the PE" ($pe.FileVersion -eq "$verNum.0" -and $pe.ProductName -eq "AtlasKit") "FileVersion=$($pe.FileVersion)"
+    Check "VERSIONINFO is embedded in the PE (Shternware company)" ($pe.FileVersion -eq "$verNum.0" -and $pe.ProductName -eq "AtlasKit" -and $pe.CompanyName -eq "Shternware by Merkosoft") "FileVersion=$($pe.FileVersion)"
 
     # ---------------------------------------------------------------- 3. registry write / verify / undo
     Step "registry apply/verify/undo"
@@ -1078,7 +1078,7 @@ boot=safe
     Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
     $ep = Run $exe @("--extract-profiles", $epDir)
     $epCnt = @(Get-ChildItem (Join-Path $epDir "*.conf") -ErrorAction SilentlyContinue).Count
-    Check "extract-profiles dumps all embedded .conf files" ($ep -match "extracted 19 profile" -and $epCnt -eq 19) $ep
+    Check "extract-profiles dumps all embedded .conf files" ($ep -match "extracted 20 profile" -and $epCnt -eq 20) $ep
     Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
 
     # ------------------------------------------------- 12c. Windows.old scan / fix-acl / extract / Soldier Mode restore
@@ -1442,6 +1442,53 @@ boot=safe
     Check "1.19 --trigger-register off removes auto-start entry" `
         ($trOff -match "unregistered" -and $trGone -match "ERROR|unable to find") $trOff
     reg delete $trReg /f 2>&1 | Out-Null
+
+
+    # 1.23: centres (apps/startup/cleanup/registry/context/services/settings/watcher)
+    $appsList = Run $exe @("--apps-list")
+    Check "1.23 --apps-list reports tile app states" ($appsList -match "app-restore scan:") $appsList
+    $appDry = Run $exe @("--app-restore", "all", "--dry-run")
+    Check "1.23 --app-restore all --dry-run previews only" ($appDry -match "app-restore:") $appDry
+    $storeRec = Run $exe @("--store-recovery", "--dry-run")
+    Check "1.23 --store-recovery --dry-run reports Store/winget state" ($storeRec -match "store-recovery:") $storeRec
+    $startupList = Run $exe @("--startup", "list")
+    Check "1.23 --startup list enumerates startup entries" ($startupList -match "startup scan:") $startupList
+    $startupAddDry = Run $exe @("--startup", "add", "--startup-name", "AtlasKitFuncTest", "--startup-cmd", "C:\Windows\System32\notepad.exe", "--startup-elevated", "--startup-delay", "30", "--dry-run")
+    Check "1.23 --startup add elevated --dry-run previews task" ($startupAddDry -match "dry-run: would create elevated") $startupAddDry
+    $cleanScan = Run $exe @("--cleanup-scan")
+    Check "1.23 --cleanup-scan measures categories with sizes" ($cleanScan -match "cleanup centre:") $cleanScan
+    $cleanDry = Run $exe @("--cleanup-clean", "temp-user,shader-dx", "--dry-run")
+    Check "1.23 --cleanup-clean --dry-run deletes nothing" ($cleanDry -match "dry-run") $cleanDry
+    $regOrph = Run $exe @("--reg-orphans")
+    Check "1.23 --reg-orphans is report-first" ($regOrph -match "registry orphans:") $regOrph
+    $regOrphDry = Run $exe @("--reg-orphans-clean", "all", "--dry-run")
+    Check "1.23 --reg-orphans-clean --dry-run previews with backup note" ($regOrphDry -match "reg-orphans:") $regOrphDry
+    $svcAuto = Run $exe @("--svc-auto", "--dry-run")
+    Check "1.23 --svc-auto detects signals and recommends a preset" ($svcAuto -match "svc-auto recommends preset") $svcAuto
+    $svcDev = Run $exe @("--svc-preset", "dev", "--dry-run")
+    Check "1.23 --svc-preset dev dry-runs" ($svcDev -match "svc-preset 'dev'") $svcDev
+    $ctxMenu = Run $exe @("--context-menu")
+    Check "1.23 --context-menu shows live verb state" ($ctxMenu -match "Take Ownership") $ctxMenu
+    $ctxDry = Run $exe @("--context-menu-on", "w10t.context.notepad", "--dry-run")
+    Check "1.23 --context-menu-on --dry-run previews" ($ctxDry -match "dry-run") $ctxDry
+    $setFile = Join-Path $env:TEMP "atlaskit-functest-settings.aksettings"
+    $expSet = Run $exe @("--export-settings", $setFile)
+    Check "1.23 --export-settings writes portable file" (($expSet -match "export-settings:") -and (Test-Path $setFile)) $expSet
+    $impSet = Run $exe @("--import-settings", $setFile)
+    Check "1.23 --import-settings previews diff without applying" ($impSet -match "import-settings preview:") $impSet
+    Remove-Item $setFile -Force -ErrorAction SilentlyContinue
+    $watchDry = Run $exe @("--ram-watcher", "on", "--ram-ceiling-mb", "512", "--dry-run")
+    Check "1.23 --ram-watcher --dry-run previews registration" ($watchDry -match "dry-run: would register RAM watcher") $watchDry
+    $autoCleanDry = Run $exe @("--auto-cleanup", "on", "--dry-run")
+    Check "1.23 --auto-cleanup --dry-run previews weekly task" ($autoCleanDry -match "dry-run: would create weekly") $autoCleanDry
+    $slashClean = Run $exe @("/clean", "--dry-run")
+    Check "1.23 /clean automation switch dry-runs safe cleanup" ($slashClean -match "/clean:") $slashClean
+    $slashKill = Run $exe @("/kill", "--dry-run")
+    Check "1.23 /kill automation switch dry-runs RAM trim" ($slashKill -match "/kill:") $slashKill
+    $slashBad = Run $exe @("/bogus-switch")
+    Check "1.23 unknown slash switch is refused, not ignored" ($slashBad -match "unknown flag") $slashBad
+    $uiSrc123 = Get-Content (Join-Path $root "src\ui_main.cpp") -Raw
+    Check "1.23 GUI centres + optimization + about dialogs wired on worker" ($uiSrc123 -match "AtlasKitCentre" -and $uiSrc123 -match "AtlasKitOptimization" -and $uiSrc123 -match "Shternware by Merkosoft" -and $uiSrc123 -match "openCentreDialog") ""
 
     # ---------------------------------------------------------------- 13. 32-bit build parity
     Step "32-bit parity"

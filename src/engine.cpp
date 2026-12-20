@@ -78,6 +78,8 @@ bool Journal::load(const std::wstring& path, std::vector<JournalEntry>& out) {
 // trail only, so a journal made of nothing else has nothing to restore.
 static bool restorableKind(const std::wstring& kind) {
     return kind == L"reg" || kind == L"svc" || kind == L"svcdel" ||
+           kind == L"taskstate" || kind == L"taskdel" || kind == L"filemove" ||
+           kind == L"regorphan" ||
            kind == L"file" || kind == L"dir" || kind == L"power" || kind == L"hosts" ||
            kind == L"ifeo" || kind == L"delboot" ||
            kind == L"winold_file" || kind == L"winold_dir" || kind == L"winold_svc";
@@ -555,6 +557,56 @@ bool Engine::undo(const std::wstring& journalPath, int& restored, int& failed, i
             Journal scratch;
             if (execPower(a, scratch, st)) restored++;
             else failed++;
+        } else if (e.kind == L"taskstate") {
+            // b = state to put back (enabled|disabled)
+            std::wstring cmd = L"schtasks.exe /change /tn \"" + e.a + L"\" " +
+                               (e.b == L"enabled" ? L"/enable" : L"/disable");
+            std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+            buf.push_back(0);
+            STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE,
+                               CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, 30000);
+                DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+                CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+                if (code == 0) restored++; else failed++;
+            } else failed++;
+        } else if (e.kind == L"taskdel") {
+            std::wstring cmd = L"schtasks.exe /delete /f /tn \"" + e.a + L"\"";
+            std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+            buf.push_back(0);
+            STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE,
+                               CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, 30000);
+                DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+                CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+                if (code == 0) restored++; else failed++;
+            } else failed++;
+        } else if (e.kind == L"filemove") {
+            // a = where it is now, b = where it came from
+            if (MoveFileExW(e.a.c_str(), e.b.c_str(), MOVEFILE_COPY_ALLOWED)) restored++;
+            else failed++;
+        } else if (e.kind == L"regorphan") {
+            // a = .reg backup exported before deletion; importing restores the keys.
+            std::wstring cmd = L"reg.exe import \"" + e.a + L"\"";
+            std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+            buf.push_back(0);
+            STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE,
+                               CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, 60000);
+                DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+                CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+                if (code == 0) restored++;
+                else { failed++; log_.warn(L"undo: reg import failed for " + e.a); }
+            } else failed++;
         } else if (e.kind == L"winold_file") {
             SetFileAttributesW(e.a.c_str(), FILE_ATTRIBUTE_NORMAL);
             if (DeleteFileW(e.a.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND ||

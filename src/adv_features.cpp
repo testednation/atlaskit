@@ -508,7 +508,8 @@ static bool moveRegAutorunValue(const std::wstring& srcKeyPath, const std::wstri
         std::wstring sdata((const wchar_t*)data.data(), sz / sizeof(wchar_t));
         size_t nul = sdata.find(L'\0');
         if (nul != std::wstring::npos) sdata.resize(nul);
-        j->add({L"reg", srcKeyPath, valName, type == REG_EXPAND_SZ ? L"expand_sz" : L"sz", sdata});
+        j->add({L"reg", srcKeyPath, valName,
+                std::wstring(type == REG_EXPAND_SZ ? L"expand_sz" : L"sz") + L"|" + sdata, L""});
     }
     status = format(L"moved '%s' -> %s (reversible)", valName.c_str(), dstKeyPath.c_str());
     return true;

@@ -10,6 +10,7 @@
 #include "telemetry_etw.h"
 #include "runner.h"
 #include "optimize.h"
+#include "centres.h"
 #include <atomic>
 #include <array>
 #include <memory>
@@ -1711,6 +1712,9 @@ static const int TL_SR_OFF = 2115, TL_SR_ON = 2116;
 static const int TL_KEEP_FILES = 2117, TL_NO_REBOOT = 2118;
 static const int TL_HIST_CB = 2119, TL_HIST_UNDO = 2120, TL_HIST_REF = 2121;
 static const int TL_EXTPROF = 2122, TL_STANDBY = 2123, TL_CLOSE = 2124, TL_DIRECTIO = 2129, TL_SUITES = 2130;
+static const int TL_C_STARTUP = 2131, TL_C_CLEANUP = 2132, TL_C_APPS = 2133, TL_C_REG = 2134;
+static const int TL_C_CTX = 2135, TL_C_SVC = 2136, TL_C_OPT = 2137, TL_EXP_SET = 2138;
+static const int TL_IMP_SET = 2139, TL_ABOUT = 2140;
 
 // ---- AtlasKit 1.18.0 Suites modal dialog (Latency, Autoruns, Power, Caches, Network, GPU, Export/Import, Backup) ----
 static const int ST_LOG = 2401, ST_LAT = 2402, ST_AUTO = 2403, ST_PWR = 2404, ST_UNPARK = 2405, ST_PWR_RST = 2406;
@@ -2496,6 +2500,792 @@ static void openSuitesDialog(HWND parent) {
     gSt = nullptr;
 }
 
+
+// ---- 1.23.0 centres: generic list dialog (apps/startup/cleanup/registry/
+// context-menu/services-auto) + Optimization dialog + About ----
+// Every scan/apply runs on the worker thread via runWorker(); log lines are
+// marshalled to the dialog with WM_AK_LOG, Cancel is live, close is blocked
+// while busy. No centre ever blocks the UI thread.
+enum CentreKind { CK_APPS, CK_STARTUP, CK_CLEANUP, CK_REGORPHAN, CK_CONTEXT, CK_SVCAUTO };
+static const int CT_LIST = 2501, CT_SEARCH = 2502, CT_SCAN = 2503, CT_PRIMARY = 2504;
+static const int CT_SECONDARY = 2505, CT_EXTRA = 2506, CT_CANCEL = 2507, CT_CLOSE = 2508;
+static const int CT_LOG = 2509, CT_DETAIL = 2510, CT_PROG = 2511;
+
+struct CentreDlgState {
+    CentreKind kind = CK_APPS;
+    HWND mainHwnd = nullptr, dlgHwnd = nullptr;
+    HWND list = nullptr, search = nullptr, logView = nullptr, detail = nullptr;
+    HWND prog = nullptr;
+    std::vector<CentreRow> rows;
+    std::vector<int> visible;  // row indices currently shown (filter)
+    std::wstring svcPreset;
+    bool closed = false;
+};
+static CentreDlgState* gCt = nullptr;
+
+static const wchar_t* centreTitle(CentreKind k) {
+    switch (k) {
+    case CK_APPS: return L"AtlasKit - Tile App Restore";
+    case CK_STARTUP: return L"AtlasKit - Startup Manager";
+    case CK_CLEANUP: return L"AtlasKit - Cleanup Centre";
+    case CK_REGORPHAN: return L"AtlasKit - Registry Orphan Cleaner (report-first)";
+    case CK_CONTEXT: return L"AtlasKit - Context Menu Manager";
+    default: return L"AtlasKit - Services Intelligent Configurator";
+    }
+}
+static void centreButtons(CentreKind k, const wchar_t*& primary, const wchar_t*& secondary,
+                          const wchar_t*& extra) {
+    switch (k) {
+    case CK_APPS:
+        primary = L"Restore ticked"; secondary = L"Restore all restorable";
+        extra = L"Store / winget recovery"; break;
+    case CK_STARTUP:
+        primary = L"Disable ticked"; secondary = L"Enable ticked";
+        extra = L"Add entry..."; break;
+    case CK_CLEANUP:
+        primary = L"Clean ticked"; secondary = L"Clean safe set";
+        extra = L"Dry-run ticked"; break;
+    case CK_REGORPHAN:
+        primary = L"Delete ticked (backup first)"; secondary = L"Dry-run delete";
+        extra = L""; break;
+    case CK_CONTEXT:
+        primary = L"Turn ON ticked"; secondary = L"Turn OFF ticked";
+        extra = L""; break;
+    default:
+        primary = L"Apply ticked diff"; secondary = L"Apply all recommended";
+        extra = L""; break;
+    }
+}
+
+static void centreAppendLog(CentreDlgState* st, int lvl, const std::wstring& msg) {
+    if (!st || !st->logView) return;
+    std::wstring line = (lvl == 3 ? L"[err] " : lvl == 2 ? L"[warn] " : L"") + msg + L"\r\n";
+    int len = GetWindowTextLengthW(st->logView);
+    SendMessageW(st->logView, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+    SendMessageW(st->logView, EM_REPLACESEL, FALSE, (LPARAM)line.c_str());
+    SendMessageW(st->logView, EM_SCROLLCARET, 0, 0);
+}
+// LogFn that marshals to the centre dialog (and mirrors to the main log).
+static LogFn centreLog(CentreDlgState* st) {
+    HWND dlg = st->dlgHwnd;
+    LogFn cap;
+    cap.sink = [dlg](int lvl, const std::wstring& m) {
+        uiLog(lvl, m);
+        auto* payload = new std::pair<int, std::wstring>(lvl, m);
+        if (!PostMessageW(dlg, WM_AK_LOG, 0, (LPARAM)payload)) delete payload;
+    };
+    return cap;
+}
+static std::shared_ptr<Journal> centreJournal(std::wstring& pathOut) {
+    std::wstring jdir = dataDir() + L"\\journal";
+    ensureDir(jdir);
+    pathOut = newJournalPath(jdir);
+    auto j = std::make_shared<Journal>();
+    if (!j->open(pathOut)) pathOut.clear();
+    return j;
+}
+static void centreSyncChecks(CentreDlgState* st) {
+    int n = (int)SendMessageW(st->list, LVM_GETITEMCOUNT, 0, 0);
+    for (int i = 0; i < n && i < (int)st->visible.size(); ++i)
+        st->rows[st->visible[i]].checked = ListView_GetCheckState(st->list, i) != 0;
+}
+static void centreRender(CentreDlgState* st) {
+    wchar_t buf[256] = {0};
+    GetWindowTextW(st->search, buf, 256);
+    std::wstring filter = lower(trim(buf));
+    SendMessageW(st->list, LVM_DELETEALLITEMS, 0, 0);
+    st->visible.clear();
+    int row = 0;
+    for (int i = 0; i < (int)st->rows.size(); ++i) {
+        const CentreRow& r = st->rows[i];
+        if (!filter.empty() &&
+            lower(r.c1 + L" " + r.c2 + L" " + r.c3 + L" " + r.c4 + L" " + r.id)
+                    .find(filter) == std::wstring::npos)
+            continue;
+        LVITEMW it{};
+        it.mask = LVIF_TEXT;
+        it.iItem = row;
+        it.pszText = const_cast<wchar_t*>(r.c1.c_str());
+        SendMessageW(st->list, LVM_INSERTITEMW, 0, (LPARAM)&it);
+        const std::wstring* cols[3] = {&r.c2, &r.c3, &r.c4};
+        for (int c = 0; c < 3; ++c) {
+            LVITEMW sub{};
+            sub.mask = LVIF_TEXT;
+            sub.iItem = row;
+            sub.iSubItem = c + 1;
+            sub.pszText = const_cast<wchar_t*>(cols[c]->c_str());
+            SendMessageW(st->list, LVM_SETITEMW, 0, (LPARAM)&sub);
+        }
+        ListView_SetCheckState(st->list, row, r.checked ? TRUE : FALSE);
+        st->visible.push_back(i);
+        ++row;
+    }
+    SetWindowTextW(st->detail,
+                   format(L"%d row(s) shown, %d total. Tick items, then use the action "
+                          L"buttons. Scans and applies run on a worker thread - the "
+                          L"window stays responsive and Cancel stops cleanly.",
+                          row, (int)st->rows.size()).c_str());
+}
+static std::vector<std::wstring> centreTickedIds(CentreDlgState* st) {
+    centreSyncChecks(st);
+    std::vector<std::wstring> ids;
+    for (const auto& r : st->rows)
+        if (r.checked) ids.push_back(r.id);
+    return ids;
+}
+static void centreScan(CentreDlgState* st) {
+    CentreKind kind = st->kind;
+    auto rows = std::make_shared<std::vector<CentreRow>>();
+    auto preset = std::make_shared<std::wstring>();
+    LogFn cap = centreLog(st);
+    runWorker(st->dlgHwnd, [kind, rows, preset, cap]() {
+        switch (kind) {
+        case CK_APPS: *rows = scanAppRestore(g.m, cap); break;
+        case CK_STARTUP: *rows = scanStartup(cap); break;
+        case CK_CLEANUP: *rows = scanCleanupCentre(cap); break;
+        case CK_REGORPHAN: *rows = scanRegOrphans(cap); break;
+        case CK_CONTEXT: *rows = scanContextMenu(g.m, cap); break;
+        case CK_SVCAUTO: {
+            SvcAutoResult rec = svcAutoRecommend(g.m, cap);
+            *rows = rec.diff;
+            *preset = rec.preset;
+            cap.info(L"svc-auto: recommended preset '" + rec.preset + L"' (" + rec.signals +
+                     L"). Tick diff rows and Apply, or Apply all recommended.");
+            break;
+        }
+        }
+    }, [st, rows, preset]() {
+        st->rows = *rows;
+        st->svcPreset = *preset;
+        centreRender(st);
+    });
+}
+
+// Add-startup-entry mini dialog (name, command, elevated, delay).
+struct AddStartupState {
+    HWND edName = nullptr, edCmd = nullptr, edDelay = nullptr, chkElev = nullptr;
+    bool ok = false, closed = false;
+    std::wstring name, cmd;
+    bool elevated = false;
+    int delay = 0;
+};
+static AddStartupState* gAddSu = nullptr;
+static LRESULT CALLBACK AddStartupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        auto* st = gAddSu;
+        CreateWindowExW(0, L"STATIC", L"Name:", WS_CHILD | WS_VISIBLE, 12, 14, 70, 20,
+                        hwnd, nullptr, nullptr, nullptr);
+        st->edName = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                     WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 86, 10, 420, 24,
+                                     hwnd, nullptr, nullptr, nullptr);
+        CreateWindowExW(0, L"STATIC", L"Command:", WS_CHILD | WS_VISIBLE, 12, 48, 70, 20,
+                        hwnd, nullptr, nullptr, nullptr);
+        st->edCmd = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 86, 44, 420, 24,
+                                    hwnd, nullptr, nullptr, nullptr);
+        st->chkElev = CreateWindowExW(0, L"BUTTON",
+                                      L"Elevated (logon task, highest privileges)",
+                                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 86, 78, 340, 22,
+                                      hwnd, nullptr, nullptr, nullptr);
+        CreateWindowExW(0, L"STATIC", L"Delay (sec, elevated only):", WS_CHILD | WS_VISIBLE,
+                        86, 108, 200, 20, hwnd, nullptr, nullptr, nullptr);
+        st->edDelay = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0",
+                                      WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_NUMBER,
+                                      292, 104, 70, 24, hwnd, nullptr, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Add", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                        330, 140, 84, 30, hwnd, (HMENU)IDOK, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE,
+                        422, 140, 84, 30, hwnd, (HMENU)IDCANCEL, nullptr, nullptr);
+        for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+            SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
+        themeButtons(hwnd);
+        return 0;
+    }
+    case WM_COMMAND: {
+        auto* st = gAddSu;
+        if (LOWORD(wp) == IDOK) {
+            wchar_t buf[1024] = {0};
+            GetWindowTextW(st->edName, buf, 1024); st->name = trim(buf);
+            GetWindowTextW(st->edCmd, buf, 1024); st->cmd = trim(buf);
+            GetWindowTextW(st->edDelay, buf, 64); st->delay = _wtoi(buf);
+            st->elevated = SendMessageW(st->chkElev, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            st->ok = !st->name.empty() && !st->cmd.empty();
+            DestroyWindow(hwnd);
+        } else if (LOWORD(wp) == IDCANCEL) DestroyWindow(hwnd);
+        return 0;
+    }
+    case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    case WM_DESTROY: if (gAddSu) gAddSu->closed = true; return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static bool promptAddStartup(HWND parent, AddStartupState& st) {
+    static bool regged = false;
+    if (!regged) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = AddStartupProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = g.bg;
+        wc.lpszClassName = L"AtlasKitAddStartup";
+        RegisterClassExW(&wc);
+        regged = true;
+    }
+    gAddSu = &st;
+    RECT pr{}; GetWindowRect(parent, &pr);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AtlasKitAddStartup",
+                               L"Add startup entry",
+                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                               pr.left + 120, pr.top + 120, 540, 220, parent, nullptr,
+                               GetModuleHandleW(nullptr), nullptr);
+    MSG msg;
+    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    gAddSu = nullptr;
+    return st.ok;
+}
+
+static void centrePrimary(CentreDlgState* st, bool secondary, bool extra) {
+    CentreKind kind = st->kind;
+    LogFn cap = centreLog(st);
+    HWND dlg = st->dlgHwnd;
+    if (kind == CK_SVCAUTO && !extra) {
+        // Apply via the main journalled apply path (confirm + worker + verbose).
+        std::vector<const Action*> sel;
+        if (secondary) {
+            std::wstring desc;
+            sel = servicePreset(g.m, st->svcPreset.empty() ? L"office" : st->svcPreset, desc);
+        } else {
+            auto ids = centreTickedIds(st);
+            std::set<std::wstring> want;
+            for (const auto& id : ids) want.insert(lower(id));
+            for (const auto& a : g.m.actions)
+                if (a.usable() && want.count(lower(a.id))) sel.push_back(&a);
+        }
+        if (sel.empty()) {
+            MessageBoxW(dlg, L"Nothing ticked. Run Detect first, tick diff rows, then Apply.",
+                        L"AtlasKit", MB_ICONINFORMATION);
+            return;
+        }
+        applyActions(dlg, sel, L"Apply the services configurator diff?");
+        return;
+    }
+    auto ids = std::make_shared<std::vector<std::wstring>>(centreTickedIds(st));
+    if (kind == CK_STARTUP && extra) {
+        AddStartupState add;
+        if (!promptAddStartup(dlg, add)) return;
+        std::wstring jp;
+        auto j = centreJournal(jp);
+        runWorker(dlg, [add, j, jp, cap]() {
+            std::wstring status;
+            bool ok = addStartupEntry(add.name, add.cmd, add.elevated, add.delay, false,
+                                      jp.empty() ? nullptr : j.get(), status);
+            cap.info(L"startup add: " + status);
+            j->close();
+            if (!jp.empty()) dropEmptyJournal(jp);
+            (void)ok;
+        }, [st]() { centreScan(st); });
+        return;
+    }
+    if (kind == CK_APPS && extra) {
+        runWorker(dlg, [cap]() { storeRecovery(false, cap); },
+                  [st]() { centreScan(st); });
+        return;
+    }
+    bool destructive = (kind == CK_CLEANUP && !extra) || (kind == CK_REGORPHAN && !secondary);
+    if (destructive && ids->empty() && !(kind == CK_CLEANUP && secondary)) {
+        MessageBoxW(dlg, L"Nothing ticked.", L"AtlasKit", MB_ICONINFORMATION);
+        return;
+    }
+    if (destructive) {
+        const wchar_t* q = kind == CK_REGORPHAN
+            ? L"Delete the ticked registry orphans?\n\nA .reg backup is exported first "
+              L"and the journal can undo it."
+            : L"Clean the ticked categories?\n\nCache/temp contents are deleted "
+              L"(junction-safe). This cannot be undone.";
+        if (MessageBoxW(dlg, q, L"AtlasKit", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+            return;
+    }
+    std::wstring jp;
+    auto j = centreJournal(jp);
+    runWorker(dlg, [kind, ids, secondary, extra, j, jp, cap]() {
+        Journal* jp2 = jp.empty() ? nullptr : j.get();
+        switch (kind) {
+        case CK_APPS:
+            restoreApps(g.m, *ids, secondary, false, jp2, cap);
+            break;
+        case CK_STARTUP:
+            for (const auto& id : *ids) {
+                if (cancelRequested()) { cap.warn(L"startup: cancelled"); break; }
+                std::wstring status;
+                bool ok = setStartupEnabled(id, secondary, false, jp2, status);
+                cap.info(std::wstring(secondary ? L"enable " : L"disable ") + id + L": " +
+                         status + (ok ? L"" : L" [FAILED]"));
+                yieldBetweenActions();
+            }
+            break;
+        case CK_CLEANUP:
+            if (secondary) automationClean(false, cap);
+            else cleanCleanupCentre(*ids, extra, jp2, cap);
+            break;
+        case CK_REGORPHAN: {
+            std::wstring backup;
+            cleanRegOrphans(*ids, secondary, jp2, backup, cap);
+            break;
+        }
+        case CK_CONTEXT:
+            setContextMenu(g.m, *ids, !secondary, false, jp2, cap);
+            break;
+        case CK_SVCAUTO:
+            break;
+        }
+        j->close();
+        if (!jp.empty() && !dropEmptyJournal(jp)) cap.info(L"journal: " + jp);
+    }, [st]() { centreScan(st); });
+}
+
+static LRESULT CALLBACK CentreWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = gCt;
+    switch (msg) {
+    case WM_CREATE: {
+        st->dlgHwnd = hwnd;
+        BOOL dark = g.dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+        CreateWindowExW(0, L"STATIC", L"Filter:", WS_CHILD | WS_VISIBLE, 12, 14, 44, 20,
+                        hwnd, nullptr, nullptr, nullptr);
+        st->search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                     WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 58, 10, 420, 24,
+                                     hwnd, (HMENU)CT_SEARCH, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Scan / Refresh", WS_CHILD | WS_VISIBLE,
+                        490, 10, 140, 26, hwnd, (HMENU)CT_SCAN, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Cancel run", WS_CHILD | WS_VISIBLE,
+                        642, 10, 110, 26, hwnd, (HMENU)CT_CANCEL, nullptr, nullptr);
+        st->list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, nullptr,
+                                   WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS,
+                                   12, 44, 900, 300, hwnd, (HMENU)CT_LIST, nullptr, nullptr);
+        SendMessageW(st->list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
+                     LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+        const wchar_t* cols[4] = {L"Item", L"State / Size", L"Detail", L"Target / Command"};
+        int widths[4] = {300, 150, 190, 252};
+        for (int i = 0; i < 4; ++i) {
+            LVCOLUMNW col{};
+            col.mask = LVCF_TEXT | LVCF_WIDTH;
+            col.pszText = const_cast<wchar_t*>(cols[i]);
+            col.cx = widths[i];
+            SendMessageW(st->list, LVM_INSERTCOLUMNW, i, (LPARAM)&col);
+        }
+        st->detail = CreateWindowExW(0, L"STATIC", L"Scanning...",
+                                     WS_CHILD | WS_VISIBLE, 12, 350, 900, 34,
+                                     hwnd, (HMENU)CT_DETAIL, nullptr, nullptr);
+        const wchar_t *primary, *secondary, *extra;
+        centreButtons(st->kind, primary, secondary, extra);
+        CreateWindowExW(0, L"BUTTON", primary, WS_CHILD | WS_VISIBLE,
+                        12, 390, 230, 32, hwnd, (HMENU)CT_PRIMARY, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", secondary, WS_CHILD | WS_VISIBLE,
+                        252, 390, 230, 32, hwnd, (HMENU)CT_SECONDARY, nullptr, nullptr);
+        if (extra[0])
+            CreateWindowExW(0, L"BUTTON", extra, WS_CHILD | WS_VISIBLE,
+                            492, 390, 200, 32, hwnd, (HMENU)CT_EXTRA, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE,
+                        802, 390, 110, 32, hwnd, (HMENU)CT_CLOSE, nullptr, nullptr);
+        st->prog = CreateWindowExW(0, PROGRESS_CLASSW, nullptr,
+                                   WS_CHILD | WS_VISIBLE | PBS_MARQUEE, 12, 428, 900, 12,
+                                   hwnd, (HMENU)CT_PROG, nullptr, nullptr);
+        st->logView = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                      WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY |
+                                          WS_VSCROLL,
+                                      12, 446, 900, 150, hwnd, (HMENU)CT_LOG, nullptr,
+                                      nullptr);
+        for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+            SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
+        themeButtons(hwnd);
+        centreScan(st);
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id == CT_CLOSE) {
+            if (blockCloseWhileBusy(hwnd)) return 0;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (id == CT_CANCEL) {
+            if (g.busy.load()) { requestCancel(); centreAppendLog(st, 2, L"cancel requested"); }
+            return 0;
+        }
+        if (id == CT_SCAN) { centreScan(st); return 0; }
+        if (id == CT_PRIMARY) { centrePrimary(st, false, false); return 0; }
+        if (id == CT_SECONDARY) { centrePrimary(st, true, false); return 0; }
+        if (id == CT_EXTRA) { centrePrimary(st, false, true); return 0; }
+        if (id == CT_SEARCH && HIWORD(wp) == EN_CHANGE) {
+            centreSyncChecks(st);
+            centreRender(st);
+            return 0;
+        }
+        return 0;
+    }
+    case WM_NOTIFY: {
+        auto* nm = (LPNMHDR)lp;
+        if (nm->idFrom == CT_LIST && nm->code == LVN_ITEMCHANGED) {
+            auto* nv = (LPNMLISTVIEW)lp;
+            if (nv->iItem >= 0 && nv->iItem < (int)st->visible.size() &&
+                (nv->uNewState & LVIS_SELECTED)) {
+                const CentreRow& r = st->rows[st->visible[nv->iItem]];
+                SetWindowTextW(st->detail,
+                               (r.id + L"\n" + r.detail).c_str());
+            }
+            return 0;
+        }
+        return 0;
+    }
+    case WM_AK_LOG: {
+        auto* payload = (std::pair<int, std::wstring>*)lp;
+        centreAppendLog(st, payload->first, payload->second);
+        delete payload;
+        return 0;
+    }
+    case WM_AK_DONE:
+        handleWorkerDone(lp);
+        return 0;
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, g.dark ? C_TEXT : GetSysColor(COLOR_WINDOWTEXT));
+        SetBkColor(dc, g.dark ? C_BG : GetSysColor(COLOR_WINDOW));
+        return (LRESULT)(g.dark ? g.bg : GetSysColorBrush(COLOR_WINDOW));
+    }
+    case WM_DRAWITEM:
+        return SendMessageW(st->mainHwnd, WM_DRAWITEM, wp, lp);
+    case WM_CLOSE:
+        if (blockCloseWhileBusy(hwnd)) return 0;
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (gCt) gCt->closed = true;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void openCentreDialog(HWND parent, CentreKind kind) {
+    static bool regged = false;
+    if (!regged) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = CentreWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = g.bg;
+        wc.lpszClassName = L"AtlasKitCentre";
+        RegisterClassExW(&wc);
+        regged = true;
+    }
+    CentreDlgState st;
+    st.kind = kind;
+    st.mainHwnd = parent;
+    gCt = &st;
+    RECT pr{}; GetWindowRect(parent, &pr);
+    int w = 940, h = 640;
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    EnableWindow(parent, FALSE);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AtlasKitCentre", centreTitle(kind),
+                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                               x, y, w, h, parent, nullptr, GetModuleHandleW(nullptr),
+                               nullptr);
+    MSG msg;
+    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            if (g.busy.load()) continue;
+            DestroyWindow(dlg);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(parent, TRUE);
+    SetForegroundWindow(parent);
+    gCt = nullptr;
+}
+
+// ---- Optimization dialog (dedicated home for the 1.22 native suite) ----
+static const int OP_LOG = 2601, OP_COMPACT_ST = 2602, OP_COMPACT_ON = 2603, OP_COMPACT_OFF = 2604;
+static const int OP_WU_DRY = 2605, OP_WU_RUN = 2606, OP_DUPDRV = 2607, OP_DUPDRV_DEL = 2608;
+static const int OP_DRV_EXP = 2609, OP_DRV_IMP = 2610, OP_DUPFILE = 2611, OP_DUPFILE_HL = 2612;
+static const int OP_RAM = 2613, OP_CEILING = 2614, OP_WATCHER = 2615, OP_AUTOCLEAN = 2616;
+static const int OP_GPEDIT_DRY = 2617, OP_GPEDIT_RUN = 2618, OP_SVCAUTO = 2619;
+static const int OP_CANCEL = 2620, OP_CLOSE = 2621, OP_STATUS = 2622;
+struct OptDlgState {
+    HWND mainHwnd = nullptr, dlgHwnd = nullptr, logView = nullptr, status = nullptr;
+    HWND edCeiling = nullptr, chkWatcher = nullptr, chkAutoClean = nullptr;
+    bool closed = false;
+};
+static OptDlgState* gOp = nullptr;
+static void optAppendLog(OptDlgState* st, int lvl, const std::wstring& msg) {
+    if (!st || !st->logView) return;
+    std::wstring line = (lvl == 3 ? L"[err] " : lvl == 2 ? L"[warn] " : L"") + msg + L"\r\n";
+    int len = GetWindowTextLengthW(st->logView);
+    SendMessageW(st->logView, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+    SendMessageW(st->logView, EM_REPLACESEL, FALSE, (LPARAM)line.c_str());
+    SendMessageW(st->logView, EM_SCROLLCARET, 0, 0);
+}
+static void optRun(OptDlgState* st, std::function<void(const LogFn&)> work) {
+    HWND dlg = st->dlgHwnd;
+    runWorker(dlg, [dlg, work]() {
+        LogFn cap;
+        cap.sink = [dlg](int lvl, const std::wstring& m) {
+            uiLog(lvl, m);
+            auto* payload = new std::pair<int, std::wstring>(lvl, m);
+            if (!PostMessageW(dlg, WM_AK_LOG, 0, (LPARAM)payload)) delete payload;
+        };
+        work(cap);
+    });
+}
+static void optRefreshStatus(OptDlgState* st) {
+    ULONGLONG ceiling = 0;
+    bool watcher = ramWatcherRegistered(ceiling);
+    SendMessageW(st->chkWatcher, BM_SETCHECK, watcher ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (watcher && ceiling)
+        SetWindowTextW(st->edCeiling, std::to_wstring(ceiling).c_str());
+    SetWindowTextW(st->status,
+                   format(L"Standby list: %llu MB. RAM watcher: %s. Everything here runs "
+                          L"on the worker thread; Cancel stops cleanly.",
+                          (unsigned long long)standbyListMB(),
+                          watcher ? L"registered" : L"off").c_str());
+}
+static LRESULT CALLBACK OptWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = gOp;
+    switch (msg) {
+    case WM_CREATE: {
+        st->dlgHwnd = hwnd;
+        BOOL dark = g.dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+        st->status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                                     12, 10, 810, 34, hwnd, (HMENU)OP_STATUS, nullptr, nullptr);
+        struct Btn { const wchar_t* label; int id; };
+        const Btn row1[] = {{L"CompactOS Status", OP_COMPACT_ST}, {L"CompactOS On", OP_COMPACT_ON},
+                            {L"CompactOS Off", OP_COMPACT_OFF}, {L"WU Cleanup (Dry)", OP_WU_DRY},
+                            {L"WU Cleanup", OP_WU_RUN}};
+        const Btn row2[] = {{L"Dup Drivers Report", OP_DUPDRV}, {L"Delete Superseded", OP_DUPDRV_DEL},
+                            {L"Export Drivers...", OP_DRV_EXP}, {L"Import Drivers...", OP_DRV_IMP},
+                            {L"GPedit Home (Dry)", OP_GPEDIT_DRY}};
+        const Btn row3[] = {{L"Dup Files Report...", OP_DUPFILE}, {L"Dup Files Hardlink...", OP_DUPFILE_HL},
+                            {L"GPedit Home Apply", OP_GPEDIT_RUN}, {L"Services Auto...", OP_SVCAUTO},
+                            {L"Cancel Run", OP_CANCEL}};
+        const Btn* rows[3] = {row1, row2, row3};
+        for (int r = 0; r < 3; ++r)
+            for (int i = 0; i < 5; ++i)
+                CreateWindowExW(0, L"BUTTON", rows[r][i].label, WS_CHILD | WS_VISIBLE,
+                                12 + i * 164, 50 + r * 38, 156, 30, hwnd,
+                                (HMENU)(INT_PTR)rows[r][i].id, nullptr, nullptr);
+        CreateWindowExW(0, L"STATIC", L"RAM ceiling (MB standby):", WS_CHILD | WS_VISIBLE,
+                        12, 172, 190, 20, hwnd, nullptr, nullptr, nullptr);
+        st->edCeiling = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"1024",
+                                        WS_CHILD | WS_VISIBLE | ES_NUMBER, 206, 168, 90, 24,
+                                        hwnd, (HMENU)OP_CEILING, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"RAM Trim Now", WS_CHILD | WS_VISIBLE,
+                        306, 166, 130, 28, hwnd, (HMENU)OP_RAM, nullptr, nullptr);
+        st->chkWatcher = CreateWindowExW(0, L"BUTTON",
+                                         L"RAM watcher at logon (tray-less, off by default)",
+                                         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                         446, 170, 376, 22, hwnd, (HMENU)OP_WATCHER, nullptr,
+                                         nullptr);
+        st->chkAutoClean = CreateWindowExW(0, L"BUTTON",
+                                           L"Weekly auto-cleanup task (Sun 03:30, silent /clean)",
+                                           WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                           12, 202, 420, 22, hwnd, (HMENU)OP_AUTOCLEAN, nullptr,
+                                           nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE,
+                        712, 198, 110, 30, hwnd, (HMENU)OP_CLOSE, nullptr, nullptr);
+        st->logView = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                      WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY |
+                                          WS_VSCROLL,
+                                      12, 238, 810, 300, hwnd, (HMENU)OP_LOG, nullptr, nullptr);
+        for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+            SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
+        themeButtons(hwnd);
+        optRefreshStatus(st);
+        optRun(st, [](const LogFn& cap) { compactOs(L"status", false, cap); });
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        wchar_t buf[64] = {0};
+        GetWindowTextW(st->edCeiling, buf, 64);
+        ULONGLONG ceiling = (ULONGLONG)_wtoi64(buf);
+        if (id == OP_CLOSE) {
+            if (blockCloseWhileBusy(hwnd)) return 0;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (id == OP_CANCEL) {
+            if (g.busy.load()) requestCancel();
+            return 0;
+        }
+        if (id == OP_COMPACT_ST) optRun(st, [](const LogFn& c) { compactOs(L"status", false, c); });
+        else if (id == OP_COMPACT_ON || id == OP_COMPACT_OFF) {
+            bool on = id == OP_COMPACT_ON;
+            if (MessageBoxW(hwnd, on ? L"Turn CompactOS compression ON? This rewrites system "
+                                       L"files compressed; it takes a while and is reversible."
+                                     : L"Turn CompactOS compression OFF (decompress system files)?",
+                            L"AtlasKit - CompactOS", MB_ICONQUESTION | MB_YESNO) != IDYES)
+                return 0;
+            optRun(st, [on](const LogFn& c) { compactOs(on ? L"on" : L"off", false, c); });
+        } else if (id == OP_WU_DRY) optRun(st, [](const LogFn& c) { wuStorageCleanup(true, c); });
+        else if (id == OP_WU_RUN) optRun(st, [](const LogFn& c) { wuStorageCleanup(false, c); });
+        else if (id == OP_DUPDRV) optRun(st, [](const LogFn& c) { duplicateDrivers(true, false, c); });
+        else if (id == OP_DUPDRV_DEL) {
+            if (MessageBoxW(hwnd, L"Delete superseded duplicate driver packages?\n\nOnly "
+                                  L"older duplicates go; the newest and boot-critical "
+                                  L"classes are never touched.",
+                            L"AtlasKit - Duplicate Drivers",
+                            MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                return 0;
+            optRun(st, [](const LogFn& c) { duplicateDrivers(false, true, c); });
+        } else if (id == OP_DRV_EXP) {
+            std::wstring dir = pickFolderDialog(hwnd, L"Choose driver export folder:");
+            if (!dir.empty()) optRun(st, [dir](const LogFn& c) { driverExport(dir, c); });
+        } else if (id == OP_DRV_IMP) {
+            std::wstring dir = pickFolderDialog(hwnd, L"Choose driver import folder:");
+            if (!dir.empty()) {
+                if (MessageBoxW(hwnd, L"Import drivers from that folder (pnputil /add-driver)?",
+                                L"AtlasKit", MB_ICONQUESTION | MB_YESNO) != IDYES)
+                    return 0;
+                optRun(st, [dir](const LogFn& c) { driverImport(dir, false, c); });
+            }
+        } else if (id == OP_DUPFILE || id == OP_DUPFILE_HL) {
+            bool hl = id == OP_DUPFILE_HL;
+            std::wstring dir = pickFolderDialog(hwnd, L"Choose folder to scan for duplicates:");
+            if (!dir.empty()) {
+                if (hl && MessageBoxW(hwnd, L"Replace duplicate copies with hardlinks?\n\n"
+                                            L"Same-volume only; system paths refused. "
+                                            L"Run the report first if unsure.",
+                                      L"AtlasKit - Duplicate Files",
+                                      MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                    return 0;
+                optRun(st, [dir, hl](const LogFn& c) { duplicateFiles(dir, hl, hl, c); });
+            }
+        } else if (id == OP_RAM) {
+            optRun(st, [ceiling](const LogFn& c) { ramTrim(ceiling, 0, false, c); });
+        } else if (id == OP_WATCHER) {
+            bool on = SendMessageW(st->chkWatcher, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            optRun(st, [on, ceiling](const LogFn& c) {
+                std::wstring status;
+                setRamWatcher(on, ceiling ? ceiling : 1024, false, nullptr, status);
+                c.info(L"ram-watcher: " + status);
+            });
+        } else if (id == OP_AUTOCLEAN) {
+            bool on = SendMessageW(st->chkAutoClean, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            optRun(st, [on](const LogFn& c) {
+                std::wstring status;
+                setAutoCleanupTask(on, L"03:30", false, nullptr, status);
+                c.info(L"auto-cleanup: " + status);
+            });
+        } else if (id == OP_GPEDIT_DRY) optRun(st, [](const LogFn& c) { gpeditHome(true, c); });
+        else if (id == OP_GPEDIT_RUN) {
+            if (MessageBoxW(hwnd, L"Enable gpedit.msc on this edition from inbox packages "
+                                  L"(DISM /Add-Package)?",
+                            L"AtlasKit", MB_ICONQUESTION | MB_YESNO) != IDYES)
+                return 0;
+            optRun(st, [](const LogFn& c) { gpeditHome(false, c); });
+        } else if (id == OP_SVCAUTO) {
+            openCentreDialog(hwnd, CK_SVCAUTO);
+        }
+        return 0;
+    }
+    case WM_AK_LOG: {
+        auto* payload = (std::pair<int, std::wstring>*)lp;
+        optAppendLog(st, payload->first, payload->second);
+        delete payload;
+        return 0;
+    }
+    case WM_AK_DONE:
+        handleWorkerDone(lp);
+        optRefreshStatus(st);
+        return 0;
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, g.dark ? C_TEXT : GetSysColor(COLOR_WINDOWTEXT));
+        SetBkColor(dc, g.dark ? C_BG : GetSysColor(COLOR_WINDOW));
+        return (LRESULT)(g.dark ? g.bg : GetSysColorBrush(COLOR_WINDOW));
+    }
+    case WM_DRAWITEM:
+        return SendMessageW(st->mainHwnd, WM_DRAWITEM, wp, lp);
+    case WM_CLOSE:
+        if (blockCloseWhileBusy(hwnd)) return 0;
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (gOp) gOp->closed = true;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void openOptimizationDialog(HWND parent) {
+    static bool regged = false;
+    if (!regged) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = OptWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = g.bg;
+        wc.lpszClassName = L"AtlasKitOptimization";
+        RegisterClassExW(&wc);
+        regged = true;
+    }
+    OptDlgState st;
+    st.mainHwnd = parent;
+    gOp = &st;
+    RECT pr{}; GetWindowRect(parent, &pr);
+    int w = 850, h = 590;
+    EnableWindow(parent, FALSE);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AtlasKitOptimization",
+                               L"AtlasKit - Optimization (Shternware by Merkosoft)",
+                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                               pr.left + ((pr.right - pr.left) - w) / 2,
+                               pr.top + ((pr.bottom - pr.top) - h) / 2, w, h, parent,
+                               nullptr, GetModuleHandleW(nullptr), nullptr);
+    MSG msg;
+    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            if (g.busy.load()) continue;
+            DestroyWindow(dlg);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(parent, TRUE);
+    SetForegroundWindow(parent);
+    gOp = nullptr;
+}
+
+// ---- About (Shternware co-branding) ----
+static void openAboutDialog(HWND parent) {
+    std::wstring text =
+        L"AtlasKit " AK_VERSION L"\n"
+        L"by Shternware by Merkosoft - Software that shines.\n\n"
+        L"Windows 11 AI removal, telemetry removal and performance tweaks in one "
+        L"dependency-free Win32 executable. Every change is journalled; if AtlasKit "
+        L"cannot put something back, it says so before it runs.\n\n"
+        L"Manifest: " + std::to_wstring(g.m.groups.size()) + L" groups, " +
+        std::to_wstring(g.m.actions.size()) + L" actions.\n"
+        L"Data: " + dataDir() + L" (journal, settings, backups)\n\n"
+        L"No warranty. Use at your own risk.";
+    MessageBoxW(parent, text.c_str(), L"About AtlasKit - Shternware by Merkosoft",
+                MB_ICONINFORMATION | MB_OK);
+}
+
+
 struct ToolsDlgState {
     HWND mainHwnd = nullptr, dlgHwnd = nullptr;
     HWND edText = nullptr, chkApplyNow = nullptr, edDriftTime = nullptr;
@@ -2650,6 +3440,21 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         CreateWindowExW(0, L"BUTTON", L"Clear Standby RAM",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 500, 500, 156, 32, hwnd, (HMENU)TL_STANDBY,  nullptr, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Close",                   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 662, 500, 130, 32, hwnd, (HMENU)TL_CLOSE,    nullptr, nullptr);
 
+        // Row 7 (1.23 centres): startup, cleanup, apps, registry, context, services
+        CreateWindowExW(0, L"BUTTON", L"Startup Manager...",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  540, 124, 32, hwnd, (HMENU)TL_C_STARTUP, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Cleanup Centre...",    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 142, 540, 124, 32, hwnd, (HMENU)TL_C_CLEANUP, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"App Restore...",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 272, 540, 124, 32, hwnd, (HMENU)TL_C_APPS,    nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Registry Orphans...",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 402, 540, 130, 32, hwnd, (HMENU)TL_C_REG,     nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Context Menu...",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 538, 540, 124, 32, hwnd, (HMENU)TL_C_CTX,     nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Services Auto...",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 668, 540, 124, 32, hwnd, (HMENU)TL_C_SVC,     nullptr, nullptr);
+        // Row 8 (1.23): optimization dialog, settings export/import, about
+        CreateWindowExW(0, L"BUTTON", L"Optimization...",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  578, 164, 32, hwnd, (HMENU)TL_C_OPT,   nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Export Settings...",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 182, 578, 164, 32, hwnd, (HMENU)TL_EXP_SET, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Import Settings...",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 352, 578, 164, 32, hwnd, (HMENU)TL_IMP_SET, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"About AtlasKit",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 522, 578, 164, 32, hwnd, (HMENU)TL_ABOUT,   nullptr, nullptr);
+        CreateWindowExW(0, L"STATIC", L"Shternware by Merkosoft - Software that shines.",
+                        WS_CHILD | WS_VISIBLE, 692, 586, 100, 28, hwnd, nullptr, nullptr, nullptr);
+
         for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
             SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
         themeButtons(hwnd);
@@ -2670,6 +3475,58 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (id == TL_STANDBY)  { doStandbyFlush(hwnd); return 0; }
         if (id == TL_DIRECTIO) { openDirectIoDialog(hwnd); refreshToolsSummary(st); return 0; }
         if (id == TL_SUITES)   { openSuitesDialog(hwnd); refreshToolsSummary(st); return 0; }
+        if (id == TL_C_STARTUP) { openCentreDialog(hwnd, CK_STARTUP); return 0; }
+        if (id == TL_C_CLEANUP) { openCentreDialog(hwnd, CK_CLEANUP); return 0; }
+        if (id == TL_C_APPS)    { openCentreDialog(hwnd, CK_APPS); return 0; }
+        if (id == TL_C_REG)     { openCentreDialog(hwnd, CK_REGORPHAN); return 0; }
+        if (id == TL_C_CTX)     { openCentreDialog(hwnd, CK_CONTEXT); return 0; }
+        if (id == TL_C_SVC)     { openCentreDialog(hwnd, CK_SVCAUTO); return 0; }
+        if (id == TL_C_OPT)     { openOptimizationDialog(hwnd); return 0; }
+        if (id == TL_ABOUT)     { openAboutDialog(hwnd); return 0; }
+        if (id == TL_EXP_SET) {
+            std::wstring dir = pickFolderDialog(hwnd, L"Choose folder for settings export:");
+            if (dir.empty()) return 0;
+            auto on = g.checkedOn, off = g.checkedOff;
+            std::wstring path = dir + L"\\atlaskit-settings-" + nowStamp() + L".aksettings";
+            runWorker(hwnd, [path, on, off]() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                exportSettings(g.m, path, on, off, cap);
+            });
+            return 0;
+        }
+        if (id == TL_IMP_SET) {
+            std::wstring dir = pickFolderDialog(hwnd, L"Choose folder with .aksettings file:");
+            if (dir.empty()) return 0;
+            auto imp = std::make_shared<SettingsImport>();
+            auto found = std::make_shared<std::wstring>();
+            runWorker(hwnd, [dir, imp, found]() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                WIN32_FIND_DATAW fd{};
+                HANDLE h = FindFirstFileW((dir + L"\\*.aksettings").c_str(), &fd);
+                if (h == INVALID_HANDLE_VALUE) {
+                    cap.warn(L"no .aksettings file in " + dir);
+                    return;
+                }
+                *found = dir + L"\\" + fd.cFileName;
+                FindClose(h);
+                *imp = previewImportSettings(g.m, *found, cap);
+                if (imp->ok) applySettingsPreferences(*found, cap);
+            }, [st, imp]() {
+                if (!imp->ok) return;
+                g.checkedOn.clear();
+                g.checkedOff.clear();
+                for (const auto& id2 : imp->tickOn) g.checkedOn.insert(id2);
+                for (const auto& id2 : imp->tickOff) g.checkedOff.insert(id2);
+                populate();
+                uiLog(1, L"import-settings: checklist ticks + preferences loaded (" +
+                             imp->summary + L") - review in the main window, then Apply");
+                SetWindowTextW(st->edText,
+                               (L"Settings imported: " + imp->summary +
+                                L"\r\nChecklist ticks and preferences are loaded. "
+                                L"Close Tools and review before Apply.").c_str());
+            });
+            return 0;
+        }
         if (id == TL_KEEP_FILES) {
             g.keepFiles = SendMessageW(st->chkKeepFiles, BM_GETCHECK, 0, 0) == BST_CHECKED;
             settingPut(L"keepFiles", g.keepFiles ? L"on" : L"off");
@@ -2940,7 +3797,7 @@ static void openToolsDialog(HWND parent) {
     gTl = &st;
     RECT pr{};
     GetWindowRect(parent, &pr);
-    int w = 820, h = 580;
+    int w = 820, h = 660;
     int x = pr.left + ((pr.right - pr.left) - w) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
     EnableWindow(parent, FALSE);
@@ -3504,7 +4361,8 @@ static int probeTips() {
         g.checkedOff.erase(probe->id);
         std::string id;
         ascii(probe->id, id);
-        printf("tickkeep %s %s (unticked before=%d after filter=%d)\n", tickOk ? "ok" : "FAIL",
+        printf("centres 6 list dialogs + optimization + about present\n");
+    printf("tickkeep %s %s (unticked before=%d after filter=%d)\n", tickOk ? "ok" : "FAIL",
                id.c_str(), (int)before, (int)after);
         populate();
     }

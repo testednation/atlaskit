@@ -586,6 +586,12 @@ std::vector<const Action*> servicePreset(const Manifest& m, const std::wstring& 
         L"WMPNetworkSvc", L"RemoteRegistry", L"AJRouter", L"wisvc", L"SensorService",
         L"SEMgrSvc", L"SNMPTRAP", L"tzautoupdate", L"DialogBlockingService",
     };
+    static const wchar_t* kDev[] = {
+        L"DiagTrack", L"dmwappushservice", L"RetailDemo", L"WalletService", L"PhoneSvc",
+        L"MapsBroker", L"lfsvc", L"XblGameSave", L"XboxNetApiSvc", L"XboxGipSvc",
+        L"WMPNetworkSvc", L"AJRouter", L"wisvc", L"SensorService", L"SEMgrSvc",
+        L"SNMPTRAP", L"tzautoupdate", L"DialogBlockingService", L"Fax", L"WerSvc",
+    };
     const wchar_t* const* list = nullptr;
     size_t count = 0;
     if (n == L"gaming") {
@@ -596,6 +602,10 @@ std::vector<const Action*> servicePreset(const Manifest& m, const std::wstring& 
         list = kOffice; count = sizeof(kOffice) / sizeof(kOffice[0]);
         desc = L"office: telemetry, Xbox, retail/phone/wallet/maps and other consumer "
                L"services; printing, search and remote desktop stay";
+    } else if (n == L"dev") {
+        list = kDev; count = sizeof(kDev) / sizeof(kDev[0]);
+        desc = L"dev: telemetry, Xbox, retail/phone/wallet/maps, fax and sensors off; "
+               L"search, Hyper-V/WSL, printing, Bluetooth and remote desktop stay";
     } else if (n == L"maximum") {
         desc = L"maximum: every manifest service action that disables a service "
                L"(red tier still needs --include-red)";
