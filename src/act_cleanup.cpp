@@ -322,7 +322,12 @@ bool removeDisabledServices(Journal& j, const CleanupOptions& opt, CleanupStats&
         if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState != SERVICE_STOPPED)
             ControlService(svc, SERVICE_CONTROL_STOP, &ss);
 
+        runLogStepStart(L"cleanup." + d.name, L"Delete disabled service",
+                        d.name + L" binary=" + d.imageFile);
+        ULONGLONG delStart = GetTickCount64();
         if (!DeleteService(svc)) {
+            runLogStepDone(L"cleanup." + d.name, false,
+                           GetTickCount64() - delStart, L"DeleteService failed");
             log.err(format(L"cleanup: DeleteService(%s) failed: %s", d.name.c_str(),
                            strerr(GetLastError()).c_str()));
             CloseServiceHandle(svc);
@@ -333,6 +338,8 @@ bool removeDisabledServices(Journal& j, const CleanupOptions& opt, CleanupStats&
         // journal: name, old start, binary, display name — enough to re-create it
         j.add({L"svcdel", d.name, startNameOf(start), imagePath, display});
         ++stats.deleted;
+        runLogStepDone(L"cleanup." + d.name, true, GetTickCount64() - delStart,
+                       L"service record deleted");
         log.info(format(L"cleanup: removed service %s", d.name.c_str()));
 
         if (opt.files == CLEANUP_SERVICES_ONLY) continue;

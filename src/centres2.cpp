@@ -458,9 +458,14 @@ int offlineApply(const Manifest& m, const std::vector<const Action*>& sel,
 
     std::vector<std::wstring> dismLines;
     int applied = 0, failed = 0;
+    int offlineSeq = 0;
     for (const auto& p : plan) {
         if (cancelRequested()) { log.warn(L"offline: cancelled between actions"); break; }
         const Action* a = p.a;
+        runLogStepStart(a->id, L"offline: " + a->title,
+                        p.how + L" image=" + info.root);
+        ULONGLONG offlineStart = GetTickCount64();
+        ++offlineSeq;
         std::wstring why, status;
         bool ok = false;
         switch (a->kind) {
@@ -566,6 +571,7 @@ int offlineApply(const Manifest& m, const std::vector<const Action*>& sel,
         }
         default: status = L"no offline equivalent"; break;
         }
+        runLogStepDone(a->id, ok, GetTickCount64() - offlineStart, status);
         if (ok) ++applied; else { ++failed; log.warn(L"  fail " + a->id + L": " + status); }
         yieldBetweenActions();
     }
@@ -696,7 +702,13 @@ int applyAllUsers(const Manifest& m, const std::vector<const Action*>& sel, bool
             continue;
         }
         int ok = 0, fail = 0;
+        runLogStepStart(L"all-users." + u.name, L"Apply HKCU actions to user hive",
+                        u.ntuserPath);
+        ULONGLONG userStart = GetTickCount64();
         for (const Action* a : hkcu) {
+            runLogStepStart(a->id, L"all-users " + u.name + L": " + a->title,
+                            u.name + L" " + a->regPath);
+            ULONGLONG actStart = GetTickCount64();
             if (cancelRequested()) break;
             size_t bs = a->regPath.find(L'\\');
             std::wstring sub = bs == std::wstring::npos ? L"" : a->regPath.substr(bs + 1);
@@ -711,11 +723,16 @@ int applyAllUsers(const Manifest& m, const std::vector<const Action*>& sel, bool
             } else {
                 good = regWrite(target, a->regValue, a->regType, a->regData, j, status);
             }
+            runLogStepDone(a->id, good, GetTickCount64() - actStart,
+                           u.name + L" " + status);
             if (good) ++ok;
             else { ++fail; log.warn(L"  " + u.name + L" " + a->id + L": " + status); }
             yieldBetweenActions();
         }
         hive.unload();
+        runLogStepDone(L"all-users." + u.name, fail == 0,
+                       GetTickCount64() - userStart,
+                       format(L"applied=%d failed=%d", ok, fail));
         log.info(format(L"all-users: %s applied=%d failed=%d", u.name.c_str(), ok, fail));
         totalOk += ok; totalFail += fail;
     }

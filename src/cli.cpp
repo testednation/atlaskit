@@ -8,6 +8,7 @@
 #include "adv_features.h"
 #include "telemetry_etw.h"
 #include "runner.h"
+#include "deferred.h"
 #include "optimize.h"
 #include "centres.h"
 #include "centres2.h"
@@ -151,6 +152,88 @@ int selftest(const LogFn& log) {
     return refused ? 0 : 6;
 }
 
+
+// 1.24.1 hidden self-test: proves the write-ahead log writer, incomplete-run
+// inspection and deferred-plan classification against a temp folder WITHOUT
+// applying any system change and without admin rights (Wine-provable). It
+// never touches the registry, services or drivers.
+int selftestLog(const Manifest& m, const LogFn& log) {
+    std::wstring dir = exeDir() + L"\\selftest-log-" + nowStamp();
+    ensureDir(dir);
+    RunLogOptions prev = runLogOptions();
+    RunLogOptions lo; lo.logFile = 1; lo.explicitPath = dir + L"\\";
+    lo.context = L"selftest-log"; setRunLogOptions(lo);
+    Action a; a.id = L"selftest.logprobe"; a.title = L"Log probe";
+    a.kind = K_REG; a.regPath = L"HKCU\\Software\\AtlasKit\\SelfTest";
+    a.regValue = L"Probe"; a.regType = L"dword"; a.regData = L"1";
+    a.tier = TIER_GREEN; a.boot = BOOT_SAFE;
+    Action b; b.id = L"selftest.filterprobe"; b.title = L"Filter probe";
+    b.kind = K_SVC; b.svcName = L"WdFilter"; b.svcStart = L"disabled";
+    b.tier = TIER_RED; b.boot = BOOT_RISKY;
+    std::vector<const Action*> sel = {&a, &b};
+    std::wstring logPath;
+    {
+        VerboseRun vr;
+        vr.beginEx(false, 2, log, dir, L"selftest-log", dir + L"\\journal.tsv", sel, true);
+        logPath = vr.teePath();
+        vr.actionStart(a, 1); vr.actionDone(a, true, 3, L"probe");
+        vr.actionStart(b, 2); vr.actionDone(b, true, 4, L"probe");
+        vr.summary(2, 0, 0, false);
+    }
+    setRunLogOptions(prev);
+    auto slurp = [](const std::wstring& path) {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return std::string();
+        LARGE_INTEGER sz{}; GetFileSizeEx(h, &sz);
+        std::string buf((size_t)sz.QuadPart, '\0'); DWORD got = 0;
+        ReadFile(h, buf.empty() ? nullptr : &buf[0], (DWORD)buf.size(), &got, nullptr);
+        CloseHandle(h); buf.resize(got); return buf;
+    };
+    std::string body = slurp(logPath);
+    bool hasStart = body.find("START 1/2 id=selftest.logprobe") != std::string::npos;
+    bool hasDone = body.find("DONE 2/2 id=selftest.filterprobe") != std::string::npos;
+    bool hasClean = body.find("CLEAN EXIT") != std::string::npos;
+    log.info(format(L"selftest-log: log=%s START=%s DONE=%s CLEAN EXIT=%s",
+                    logPath.c_str(), hasStart ? L"ok" : L"FAIL",
+                    hasDone ? L"ok" : L"FAIL", hasClean ? L"ok" : L"FAIL"));
+    if (!hasStart || !hasDone || !hasClean) return 3;
+    // Truncated copy (footer + last DONE removed = BSOD mid-action shape).
+    std::string trunc = body;
+    size_t cut = trunc.find("DONE 2/2");
+    if (cut != std::string::npos) {
+        size_t ls = trunc.rfind('\n', cut);
+        trunc.resize(ls == std::string::npos ? cut : ls + 1);
+    }
+    std::wstring truncPath = dir + L"\\atlaskit-truncated.log";
+    HANDLE h = CreateFileW(truncPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 4;
+    DWORD wrote = 0; WriteFile(h, trunc.data(), (DWORD)trunc.size(), &wrote, nullptr);
+    FlushFileBuffers(h); CloseHandle(h);
+    LastRunInfo info = inspectLastRun(truncPath);
+    bool named = info.found && !info.clean &&
+                 info.lastActionId == L"selftest.filterprobe";
+    log.info(format(L"selftest-log: truncated log incomplete=%s last action=%s (%s)",
+                    named ? L"ok" : L"FAIL", info.lastActionId.c_str(),
+                    info.lastTarget.c_str()));
+    if (!named) return 5;
+    // Deferred classification over the whole manifest (plan only, no staging).
+    std::vector<const Action*> all;
+    for (const auto& x : m.actions) if (x.usable()) all.push_back(&x);
+    int risky = 0;
+    for (const Action* x : all) if (bsodRiskyAction(*x)) ++risky;
+    log.info(format(L"selftest-log: manifest audit bsod-risky=%d deferred=%d "
+                    L"cannot-defer=%d of %d usable actions",
+                    risky, deferredCount(all), cannotDeferCount(all),
+                    (int)all.size()));
+    std::wstring plan = deferredPlanText(sel);
+    log.info(L"selftest-log: deferred plan for probe selection:\n" +
+             (plan.empty() ? std::wstring(L"(empty)") : plan));
+    log.info(L"selftest-log: OK (no system change was applied)");
+    return 0;
+}
+
 void printReport(const Manifest& m, const LogFn& log) {
     int green = 0, amber = 0, red = 0, never = 0, dropped = 0;
     for (const auto& a : m.actions) {
@@ -173,8 +256,27 @@ void printReport(const Manifest& m, const LogFn& log) {
 }
 
 // Shared tail of --apply / --apply-all: journal, restore point, loop, summary.
-int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool wantPoint,
+int runApply(const std::vector<const Action*>& selIn, bool dry, bool expert, bool wantPoint,
              bool wantTi, bool assumeYes, bool verbose, Engine& e, const LogFn& log) {
+    // 1.24.1 BSOD audit: driver/filter/boot-class actions run LAST, behind a
+    // flushed checkpoint, so everything else is journalled + logged first.
+    std::vector<const Action*> sel = selIn;
+    int riskyCount = orderRiskyLast(sel);
+    if (riskyCount > 0) {
+        log.warn(format(L"BSOD-risk audit: %d action(s) are driver/filter/boot-class "
+                        L"(0x7E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED class) - they run "
+                        L"LAST, after a flushed log checkpoint:", riskyCount));
+        int shown = 0;
+        for (const Action* a : sel) {
+            std::wstring why;
+            if (!bsodRiskyAction(*a, &why)) continue;
+            if (++shown <= 12)
+                log.warn(format(L"  risky %-34s %s", a->id.c_str(), why.c_str()));
+        }
+        if (riskyCount > 12) log.warn(format(L"  ...and %d more", riskyCount - 12));
+        log.warn(L"  A restore point is strongly recommended before this batch; "
+                 L"the write-ahead log names each one before it runs.");
+    }
     int okCount = 0, failCount = 0, skipCount = 0, notUndoableDone = 0;
     // Say out loud what the red ones do, and make the unrecoverable ones a separate decision.
     for (const Action* a : sel) {
@@ -219,6 +321,18 @@ int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool 
             if (!isUndoable(*a)) ++plain;
         }
         log.info(format(L"dry-run: %d previewed, %d skipped", (int)sel.size() - skipCount, skipCount));
+        {
+            std::wstring plan = deferredPlanText(sel);
+            if (!plan.empty()) log.info(plan);
+            int cannot = cannotDeferCount(sel);
+            if (cannot > 0)
+                log.warn(format(L"%d action(s) CANNOT be deferred to reboot "
+                                L"(live driver/memory commands) - they need "
+                                L"explicit --yes confirmation and run live", cannot));
+        }
+        if (runLogWanted(riskyCount > 0))
+            log.info(L"log file (real run): " + plannedRunLogPath() +
+                     L" - write-ahead START/DONE per action, flushed; --no-log turns it off");
         if (plain)
             log.warn(format(L"%d of those cannot be undone (command/removal only) - see the '! NOT undoable' lines", plain));
         return 0;
@@ -239,8 +353,34 @@ int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool 
     }
     log.info(L"journal: " + jpath);
 
+    int total = 0;
+    for (const Action* a : sel) {
+        bool skipId = false;
+        for (const auto& s : runLogOptions().skipIds)
+            if (lower(s) == lower(a->id)) skipId = true;
+        if (!skipId && a->boot != BOOT_NEVER && !(a->tier == TIER_RED && !expert) &&
+            !(needsYesGate(*a) && !assumeYes))
+            ++total;
+    }
+    bool anyRed = false;
+    for (const Action* a : sel) if (a->tier == TIER_RED) anyRed = true;
+    // Write-ahead log opens BEFORE the restore point / TI / any action, so
+    // even a crash in those steps leaves a header naming the run.
+    VerboseRun vrun;
+    vrun.beginEx(verbose, total, log, jdir, L"apply", jpath, sel,
+                 riskyCount > 0 || anyRed,
+                 format(L"restorePoint=%s riskyActions=%d",
+                        wantPoint ? L"requested" : L"skipped-by-user", riskyCount));
+    if (!vrun.teePath().empty()) log.info(L"log file: " + vrun.teePath());
+    else log.warn(L"log file: OFF (--no-log) - no crash trail for this run");
+
+    bool rpOk = false;
     if (wantPoint) {
-        e.createRestorePoint(L"AtlasKit: before applying tweaks");
+        vrun.stepStart(L"restore-point", L"Create System Restore point", L"VSS");
+        ULONGLONG rpStart = GetTickCount64();
+        rpOk = e.createRestorePoint(L"AtlasKit: before applying tweaks");
+        vrun.stepDone(L"restore-point", rpOk, GetTickCount64() - rpStart,
+                      rpOk ? L"created" : L"FAILED - System Restore may be off");
         bool hasRisky = false;
         for (const Action* a : sel)
             if (a->boot == BOOT_RISKY || iStartsWith(a->id, L"bcd.")) { hasRisky = true; break; }
@@ -248,9 +388,28 @@ int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool 
             log.info(L"pre-risky safety backup: exporting BCD & key registry subtrees...");
             createSafetyBackup(L"", false, log);
         }
+        if (!rpOk && riskyCount > 0 && !assumeYes) {
+            log.err(L"restore point FAILED and this run contains BSOD-risk "
+                    L"driver/filter/boot actions - refusing to apply them without "
+                    L"a restore point. Fix System Restore, or re-run with --yes "
+                    L"to accept the risk, or --no-restore-point to skip the point "
+                    L"deliberately. Nothing was applied.");
+            vrun.summary(0, 0, (int)sel.size(), false);
+            j.close();
+            dropEmptyJournal(jpath);
+            return 3;
+        }
+        if (!rpOk && riskyCount > 0)
+            log.warn(L"restore point failed but --yes given: proceeding into the "
+                     L"BSOD-risk batch WITHOUT a restore point");
     } else {
         log.warn(L"restore point skipped (--no-restore-point or restorePoint=off) — "
                  L"the journal still records every change");
+        if (riskyCount > 0)
+            log.warn(L"WARNING: BSOD-risk driver/filter/boot actions will run with "
+                     L"NO restore point (your explicit choice). The log file is "
+                     L"the trail if it blue-screens.");
+        vrun.note(L"restore point skipped by user");
     }
 
     // Borrow TrustedInstaller only for the mutation phase: the journal and the restore
@@ -280,21 +439,10 @@ int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool 
     // test harness gets one plain line per 10% instead.
     // The denominator is the work that will actually run, the same rule the GUI bar uses. Using
     // sel.size() meant a pass with skipped actions stopped at 4/8 and never filled.
-    int total = 0;
-    for (const Action* a : sel)
-        if (a->boot != BOOT_NEVER && !(a->tier == TIER_RED && !expert) &&
-            !(needsYesGate(*a) && !assumeYes))
-            ++total;
     int step = 0;
     int lastBand = -1;
     bool cancelled = false;
-    // Live verbose mode (1.22): start/target before each action, result+ms+ETA after,
-    // heartbeat while one action runs long, summary + slowest at the end, teed to a
-    // timestamped file next to the journal. Heartbeats fire even without --verbose.
-    VerboseRun vrun;
-    vrun.begin(verbose, total, log, jdir, L"apply");
-    if (verbose && !vrun.teePath().empty())
-        log.info(L"verbose log file: " + vrun.teePath());
+    bool riskyCheckpointDone = false;
     ULONGLONG runStart = GetTickCount64();
     DWORD cmode = 0;
     const bool barOnConsole = verbose && GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &cmode);
@@ -330,6 +478,17 @@ int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool 
                      L"the journal is valid and --undo reverts this partial run");
             break;
         }
+        {
+            bool skipId = false;
+            for (const auto& s : runLogOptions().skipIds)
+                if (lower(s) == lower(a->id)) skipId = true;
+            if (skipId) {
+                log.warn(format(L"SKIP %-34s --skip-action / resume-skip-last", a->id.c_str()));
+                vrun.note(L"skipped by --skip-action: " + a->id);
+                ++skipCount;
+                continue;
+            }
+        }
         if (a->boot == BOOT_NEVER) { log.warn(format(L"SKIP %-34s boot=never", a->id.c_str())); ++skipCount; continue; }
         if (a->tier == TIER_RED && !expert) { log.warn(format(L"SKIP %-34s tier=red needs --include-red", a->id.c_str())); ++skipCount; continue; }
         if (needsYesGate(*a) && !assumeYes) {
@@ -341,6 +500,12 @@ int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool 
             ++skipCount;
             continue;
         }
+        if (deferClass(*a) == DEFER_CANNOT && !assumeYes) {
+            log.warn(format(L"SKIP %-34s cannot defer to reboot (live driver/"
+                            L"memory command) - needs explicit --yes", a->id.c_str()));
+            ++skipCount;
+            continue;
+        }
         if (a->boot == BOOT_RISKY) {
             std::wstring d;
             if (!e.winReAvailable(d)) {
@@ -349,13 +514,21 @@ int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool 
                 continue;
             }
         }
+        if (!riskyCheckpointDone && bsodRiskyAction(*a)) {
+            riskyCheckpointDone = true;
+            j.flush();
+            vrun.checkpoint(format(
+                L"entering BSOD-risk batch (%d driver/filter/boot action(s), "
+                L"0x7E class) - journal flushed, log flushed, restore point %s",
+                riskyCount, rpOk ? L"created" : L"NOT created"));
+        }
         // Read the link state before the action runs: afterwards the path is gone.
         bool linkTarget = targetIsLink(*a);
         std::wstring st;
         ULONGLONG actionStart = GetTickCount64();
         clearBar();
         vrun.actionStart(*a, step + 1);
-        bool ok = e.apply(*a, j, st);
+        bool ok = applyOrStageDeferred(e, *a, j, jpath, st);
         ULONGLONG took = GetTickCount64() - actionStart;
         if (ok) {
             ++okCount;
@@ -386,6 +559,15 @@ int runApply(const std::vector<const Action*>& sel, bool dry, bool expert, bool 
     }
     if (dropEmptyJournal(jpath))
         log.info(L"nothing was journalled — empty journal removed, 'undo last run' still points at the previous run");
+    {
+        auto pending = deferredEntries();
+        if (!pending.empty())
+            log.warn(format(L"Reboot pending: %d deferred change(s) staged - "
+                            L"reboot to finish them; running drivers/filters "
+                            L"untouched until then (--deferred list, "
+                            L"--deferred cancel to undo staging)",
+                            (int)pending.size()));
+    }
     log.info(format(L"applied=%d failed=%d skipped=%d%s", okCount, failCount, skipCount,
                     cancelled ? L" (CANCELLED - partial run, journal is undoable)" : L""));
     if (notUndoableDone)
@@ -494,7 +676,9 @@ int runCleanup(bool dry, const CleanupOptions& opt, bool wantPoint, bool wantTi,
 
     CleanupStats st;
     VerboseRun vrun;
-    vrun.begin(verbose, (int)items.size(), log, jdir, L"cleanup");
+    vrun.beginEx(verbose, (int)items.size(), log, jdir, L"cleanup", jpath, {},
+                 true, L"service deletion is driver/filter-adjacent (0x7E class)");
+    if (!vrun.teePath().empty()) log.info(L"log file: " + vrun.teePath());
     int lastPercent = -1;
     e.deleteDisabledServices(j, opt, st, [&](int done, int total) {
         if (!verbose || total <= 0) return;
@@ -591,6 +775,21 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
     lowerThreadPriority(); // CLI runs must not saturate the machine either
     bool dry = hasFlag(argc, argv, L"--dry-run");
     bool verbose = hasFlag(argc, argv, L"--verbose");
+    // 1.24.1 write-ahead log file (BSOD trail). --log / --log-file [PATH]
+    // force it on, --no-log forces it off, otherwise auto: saved preference
+    // (default on), always on for red/risky/preset runs.
+    {
+        RunLogOptions lo;
+        if (hasFlag(argc, argv, L"--no-log")) lo.logFile = 0;
+        if (hasFlag(argc, argv, L"--log")) lo.logFile = 1;
+        if (hasFlag(argc, argv, L"--log-file")) {
+            lo.logFile = 1;
+            std::wstring v = flagValue(argc, argv, L"--log-file");
+            if (!v.empty() && v[0] != L'-') lo.explicitPath = v;
+        }
+        lo.skipIds = flagValues(argc, argv, L"--skip-action");
+        setRunLogOptions(lo);
+    }
     // Red-tier actions run only on an explicit opt-in: --include-red (--expert is the old
     // spelling, kept so existing scripts keep working). Without a flag the saved preference
     // from the GUI checkbox decides, which is what makes "Run everything" an opt-in there.
@@ -666,7 +865,7 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--help", L"--history", L"--hold-file", L"--hwscan", L"--include-red", L"--json",
             L"--keep-service-files", L"--list", L"--locktest", L"--no-audit", L"--no-reboot-delete",
             L"--no-restore-point", L"--recommend", L"--report", L"--restore-point", L"--score",
-            L"--selftest", L"--snapshot", L"--soldier", L"--status", L"--ti",
+            L"--selftest", L"--selftest-log", L"--snapshot", L"--soldier", L"--status", L"--ti",
             L"--trustedinstaller", L"--ui-plan", L"--ui-probe", L"--undo", L"--verbose",
             L"--version", L"--winold-fix-acl", L"--winold-restore", L"--winold-scan", L"--yes",
             L"--wu-cleanup", L"--dup-drivers", L"--hardlink-dupes", L"--ram-trim", L"--gpedit-home",
@@ -674,6 +873,7 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--svc-auto", L"--context-menu", L"--ram-watch-loop", L"--clean", L"--kill",
             L"--startup-elevated",
             L"--all-users", L"--offline-detect", L"--check-update", L"--download-update",
+            L"--log", L"--no-log", L"--last-run", L"--resume-skip-last", L"--deferred",
             L"--privacy-dashboard", L"--hosts-audit", L"--i18n-test", L"--keep-newest",
             L"--recursive",
             L"-h", L"-v", L"-y",
@@ -704,6 +904,7 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--firewall", L"--firewall-block", L"--firewall-remove",
             L"--hosts", L"--hosts-remove", L"--disk-analyze", L"--disk-delete",
             L"--disk-report", L"--report-html", L"--download-dir", L"--strip-motw",
+            L"--log-file", L"--skip-action",
         };
         for (int i = 1; i < argc; ++i) {
             std::wstring t = argv[i];
@@ -784,6 +985,25 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"                               with slowest actions, teed to verbose-<stamp>.log next");
         log.info(L"                               to the journal. Ctrl+C cancels cleanly between actions;");
         log.info(L"                               runs are below-normal priority so the PC stays usable");
+        log.info(L"  --log / --no-log             write-ahead log file on/off (default: on,");
+        log.info(L"                               always on for red/risky/preset runs; saved");
+        log.info(L"                               GUI 'Log file' checkbox is the preference)");
+        log.info(L"  --log-file [PATH]            log to PATH (file or folder; default");
+        log.info(L"                               %ProgramData%\\AtlasKit\\journal\\atlaskit-<stamp>.log).");
+        log.info(L"                               A START line is flushed to disk BEFORE each");
+        log.info(L"                               action, DONE/FAIL after; CLEAN EXIT footer");
+        log.info(L"                               on finish. No footer = crash/BSOD trail.");
+        log.info(L"  --last-run [PATH]            report the newest run log: clean exit, or");
+        log.info(L"                               the last action started before a crash/BSOD");
+        log.info(L"                               (exit 3 when incomplete) + minidump guidance");
+        log.info(L"  --resume-skip-last           re-run the incomplete run's selection,");
+        log.info(L"                               skipping the suspected last action");
+        log.info(L"  --skip-action ID             skip one action id (repeatable, comma ok)");
+        log.info(L"  --deferred list|cancel       reboot-staged filter/driver changes:");
+        log.info(L"                               list them, or cancel staging before reboot");
+        log.info(L"                               (filter/driver work is NEVER done live:");
+        log.info(L"                               Start staged, driver file pending-delete,");
+        log.info(L"                               key removed by one-shot task at next boot)");
         log.info(L"  --yes                        also allow unrecoverable red actions (BitLocker,");
         log.info(L"                               boot store / bcd.*) — read the warning first");
         log.info(L"                               without it, red actions are skipped; the GUI checkbox");
@@ -993,6 +1213,7 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
     }
 
     if (hasFlag(argc, argv, L"--selftest")) return selftest(log);
+    if (hasFlag(argc, argv, L"--selftest-log")) return selftestLog(m, log);
 
     // ---- Native ElevateTweaks-style utilities ----
     if (hasFlag(argc, argv, L"--hwscan")) {
@@ -1046,6 +1267,108 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         else log.err(L"extract-profiles: " + st);
         return ok ? 0 : 3;
     }
+    // 1.24.1: centre mutations get the same write-ahead trail. One command
+    // per process, so a static VerboseRun begun here covers the branch that
+    // runs; its destructor writes CLEAN EXIT on normal return, and a BSOD
+    // leaves the header + mirrored screen lines with no footer. Apply-owned
+    // paths (preset/apply/cleanup/undo above and below) open their own log
+    // with the full selection, so they are excluded here.
+    {
+        static VerboseRun centreLog;
+        static bool centreLogBegun = false;
+        static const wchar_t* kMutating[] = {
+            L"--app-restore", L"--store-recovery", L"--startup",
+            L"--cleanup-clean", L"--reg-orphans-clean", L"--context-menu-on",
+            L"--context-menu-off", L"--ram-watcher", L"--auto-cleanup",
+            L"--strip-motw", L"--offline", L"--offline-undo", L"--all-users",
+            L"--undo-all-users", L"--restore-points", L"--restore-max",
+            L"--protection", L"--tasks", L"--firewall-block",
+            L"--firewall-remove", L"--hosts-remove", L"--disk-delete",
+            L"--compactos", L"--wu-cleanup", L"--dup-drivers",
+            L"--driver-import", L"--dup-files", L"--gpedit-home",
+            L"--clean", L"--etw-disable-all", L"--eventlog-disable",
+            L"--telemetry-nuke", L"--directio-apply", L"--directio-recommended",
+            L"--directio-max", L"--directio-restore", L"--winold-fix-acl",
+            L"--winold-extract", L"--winold-restore", L"--cleanup-records",
+            L"--autoruns-disable", L"--autoruns-restore", L"--reapply-drifted",
+            L"--power-tune", L"--power-restore", L"--net-dns", L"--net-tcp",
+        };
+        std::wstring mutating;
+        for (const wchar_t* f : kMutating)
+            if (hasFlag(argc, argv, f)) { mutating = f; break; }
+        bool centreDry = dry || (hasFlag(argc, argv, L"--strip-motw") &&
+                                 !hasFlag(argc, argv, L"--apply")) ||
+                         (hasFlag(argc, argv, L"--offline") &&
+                          !hasFlag(argc, argv, L"--apply"));
+        // Read-only list modes of mutating centres are not mutations.
+        for (const wchar_t* f : {L"--startup", L"--tasks", L"--firewall",
+                                 L"--hosts", L"--restore-points"}) {
+            std::wstring mode = lower(trim(flagValue(argc, argv, f)));
+            if (hasFlag(argc, argv, f) && (mode.empty() || mode == L"list" ||
+                                           mode == L"storage"))
+                mutating.clear();
+        }
+        if (!mutating.empty() && !centreDry && !centreLogBegun) {
+            centreLogBegun = true;
+            RunLogOptions lo = runLogOptions();
+            if (lo.context.empty()) lo.context = mutating;
+            setRunLogOptions(lo);
+            centreLog.beginEx(verbose, 0, log, dataDir() + L"\\journal",
+                              L"centre " + mutating, L"", {}, true,
+                              L"centre mutation; screen lines mirrored below, "
+                              L"journal path logged by the centre");
+            if (!centreLog.teePath().empty())
+                log.info(L"log file: " + centreLog.teePath());
+        }
+    }
+
+
+    verifyDeferredAfterReboot(log);  // report staged work finished by a reboot
+    if (hasFlag(argc, argv, L"--deferred")) {
+        std::wstring mode = lower(trim(flagValue(argc, argv, L"--deferred")));
+        if (mode.empty() || mode[0] == L'-') mode = L"list";
+        return runDeferredCommand(mode, log);
+    }
+    if (hasFlag(argc, argv, L"--last-run")) {
+        std::wstring v = flagValue(argc, argv, L"--last-run");
+        if (!v.empty() && v[0] == L'-') v.clear();
+        LastRunInfo info = inspectLastRun(v);
+        log.info(lastRunReport(info));
+        if (info.found && !info.clean && !info.selection.empty())
+            log.info(L"resume safely: --resume-skip-last re-runs that selection "
+                     L"skipping " + info.lastActionId +
+                     L"; --undo reverts the journal instead");
+        return !info.found ? 2 : info.clean ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--resume-skip-last")) {
+        LastRunInfo info = inspectLastRun();
+        if (!info.found || info.clean || info.selection.empty()) {
+            log.err(L"resume-skip-last: no incomplete run with a recorded "
+                    L"selection (see --last-run)");
+            return 2;
+        }
+        std::vector<const Action*> sel;
+        for (const auto& id : info.selection) {
+            if (lower(id) == lower(info.lastActionId)) continue;
+            for (const auto& a : m.actions)
+                if (a.usable() && lower(a.id) == lower(id)) sel.push_back(&a);
+        }
+        log.warn(format(L"resume-skip-last: re-running %d action(s) from %s, "
+                        L"SKIPPING suspected %s (last started before the crash)",
+                        (int)sel.size(), info.logPath.c_str(),
+                        info.lastActionId.c_str()));
+        RunLogOptions lo = runLogOptions();
+        lo.context = L"resume-skip-last after " + info.logPath +
+                     L" skipping " + info.lastActionId;
+        lo.presetRun = true;
+        setRunLogOptions(lo);
+        bool runDry = dry || !hasFlag(argc, argv, L"--apply");
+        if (runDry)
+            log.info(L"resume-skip-last: dry-run (add --apply --include-red --yes "
+                     L"to run for real)");
+        return runApply(sel, runDry, expert, wantPoint, wantTi, assumeYes,
+                        verbose, e, log);
+    }
     if (hasFlag(argc, argv, L"--preset")) {
         std::wstring pname = trim(flagValue(argc, argv, L"--preset"));
         if (lower(pname) == L"noscan" || lower(pname) == L"motw") {
@@ -1067,6 +1390,12 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
                                  : L"Remove all scanning & logging (Windows + browsers)",
                             (int)sel.size(), (int)held.size()));
             bool runDry = dry || !hasFlag(argc, argv, L"--apply");
+            {
+                RunLogOptions lo = runLogOptions();
+                lo.context = L"preset " + pname;
+                lo.presetRun = true;
+                setRunLogOptions(lo);
+            }
             if (!runDry && !(expert && assumeYes)) {
                 log.err(L"preset contains red-tier actions: add --include-red --yes "
                         L"to apply for real (dry-run is the default)");
@@ -1084,6 +1413,12 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         }
         log.info(format(L"preset '%s': %s (%d action(s))", pname.c_str(), desc.c_str(),
                         (int)sel.size()));
+        {
+            RunLogOptions lo = runLogOptions();
+            lo.context = L"preset " + pname;
+            lo.presetRun = true;
+            setRunLogOptions(lo);
+        }
         bool runDry = dry || !hasFlag(argc, argv, L"--apply");
         return runApply(sel, runDry, expert, wantPoint, wantTi, assumeYes, verbose, e, log);
     }
@@ -2103,8 +2438,18 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             log.err(L"no such journal: " + jp + L"  (nothing was undone)");
             return 2;
         }
+        VerboseRun vrun;
+        vrun.beginEx(verbose, 1, log, dataDir() + L"\\journal", L"undo", jp, {},
+                     true, L"undoing journal " + jp);
+        if (!vrun.teePath().empty()) log.info(L"log file: " + vrun.teePath());
+        vrun.stepStart(L"undo", L"Undo journal", jp);
+        ULONGLONG undoStart = GetTickCount64();
         int restored = 0, failed = 0, irr = 0;
         bool ok = e.undo(jp, restored, failed, irr);
+        vrun.stepDone(L"undo", ok, GetTickCount64() - undoStart,
+                      format(L"restored=%d failed=%d irreversible=%d",
+                             restored, failed, irr));
+        vrun.summary(restored, failed, irr, cancelRequested());
         log.info(format(L"undo %s: restored=%d failed=%d irreversible=%d", ok ? L"ok" : L"incomplete",
                         restored, failed, irr));
         return ok ? 0 : 3;
@@ -2161,6 +2506,14 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
     else if (redFromSettings)
         log.info(L"red opt-in is on in settings — tier=red actions are allowed for this run");
 
+    {
+        RunLogOptions lo = runLogOptions();
+        if (lo.context.empty()) {
+            lo.context = applyAll ? L"apply-all" : L"apply";
+            for (const auto& gsel : groups) lo.context += L" group=" + gsel;
+            setRunLogOptions(lo);
+        }
+    }
     return runApply(sel, dry, expert, wantPoint, wantTi, assumeYes, verbose, e, log);
 }
 

@@ -9,6 +9,7 @@
 #include "adv_features.h"
 #include "telemetry_etw.h"
 #include "runner.h"
+#include "deferred.h"
 #include "optimize.h"
 #include "centres.h"
 #include "centres2.h"
@@ -38,6 +39,7 @@ static const int ID_PREVIEW = 1101, ID_APPLY = 1102, ID_UNDO = 1103, ID_REPORT =
 static const int ID_RUN_ALL = 1105, ID_CLEANUP = 1106, ID_RUN_RED = 1107;
 static const int ID_CHK_FORCE = 1108, ID_CHK_OWNED = 1109, ID_CHK_VERBOSE = 1110;
 static const int ID_CHK_ALLUSERS = 1114;
+static const int ID_CHK_LOGFILE = 1115, ID_LOG_FOLDER = 1116;
 static const int ID_WINOLD = 1111, ID_TOOLS = 1112, ID_STANDBY = 1113;
 static const int ID_STATUS = 1201, ID_CHK_RESTORE = 1202, ID_CHK_RESTORE_DISABLE = 1203;
 static const int ID_CHK_TI = 1204, ID_CHK_RED = 1205, ID_PROGRESS = 1206, ID_CANCEL = 1207;
@@ -64,6 +66,7 @@ struct UiState {
     HWND chkRestore = nullptr, chkTi = nullptr, chkRed = nullptr;
     HWND chkForce = nullptr, chkOwned = nullptr, chkAllUsers = nullptr;
     HWND progress = nullptr, chkVerbose = nullptr, bCancel = nullptr;
+    HWND chkLogFile = nullptr, bLogFolder = nullptr;
     HWND mainHwnd = nullptr;
     DWORD uiThreadId = 0;
     std::atomic<bool> busy{false}; // a worker run is in flight (Cancel is live)
@@ -79,6 +82,7 @@ struct UiState {
     bool winreChecked = false, winreOk = true;
     bool includeRed = false; // opt-in: let tier=red actions run (skipped otherwise)
     bool verbose = false;    // per-action target and timing in the log (saved as a preference)
+    bool logFile = true;     // 1.24.1 write-ahead log file (BSOD trail, saved)
     bool allUsers = false;   // also apply HKCU actions to every user hive (1.24)
 // Cleanup pass switches: closing a program that holds a binary is always the user's call.
 bool forceClose = false;     // terminate whatever holds a file (also asks nicely first)
@@ -118,6 +122,7 @@ static void uiLog(int level, const std::wstring& msg) {
     GetLocalTime(&st);
     std::wstring line = format(L"%02u:%02u:%02u  %s%s\r\n", st.wHour, st.wMinute, st.wSecond,
                                level == 3 ? L"[err] " : level == 2 ? L"[warn] " : L"", msg.c_str());
+    runLogMirror(level, msg);  // centres trail into the write-ahead log file
     int len = GetWindowTextLengthW(g.logView);
     SendMessageW(g.logView, EM_SETSEL, (WPARAM)len, (LPARAM)len);
     SendMessageW(g.logView, EM_REPLACESEL, FALSE, (LPARAM)line.c_str());
@@ -183,6 +188,7 @@ static DWORD WINAPI uiWorkerProc(void* p) {
     return 0;
 }
 // Returns false (and logs) when a run is already in flight.
+static std::atomic<bool> g_suppressWorkerLog{false};
 static bool runWorker(HWND notify, std::function<void()> work,
                       std::function<void()> done = nullptr) {
     if (g.busy.exchange(true)) {
@@ -192,7 +198,25 @@ static bool runWorker(HWND notify, std::function<void()> work,
     clearCancel();
     setRunControlsEnabled(false);
     setStatus(L"working... (window stays responsive; Cancel stops cleanly between steps)");
-    auto* job = new UiJob{std::move(work), std::move(done), notify};
+    bool suppressLog = g_suppressWorkerLog.exchange(false);
+    bool snapVerboseW = g.verbose, snapLogFileW = g.logFile;
+    std::function<void()> wrapped = [work = std::move(work), suppressLog,
+                                     snapVerboseW, snapLogFileW]() {
+        if (suppressLog) { work(); return; }
+        // Centre/Tools mutations get the same write-ahead trail: header +
+        // mirrored screen lines + CLEAN EXIT; a BSOD leaves no footer.
+        RunLogOptions lo = runLogOptions();
+        lo.logFile = snapLogFileW ? 1 : 0;
+        if (lo.context.empty()) lo.context = L"gui-centre";
+        setRunLogOptions(lo);
+        VerboseRun vrun;
+        vrun.beginEx(snapVerboseW, 0, LogFn{uiLog}, dataDir() + L"\\journal",
+                     L"gui-centre", L"", {}, true,
+                     L"GUI centre/worker run; screen lines mirrored below");
+        work();
+        vrun.summary(0, 0, 0, cancelRequested());
+    };
+    auto* job = new UiJob{std::move(wrapped), std::move(done), notify};
     HANDLE th = CreateThread(nullptr, 0, uiWorkerProc, job, 0, nullptr);
     if (!th) {
         g.busy.store(false);
@@ -620,9 +644,13 @@ static void layout(HWND hwnd) {
     } else {
         ShowWindow(g.logView, SW_HIDE);
     }
-    MoveWindow(g.progress, pad, H - statusH - progH - 2, W - 2 * pad - 246, progH, TRUE);
+    MoveWindow(g.progress, pad, H - statusH - progH - 2, W - 2 * pad - 470, progH, TRUE);
     if (g.bCancel)
-        MoveWindow(g.bCancel, W - pad - 240, H - statusH - progH - 7, 90, 22, TRUE);
+        MoveWindow(g.bCancel, W - pad - 464, H - statusH - progH - 7, 90, 22, TRUE);
+    if (g.chkLogFile)
+        MoveWindow(g.chkLogFile, W - pad - 368, H - statusH - progH - 6, 86, 20, TRUE);
+    if (g.bLogFolder)
+        MoveWindow(g.bLogFolder, W - pad - 278, H - statusH - progH - 7, 128, 22, TRUE);
     if (g.chkVerbose)
         MoveWindow(g.chkVerbose, W - pad - 144, H - statusH - progH - 6, 144, 20, TRUE);
     MoveWindow(g.status, 0, H - statusH, W, statusH, TRUE);
@@ -794,7 +822,11 @@ static bool winReGate() {
 }
 
 // One journaled run over an arbitrary selection - shared by "Apply checked" and "Run everything".
-static void applyActions(HWND hwnd, const std::vector<const Action*>& sel, const std::wstring& what) {
+static void applyActions(HWND hwnd, const std::vector<const Action*>& selIn,
+                         const std::wstring& what) {
+    // 1.24.1: BSOD-risk driver/filter/boot actions run last (see runner).
+    std::vector<const Action*> sel = selIn;
+    int riskyCount = orderRiskyLast(sel);
     if (sel.empty()) {
         MessageBoxW(hwnd, L"Nothing is selected.", L"AtlasKit", MB_ICONINFORMATION);
         return;
@@ -892,6 +924,33 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& sel, const
     if (plain > 4) plainList += format(L" and %d more", plain - 4);
     msg += L"\n\nA restore point and a journal are created first, so every reversible change can be "
            L"undone.";
+    if (riskyCount > 0)
+        msg += format(L"\n\nBSOD-RISK: %d action(s) change driver/filter service "
+                      L"start types or boot/kernel settings (0x7E "
+                      L"SYSTEM_THREAD_EXCEPTION_NOT_HANDLED class). They run LAST, "
+                      L"after a flushed log checkpoint. If the restore point "
+                      L"cannot be created, the run stops before them.",
+                      riskyCount);
+    {
+        RunLogOptions lo;
+        lo.logFile = g.logFile ? 1 : 0;
+        lo.context = what;
+        setRunLogOptions(lo);
+    }
+    {
+        std::wstring plan = deferredPlanText(sel);
+        if (!plan.empty()) msg += L"\n\n" + plan;
+        int cannot = cannotDeferCount(sel);
+        if (cannot > 0)
+            msg += format(L"\n%d action(s) CANNOT be deferred to reboot (live "
+                          L"driver/memory commands) and will run LIVE - you "
+                          L"will be asked separately.", cannot);
+    }
+    msg += g.logFile
+        ? (L"\n\nLog file (write-ahead, flushed before each action):\n" +
+           plannedRunLogPath())
+        : L"\n\nLog file is OFF - no crash trail if this run blue-screens. "
+          L"Tick 'Log file' to record one.";
     if (plain > 0)
         msg += format(L"\n\n%d of these cannot be fully undone:\n  %s\n\n"
                       L"They run a command or delete something the journal can only log; a removed "
@@ -899,14 +958,32 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& sel, const
                       L"the log.",
                       plain, plainList.c_str());
     if (MessageBoxW(hwnd, msg.c_str(), L"AtlasKit", MB_ICONQUESTION | MB_OKCANCEL) != IDOK) return;
+    if (cannotDeferCount(sel) > 0) {
+        std::wstring list;
+        for (const Action* a : sel) {
+            std::wstring effect;
+            if (deferClass(*a, &effect) == DEFER_CANNOT)
+                list += L"  - " + a->id + L": " + effect + L"\n";
+        }
+        std::wstring q = L"These actions CANNOT be deferred to reboot and will "
+                         L"run LIVE against running drivers/memory:\n\n" + list +
+                         L"\nThis is the 0x7E BSOD class. Run them live anyway?";
+        if (MessageBoxW(hwnd, q.c_str(), L"AtlasKit - cannot defer",
+                        MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) {
+            uiLog(2, L"apply cancelled at the cannot-defer warning");
+            return;
+        }
+    }
 
     // 1.22 anti-freeze: journal, restore point, apply loop and verify loop all run
     // on the worker thread. The UI keeps pumping; Cancel stops between actions and
     // the journal stays valid, so a partial run is undoable and reported as partial.
     std::vector<const Action*> runSel = sel;
     bool snapRed = g.includeRed, snapVerbose = g.verbose, snapAllUsers = g.allUsers;
-    bool snapRestore = g.makeRestorePoint;
-    runWorker(hwnd, [runSel, winreOk, snapRed, snapVerbose, snapRestore, snapAllUsers]() {
+    bool snapRestore = g.makeRestorePoint, snapLogFile = g.logFile;
+    g_suppressWorkerLog.store(true);
+    runWorker(hwnd, [runSel, winreOk, snapRed, snapVerbose, snapRestore, snapAllUsers,
+                     snapLogFile, riskyCount]() {
         std::wstring jdir = dataDir() + L"\\journal";
         ensureDir(jdir);
         g.journalPath = newJournalPath(jdir);
@@ -917,23 +994,54 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& sel, const
         g.journalOpen = true;
         uiLog(1, L"journal: " + g.journalPath);
         Engine e(LogFn{uiLog});
-        if (snapRestore) {
-            uiLog(1, L"creating restore point (waiting on System Restore / VSS)...");
-            e.createRestorePoint(L"AtlasKit: before applying tweaks");
-        } else {
-            uiLog(2, L"restore point skipped - the journal still records every change");
-        }
-        bool ti = tiBegin();
-        g.applied = g.failed = g.notUndoable = 0;
         int runTotal = 0, done = 0, skipped = 0;
         for (const Action* a : runSel)
             if (a->boot != BOOT_NEVER && !(a->tier == TIER_RED && !snapRed) &&
                 !(a->boot == BOOT_RISKY && !winreOk))
                 ++runTotal;
+        {
+            RunLogOptions lo = runLogOptions();
+            lo.logFile = snapLogFile ? 1 : 0;
+            setRunLogOptions(lo);
+        }
         VerboseRun vrun;
-        vrun.begin(snapVerbose, runTotal, LogFn{uiLog}, jdir, L"apply");
-        if (snapVerbose && !vrun.teePath().empty())
-            uiLog(1, L"verbose log file: " + vrun.teePath());
+        vrun.beginEx(snapVerbose, runTotal, LogFn{uiLog}, jdir, L"apply",
+                     g.journalPath, runSel, riskyCount > 0,
+                     format(L"restorePoint=%s riskyActions=%d",
+                            snapRestore ? L"requested" : L"skipped-by-user",
+                            riskyCount));
+        if (!vrun.teePath().empty()) uiLog(1, L"log file: " + vrun.teePath());
+        else uiLog(2, L"log file: OFF - no crash trail for this run");
+        bool rpOk = false;
+        if (snapRestore) {
+            uiLog(1, L"creating restore point (waiting on System Restore / VSS)...");
+            vrun.stepStart(L"restore-point", L"Create System Restore point", L"VSS");
+            ULONGLONG rpStart = GetTickCount64();
+            rpOk = e.createRestorePoint(L"AtlasKit: before applying tweaks");
+            vrun.stepDone(L"restore-point", rpOk, GetTickCount64() - rpStart,
+                          rpOk ? L"created" : L"FAILED");
+            if (!rpOk && riskyCount > 0) {
+                uiLog(3, L"restore point FAILED and this run contains BSOD-risk "
+                         L"driver/filter/boot actions - stopping before applying "
+                         L"anything. Fix System Restore, or untick the restore-"
+                         L"point checkbox to accept the risk deliberately.");
+                vrun.summary(0, 0, (int)runSel.size(), false);
+                g.journal.close();
+                g.journalOpen = false;
+                dropEmptyJournal(g.journalPath);
+                setStatus(L"stopped: restore point failed before BSOD-risk batch");
+                return;
+            }
+        } else {
+            uiLog(2, L"restore point skipped - the journal still records every change");
+            if (riskyCount > 0)
+                uiLog(2, L"WARNING: BSOD-risk actions will run with NO restore "
+                         L"point (your explicit choice); the log file is the trail");
+            vrun.note(L"restore point skipped by user");
+        }
+        bool ti = tiBegin();
+        g.applied = g.failed = g.notUndoable = 0;
+        bool riskyCheckpointDone = false;
         setProgress(0, runTotal, L"applying");
         bool cancelled = false;
         for (const Action* a : runSel) {
@@ -959,13 +1067,22 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& sel, const
                 ++skipped;
                 continue;
             }
+            if (!riskyCheckpointDone && bsodRiskyAction(*a)) {
+                riskyCheckpointDone = true;
+                g.journal.flush();
+                vrun.checkpoint(format(
+                    L"entering BSOD-risk batch (%d driver/filter/boot "
+                    L"action(s), 0x7E class) - journal + log flushed, "
+                    L"restore point %s", riskyCount,
+                    rpOk ? L"created" : L"NOT created"));
+            }
             bool linkTarget = targetIsLink(*a);
             std::wstring st;
             ULONGLONG actionStart = GetTickCount64();
             vrun.actionStart(*a, done + 1);
             setStatus(format(L"applying %d/%d: %s - %s", done + 1, runTotal,
                              a->id.c_str(), a->title.c_str()));
-            bool ok = e.apply(*a, g.journal, st);
+            bool ok = applyOrStageDeferred(e, *a, g.journal, g.journalPath, st);
             ULONGLONG took = GetTickCount64() - actionStart;
             if (ok) {
                 ++g.applied;
@@ -995,6 +1112,7 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& sel, const
                 if (cancelRequested()) { cancelled = true; break; }
                 std::wstring st;
                 if (a->verify.empty()) continue;
+                if (deferClass(*a) == DEFER_REBOOT) continue;  // finishes at reboot
                 if (e.verify(*a, st)) ++verified;
                 else {
                     ++verifiedFail;
@@ -1014,6 +1132,14 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& sel, const
         tiEnd(ti);
         vrun.summary(g.applied, g.failed, skipped, cancelled);
         setProgress(runTotal, runTotal, cancelled ? L"cancelled" : L"done");
+        {
+            auto pending = deferredEntries();
+            if (!pending.empty())
+                uiLog(2, format(L"Reboot pending: %d deferred change(s) staged - "
+                                L"reboot to finish them; running drivers/filters "
+                                L"untouched until then (Undo cancels staging "
+                                L"before reboot)", (int)pending.size()));
+        }
         uiLog(1, format(L"done: applied=%d failed=%d skipped=%d verified=%d verifyFailed=%d%s",
                         g.applied, g.failed, skipped, verified, verifiedFail,
                         cancelled ? L" (CANCELLED - partial run)" : L""));
@@ -1185,6 +1311,7 @@ static void doCleanup(HWND hwnd) {
                 return;
             }
             int totalSvc = (int)items.size();
+            g_suppressWorkerLog.store(true);
             runWorker(hwnd, [opt, totalSvc, snapRestore, snapVerbose]() {
                 std::wstring jdir = dataDir() + L"\\journal";
                 ensureDir(jdir);
@@ -1203,7 +1330,10 @@ static void doCleanup(HWND hwnd) {
                 bool ti = tiBegin();
                 CleanupStats st;
                 VerboseRun vrun;
-                vrun.begin(snapVerbose, totalSvc, LogFn{uiLog}, jdir, L"cleanup");
+                vrun.beginEx(snapVerbose, totalSvc, LogFn{uiLog}, jdir,
+                             L"cleanup", g.journalPath, {}, true,
+                             L"service deletion is driver/filter-adjacent");
+                if (!vrun.teePath().empty()) uiLog(1, L"log file: " + vrun.teePath());
                 setProgress(0, totalSvc, L"cleanup");
                 e.deleteDisabledServices(g.journal, opt, st, [totalSvc](int done, int) {
                     setProgress(done, totalSvc, L"cleanup");
@@ -1238,11 +1368,23 @@ static void doUndo(HWND hwnd) {
     std::wstring msg = L"Undo the changes recorded in:\n" + jp + L"\n\nIrreversible items (appx, tasks, "
                        L"deletions) are reported, not re-created.";
     if (MessageBoxW(hwnd, msg.c_str(), L"AtlasKit", MB_ICONQUESTION | MB_OKCANCEL) != IDOK) return;
-    runWorker(hwnd, [jp]() {
+    bool snapVerboseU = g.verbose;
+    g_suppressWorkerLog.store(true);
+    runWorker(hwnd, [jp, snapVerboseU]() {
         Engine e(LogFn{uiLog});
+        VerboseRun vrun;
+        vrun.beginEx(snapVerboseU, 1, LogFn{uiLog}, dataDir() + L"\\journal",
+                     L"undo", jp, {}, true, L"undoing journal " + jp);
+        if (!vrun.teePath().empty()) uiLog(1, L"log file: " + vrun.teePath());
+        vrun.stepStart(L"undo", L"Undo journal", jp);
+        ULONGLONG undoStart = GetTickCount64();
         int restored = 0, failed = 0, irr = 0;
         setStatus(L"undoing journal (Cancel stops; journal stays for a re-run)...");
         bool ok = e.undo(jp, restored, failed, irr);
+        vrun.stepDone(L"undo", ok, GetTickCount64() - undoStart,
+                      format(L"restored=%d failed=%d irreversible=%d",
+                             restored, failed, irr));
+        vrun.summary(restored, failed, irr, cancelRequested());
         uiLog(ok ? 1 : 2, format(L"undo: restored=%d failed=%d irreversible=%d%s", restored, failed, irr,
                                  cancelRequested() ? L" (CANCELLED - partial)" : L""));
         setStatus(format(L"undo: restored %d, failed %d, irreversible %d", restored, failed, irr));
@@ -4502,6 +4644,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
                                        (HMENU)ID_CHK_VERBOSE, nullptr, nullptr);
         SendMessageW(g.chkVerbose, BM_SETCHECK, g.verbose ? BST_CHECKED : BST_UNCHECKED, 0);
+        g.logFile = lower(settingGet(L"logFile", L"on")) != L"off";
+        g.chkLogFile = CreateWindowExW(0, L"BUTTON", L"Log file",
+                                       WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                                       (HMENU)ID_CHK_LOGFILE, nullptr, nullptr);
+        SendMessageW(g.chkLogFile, BM_SETCHECK, g.logFile ? BST_CHECKED : BST_UNCHECKED, 0);
+        g.bLogFolder = CreateWindowExW(0, L"BUTTON", L"Open log folder",
+                                       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                                       (HMENU)ID_LOG_FOLDER, nullptr, nullptr);
+        {
+            RunLogOptions lo;
+            lo.logFile = g.logFile ? 1 : 0;
+            setRunLogOptions(lo);
+        }
         // Theming is turned off for the bar only, so the dark palette applies to the trough and
         // the fill instead of the system's blue.
         g.progress = CreateWindowExW(0, PROGRESS_CLASSW, nullptr,
@@ -4520,6 +4675,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (HWND c : {g.groups, g.filter, g.list, g.logView, g.status, g.bPreview, g.bApply, g.bUndo,
                        g.bReport, g.bRunAll, g.bCleanup, g.bRunRed, g.bWinOld, g.bTools, g.bStandby,
                        g.chkRestore, g.chkTi, g.chkRed, g.chkForce, g.chkOwned, g.chkVerbose, g.chkAllUsers,
+                       g.chkLogFile, g.bLogFolder,
                        g.bCancel})
             SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
 
@@ -4575,8 +4731,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                               L"profile (loaded under temp keys, journalled per user). "
                               L"Logged-on users are covered by the normal apply.");
         addTip(g.chkVerbose, L"Live verbose mode: each action's start, target, result, time\n"
-                             L"and ETA in the log, plus a summary with the slowest actions,\n"
-                             L"teed to a verbose-<stamp>.log file next to the journal.");
+                             L"and ETA in the log, plus a summary with the slowest actions.\n"
+                             L"Detail goes into the same write-ahead log file.");
+        addTip(g.chkLogFile, L"Write-ahead log file (BSOD trail): a START line is flushed\n"
+                             L"to disk BEFORE each action runs, DONE/FAIL after, CLEAN EXIT\n"
+                             L"on finish - so a blue screen names the last action started.\n"
+                             L"Saved in %ProgramData%\\AtlasKit\\journal\\atlaskit-<stamp>.log");
+        addTip(g.bLogFolder, L"Open the folder with run logs and journals.");
         addTip(g.bStandby, L"Immediately flush the Windows standby memory list (NtSetSystemInformation)\n"
                            L"to reclaim cached RAM without rebooting.");
 
@@ -4738,9 +4899,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.verbose = SendMessageW(g.chkVerbose, BM_GETCHECK, 0, 0) == BST_CHECKED;
             settingPut(L"verbose", g.verbose ? L"on" : L"off");
             uiLog(1, g.verbose ? L"verbose log: ON - live start/target/result/ETA per action, "
-                                 L"heartbeat on long actions, summary + slowest, teed to a "
-                                 L"verbose-<stamp>.log next to the journal (saved as a preference)"
+                                 L"heartbeat on long actions, summary + slowest, in the "
+                                 L"write-ahead log file (saved as a preference)"
                                : L"verbose log: off - saved as a preference");
+            return 0;
+        }
+        if (id == ID_CHK_LOGFILE) {
+            g.logFile = SendMessageW(g.chkLogFile, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            settingPut(L"logFile", g.logFile ? L"on" : L"off");
+            RunLogOptions lo = runLogOptions();
+            lo.logFile = g.logFile ? 1 : 0;
+            setRunLogOptions(lo);
+            uiLog(g.logFile ? 1 : 2,
+                  g.logFile ? (L"log file: ON - write-ahead trail at " + plannedRunLogPath())
+                            : L"log file: OFF - no crash trail (saved as a preference)");
+            return 0;
+        }
+        if (id == ID_LOG_FOLDER) {
+            std::wstring dir = runLogDir();
+            ensureDir(dir);
+            ShellExecuteW(hwnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             return 0;
         }
         if (id == ID_CHK_ALLUSERS) {
@@ -4999,6 +5177,75 @@ static int probeTips() {
     return (ok == total && tickOk && pumpOk) ? 0 : 1;
 }
 
+
+// 1.24.1 startup checks: deferred work finished by a reboot, reboot-pending
+// banner, and the incomplete-run (crash/BSOD) dialog.
+static void startupSafetyChecks(HWND hwnd) {
+    LogFn log{uiLog};
+    int pending = verifyDeferredAfterReboot(log);
+    if (pending > 0)
+        setStatus(format(L"Reboot pending: %d deferred change(s) staged - reboot "
+                         L"to finish them (filter/driver work is never done live)",
+                         pending));
+    LastRunInfo info = inspectLastRun();
+    if (!info.found || info.clean || info.dismissed) return;
+    uiLog(3, lastRunReport(info));
+    std::wstring body = lastRunReport(info) +
+        L"\n\nOpen log: view the full trail.  Undo that run: revert its journal.  "
+        L"Re-run skipping suspected: same selection minus the last action.  "
+        L"Dismiss: do not show again for this log.";
+    int choice = 0;  // 101 open, 102 undo, 103 resume, 104 dismiss
+    TASKDIALOG_BUTTON buttons[] = {
+        {101, L"Open log"}, {102, L"Undo that run"},
+        {103, L"Re-run skipping suspected"}, {104, L"Dismiss"}};
+    TASKDIALOGCONFIG cfg{};
+    cfg.cbSize = sizeof(cfg);
+    cfg.hwndParent = hwnd;
+    cfg.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
+    cfg.pszWindowTitle = L"AtlasKit - last run did not finish";
+    cfg.pszMainInstruction = L"Last run did not finish - it may have caused the crash";
+    cfg.pszContent = body.c_str();
+    cfg.pszMainIcon = TD_WARNING_ICON;
+    cfg.pButtons = buttons;
+    cfg.cButtons = 4;
+    cfg.nDefaultButton = 101;
+    if (FAILED(TaskDialogIndirect(&cfg, &choice, nullptr, nullptr)) || choice == 0) {
+        int r = MessageBoxW(hwnd, (body + L"\n\nYes = Open log, No = Undo that run, "
+                                           L"Cancel = Dismiss").c_str(),
+                            L"AtlasKit - last run did not finish",
+                            MB_ICONWARNING | MB_YESNOCANCEL);
+        choice = r == IDYES ? 101 : r == IDNO ? 102 : 104;
+    }
+    if (choice == 101) {
+        ShellExecuteW(hwnd, L"open", info.logPath.c_str(), nullptr, nullptr,
+                      SW_SHOWNORMAL);
+        dismissLastRun(info);
+    } else if (choice == 102) {
+        if (!info.journalPath.empty()) g.journalPath = info.journalPath;
+        dismissLastRun(info);
+        doUndo(hwnd);
+    } else if (choice == 103) {
+        std::vector<const Action*> sel;
+        for (const auto& id : info.selection) {
+            if (lower(id) == lower(info.lastActionId)) continue;
+            for (const auto& a : g.m.actions)
+                if (a.usable() && lower(a.id) == lower(id)) sel.push_back(&a);
+        }
+        dismissLastRun(info);
+        if (sel.empty()) {
+            MessageBoxW(hwnd, L"No recorded selection to re-run (see the log).",
+                        L"AtlasKit", MB_ICONINFORMATION);
+        } else {
+            uiLog(2, format(L"resume-skip-last: re-running %d action(s), "
+                            L"skipping suspected %s", (int)sel.size(),
+                            info.lastActionId.c_str()));
+            applyActions(hwnd, sel, L"Resume (skipping suspected last action)");
+        }
+    } else {
+        dismissLastRun(info);
+    }
+}
+
 int runGui(HINSTANCE inst, const Manifest& m, const LogFn* sharedLog) {
     g.uiThreadId = GetCurrentThreadId();
     g.m = m;
@@ -5059,6 +5306,7 @@ int runGui(HINSTANCE inst, const Manifest& m, const LogFn* sharedLog) {
         DestroyWindow(hwnd);
         return rc;
     }
+    startupSafetyChecks(hwnd);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {

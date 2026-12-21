@@ -206,6 +206,31 @@ try {
     Check "preset noscan dry-runs full set" ($presetNoscan -match "Remove all scanning")
     $presetMotw = Run $exe @("--preset", "motw", "--dry-run")
     Check "preset motw dry-runs Winaero set" ($presetMotw -match "Mark of the Web")
+
+    # ---------------------------------------------------------------- 1c. 1.24.1 log file + deferred (BSOD hotfix)
+    Step "1.24.1 log file and reboot-deferred"
+    $h1241 = Run $exe @("--help")
+    Check "help lists 1.24.1 flags" ($h1241 -match "--log-file" -and $h1241 -match "--last-run" -and $h1241 -match "--resume-skip-last" -and $h1241 -match "--deferred")
+    $defPlan = Run $exe @("--preset", "noscan", "--dry-run")
+    Check "noscan dry-run shows reboot-deferred plan" ($defPlan -match "REBOOT-DEFERRED" -and $defPlan -match "NOT done live") $defPlan
+    $defList = Run $exe @("--deferred", "list")
+    Check "--deferred list runs" ($defList -match "deferred|Reboot pending") $defList
+    $logFile = Join-Path $env:TEMP "atlaskit-functest-run.log"
+    Remove-Item $logFile -Force -ErrorAction SilentlyContinue
+    NewConf "func-reg" $regConf
+    $logRun = Run $exe @("--apply", "--group", "func-reg", "--log-file", $logFile, "--no-restore-point")
+    $logUndo = Run $exe @("--undo", (LatestJournal))
+    $logText = if (Test-Path $logFile) { Get-Content $logFile -Raw } else { "" }
+    Check "log file has header, START, DONE, CLEAN EXIT" ($logText -match "AKRUNLOG 1" -and $logText -match "START 1/" -and $logText -match "DONE 1/" -and $logText -match "CLEAN EXIT") $logText
+    $lastOk = Run $exe @("--last-run", $logFile)
+    Check "--last-run reports clean exit" ($lastOk -match "CLEAN EXIT") $lastOk
+    # Simulate a BSOD: truncate the footer and the DONE line.
+    $trunc = Join-Path $env:TEMP "atlaskit-functest-crash.log"
+    ($logText -split "`r?`n" | Where-Object { $_ -notmatch "CLEAN EXIT" -and $_ -notmatch "DONE 1/" -and $_ -notmatch "SUMMARY" }) -join "`r`n" | Set-Content $trunc
+    $lastBad = Run $exe @("--last-run", $trunc)
+    Check "--last-run names last action of incomplete run" ($lastBad -match "did NOT finish" -and $lastBad -match "Minidump") $lastBad
+    $noLog = Run $exe @("--apply", "--dry-run", "--group", "func-reg", "--no-log")
+    Check "--no-log dry-run has no log path" ($noLog -notmatch "log file \(real run\)") $noLog
     $motwDir = Join-Path $env:TEMP "atlaskit-motw-test"
     New-Item -ItemType Directory -Force -Path $motwDir | Out-Null
     Set-Content -Path (Join-Path $motwDir "tagged.txt") -Value "x"

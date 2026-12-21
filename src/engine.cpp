@@ -1,5 +1,6 @@
 #include "atlas.h"
 #include "engine.h"
+#include "deferred.h"
 #include "runner.h"
 #include "winold.h"
 #include <fstream>
@@ -81,7 +82,8 @@ static bool restorableKind(const std::wstring& kind) {
            kind == L"taskstate" || kind == L"taskdel" || kind == L"filemove" ||
            kind == L"regorphan" ||
            kind == L"file" || kind == L"dir" || kind == L"power" || kind == L"hosts" ||
-           kind == L"ifeo" || kind == L"delboot" ||
+           kind == L"ifeo" || kind == L"delboot" || kind == L"deferred" ||
+           kind == L"deferred-key" ||
            kind == L"winold_file" || kind == L"winold_dir" || kind == L"winold_svc";
 }
 
@@ -524,6 +526,27 @@ bool Engine::undo(const std::wstring& journalPath, int& restored, int& failed, i
             // undo of the cleanup pass: put the service back in its disabled state
             if (recreateService(e.a, e.b.empty() ? L"disabled" : e.b, e.c, e.d, st)) restored++;
             else failed++;
+        } else if (e.kind == L"deferred") {
+            // Reboot-staged service Start: put the old value back before the
+            // reboot and it never takes effect.
+            std::wstring key = L"HKLM\\SYSTEM\\CurrentControlSet\\Services\\" + e.a;
+            if (e.b == L"absent") {
+                HKEY hk = nullptr;
+                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.substr(5).c_str(), 0,
+                                  KEY_SET_VALUE, &hk) == ERROR_SUCCESS) {
+                    RegDeleteValueW(hk, L"Start");
+                    RegCloseKey(hk);
+                    restored++;
+                } else failed++;
+            } else if (regWrite(key, L"Start", L"dword", e.b, nullptr, st)) restored++;
+            else failed++;
+        } else if (e.kind == L"deferred-key") {
+            // Cancelling all staging removes the one-shot cleanup task and
+            // pending-deletes; Start values are restored by the entries above.
+            LogFn quiet;
+            quiet.sink = [](int, const std::wstring&) {};
+            runDeferredCommand(L"cancel", quiet);
+            restored++;
         } else if (e.kind == L"delboot") {
             // The delete never happened yet: it only sits in the pending-rename queue.
             if (cancelPendingDelete(e.a, st)) restored++;

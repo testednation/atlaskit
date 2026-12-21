@@ -1,6 +1,7 @@
 // AtlasKit entry point. One binary: no args -> GUI, any args -> CLI.
 #include "atlas.h"
 #include "engine.h"
+#include "runner.h"
 #include <cstdio>
 #include <cwchar>
 
@@ -13,6 +14,7 @@ static void consoleLog(int level, const std::wstring& msg) {
     const wchar_t* tag = level == 3 ? L"ERR " : level == 2 ? L"WARN" : L"INFO";
     fwprintf(stdout, L"[%s] %ls\n", tag, msg.c_str());
     fflush(stdout);
+    ak::runLogMirror(level, msg);  // centres trail into the write-ahead log
 }
 
 // Merge an external manifest over the embedded one: same-id actions replace, new ones append.

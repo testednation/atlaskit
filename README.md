@@ -22,6 +22,65 @@ build\dist\AtlasKit-1.24.0-setup.exe # Inno Setup installer for the same staged 
 
 ## Changelog
 
+### 1.24.1
+
+Hotfix after a reported BSOD (stop code 0x7E,
+SYSTEM_THREAD_EXCEPTION_NOT_HANDLED — the driver/filter service-start
+fault class) when running AtlasKit 1.24.0. No claim about which action
+caused it; this release makes the next run identify itself and stops
+touching running drivers live.
+
+- **Filter/driver work is reboot-deferred, never live.** Actions that
+  change driver/filter service start types (WdFilter/WdBoot/WdNisDrv
+  class), Defender/firewall/EventLog/UCPD services, service-key
+  removals, or driver files are staged instead of executed: Start type
+  written to the registry (old value journalled), driver file queued in
+  PendingFileRenameOperations, service key removed by the labelled
+  one-shot `AtlasKit-DeferredCleanup` SYSTEM task at next boot. The
+  running driver/filter keeps running until the reboot, then does not
+  load. The pre-apply confirm (and `--dry-run`) lists exactly what is
+  deferred and what happens at reboot for each item; a persistent
+  "Reboot pending: N deferred changes" banner/status and
+  `DEFERRED-REBOOT` log lines track it; the next launch after reboot
+  verifies each item (Start type, driver file gone, key removed) and
+  reports failures plainly. `--deferred list|cancel` shows or cancels
+  staging before reboot (restores Start values, removes pending-deletes
+  and the task); Undo before reboot cancels staging too. Live
+  driver/memory commands that cannot be deferred (fltmc, sc config,
+  memory-compression) are named as such and need their own explicit
+  confirmation (`--yes` / separate dialog). BCD/HVCI/DISM/ETW changes
+  are listed as next-boot-effect.
+- **Optional write-ahead log file (the BSOD trail).** GUI "Log file"
+  checkbox (persisted, default on) + "Open log folder" button; CLI
+  `--log` / `--log-file [PATH]` / `--no-log`. Default location
+  `%ProgramData%\AtlasKit\journal\atlaskit-<stamp>.log` (newest 30
+  kept), path shown before the run starts. A `START` line (timestamp,
+  seq, action id, title, tier, boot class, concrete target, journal) is
+  appended and `FlushFileBuffers`-flushed to disk *before* each action
+  runs; `DONE`/`FAIL` + elapsed is flushed after. Header records
+  version, Windows build, admin/TrustedInstaller state, selection,
+  restore-point status; a clean finish writes `CLEAN EXIT`. Verbose
+  detail goes into the same file (the old verbose tee is merged);
+  verbose off still logs START/DONE. Centres, cleanup, undo,
+  offline/multi-user and presets leave the same trail.
+- **Incomplete-run detection.** If the newest log has no `CLEAN EXIT`
+  (crash/BSOD/power loss), startup shows "Last run did not finish — last
+  action started was X (id/target/time), it may have caused the crash"
+  with Open log / Undo that run / Re-run skipping suspected / Dismiss
+  (dismissal remembered), plus minidump guidance
+  (`%SystemRoot%\Minidump`, `MEMORY.DMP`) and what to send. CLI
+  `--last-run [PATH]` prints the same (exit 3 when incomplete);
+  `--resume-skip-last` re-runs the recorded selection skipping the
+  suspected action; `--skip-action ID` skips one action.
+- **BSOD-risk gating.** Driver/filter/boot-class actions run last,
+  behind a flushed checkpoint line, with an explicit 0x7E-class warning
+  in the confirm dialog / CLI output. If a requested restore point
+  fails to create and the run contains such actions, the run stops
+  before applying anything (CLI: `--yes` overrides deliberately;
+  turning the restore point off yourself warns loudly instead).
+  `boot=never` is still refused. Manifest unchanged: 21 profiles,
+  274 groups, 2,628 actions.
+
 ### 1.24.0
 
 - **Offline image mode** (`--offline DIR [--group G]`, `--offline-detect`,
