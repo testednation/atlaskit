@@ -12,8 +12,8 @@ $exe32 = Join-Path $root "build\AtlasKit32.exe"
 # The shipped manifest, asserted exactly so a half-parsed profile cannot slip through. Counted
 # before any test profile is written: this used to expect 232/1770, which only matched when a
 # leftover throwaway profile from an interrupted run was still in the build profiles folder.
-$ExpectGroups = 269
-$ExpectActions = 2529
+$ExpectGroups = 274
+$ExpectActions = 2628
 $prof = Join-Path $root "build\profiles"
 
 # ProgramData is normally in the environment, but a stripped service shell can leave it
@@ -159,7 +159,7 @@ try {
 
     $list = Run $exe @("--list")
     # Dotted group ids (dr.*, elev.*) are groups too: the old class stopped at '-', which hid
-    # 200 of them and made the assertion pass with $ExpectGroups = 29.
+    # 200 of them and made the assertion pass with $ExpectGroups = 274.
     $groups = ([regex]::Matches($list, "\[I\] \[[a-z0-9.-]+\]")).Count
     $actions = ([regex]::Matches($list, "\[I\] \S+\.\S+\s+(green|amber|red)")).Count
     Check ("manifest loads {0} groups / {1} actions" -f $ExpectGroups, $ExpectActions) ($groups -eq $ExpectGroups -and $actions -eq $ExpectActions) "groups=$groups actions=$actions"
@@ -172,6 +172,53 @@ try {
 
     $snap = Run $exe @("--snapshot", "--group", "ai-copilot")
     Check "snapshot reports the state of one group" ($snap -match "snapshot: \d+ check\(s\) hold") $snap
+
+    # ---------------------------------------------------------------- 1b. 1.24 centres/CLI (dry-run/report only)
+    Step "1.24 CLI"
+    $h124 = Run $exe @("--help")
+    Check "help lists 1.24 flags" ($h124 -match "--offline" -and $h124 -match "--all-users" -and $h124 -match "--check-update" -and $h124 -match "--restore-points" -and $h124 -match "--tasks" -and $h124 -match "--firewall" -and $h124 -match "--disk-analyze" -and $h124 -match "--report-html")
+    $offBad = Run $exe @("--offline", $env:TEMP)
+    Check "offline refuses non-Windows dir" ($offBad -match "does not look like a Windows install")
+    $offDet = Run $exe @("--offline-detect")
+    Check "offline-detect reports WinPE state" ($offDet -match "WinPE:")
+    $au = Run $exe @("--all-users", "--dry-run", "--group", "noscan-edge")
+    Check "all-users dry-run reports" ($au -match "all-users")
+    $rp = Run $exe @("--restore-points", "list")
+    Check "restore-points list runs" ($rp -match "restore")
+    $tk = Run $exe @("--tasks", "list")
+    Check "tasks list runs" ($tk -match "task")
+    $fw = Run $exe @("--firewall", "list")
+    Check "firewall list runs" ($fw -match "firewall")
+    $ha = Run $exe @("--hosts-audit")
+    Check "hosts audit runs" ($ha -match "hosts")
+    $da = Run $exe @("--disk-analyze", $env:TEMP)
+    Check "disk-analyze runs" ($da -match "disk")
+    $pd = Run $exe @("--privacy-dashboard")
+    Check "privacy dashboard scores" ($pd -match "privacy score")
+    $html = Join-Path $env:TEMP "atlaskit-functest-report.html"
+    $rh = Run $exe @("--report-html", $html)
+    Check "report-html writes file" ((Test-Path $html) -and ((Get-Content $html -Raw) -match "AtlasKit"))
+    $i18n = Run $exe @("--i18n-test")
+    Check "i18n test lists keys" ($i18n -match "i18n: \d+ keys")
+    $noscan = Run $exe @("--apply", "--dry-run", "--group", "noscan-chrome")
+    Check "noscan group dry-runs default-off" ($noscan -match "noscan-chrome")
+    $presetNoscan = Run $exe @("--preset", "noscan", "--dry-run")
+    Check "preset noscan dry-runs full set" ($presetNoscan -match "Remove all scanning")
+    $presetMotw = Run $exe @("--preset", "motw", "--dry-run")
+    Check "preset motw dry-runs Winaero set" ($presetMotw -match "Mark of the Web")
+    $motwDir = Join-Path $env:TEMP "atlaskit-motw-test"
+    New-Item -ItemType Directory -Force -Path $motwDir | Out-Null
+    Set-Content -Path (Join-Path $motwDir "tagged.txt") -Value "x"
+    Set-Content -Path (Join-Path $motwDir "tagged.txt:Zone.Identifier") -Value "[ZoneTransfer]`r`nZoneId=3"
+    $stripDry = Run $exe @("--strip-motw", $motwDir, "--recursive", "--dry-run")
+    Check "strip-motw dry-run reports tagged" ($stripDry -match "strip-motw: scanned=\d+ tagged=1")
+    $strip = Run $exe @("--strip-motw", $motwDir, "--recursive", "--apply")
+    Check "strip-motw strips Zone.Identifier" ($strip -match "stripped=1")
+    Remove-Item $motwDir -Recurse -Force -ErrorAction SilentlyContinue
+    $ctx = Run $exe @("--context-menu")
+    Check "context-menu lists Unblock verb" ($ctx -match "Remove Mark of the Web")
+    $upd = Run $exe @("--check-update")
+    Check "check-update fails gracefully or reports" ($upd -match "update")
 
     # ---------------------------------------------------------------- 2. release identity
     Step "release identity"

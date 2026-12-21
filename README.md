@@ -12,15 +12,85 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.23.0-x64.exe        # 64-bit
-build\AtlasKit-1.23.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.24.0-x64.exe        # 64-bit
+build\AtlasKit-1.24.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.23.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.23.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.24.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.24.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.24.0
+
+- **Offline image mode** (`--offline DIR [--group G]`, `--offline-detect`,
+  `--offline-undo BACKUPDIR`, Tools > Offline Image): apply profile actions
+  into a mounted Windows image (LiteOS/StarPE ISO work, WinPE rescue) — hives
+  loaded under temp keys, HKLM/HKCU targets translated, service Start values,
+  task files and hosts written offline, provisioned-app removals emitted as an
+  offline DISM manifest. Dry-run report first, hive backup copies before any
+  write, host registry never touched, refuses folders that do not look like a
+  Windows install. Running in WinPE offers offline mode against detected
+  installs.
+- **Multi-user apply** (`--all-users [--group G]`, `--undo-all-users`, main
+  window checkbox): HKCU actions applied to every user hive plus Default,
+  journalled and reported per user.
+- **Self-update checker** (`--check-update`, `--download-update`, Tools >
+  Check for Updates, opt-in startup check off by default): queries the GitLab
+  releases API, shows the changelog summary, downloads only on explicit
+  request and verifies size + SHA-256 from the release notes before offering
+  to run the installer. Never auto-installs; fails gracefully offline.
+- **Restore-point manager** (`--restore-points list|create|delete|storage`,
+  `--restore-max`, `--protection on|off`, Tools centre): list/create/delete
+  points (keep-newest option), shadow-storage report/limit, System Protection
+  per drive.
+- **Scheduled-tasks centre** (`--tasks list|disable|enable|run`, Tools
+  centre): browse task folders with state/last/next run, telemetry/CEIP tasks
+  flagged, XML backup exported before changes, journalled.
+- **Firewall + hosts centre** (`--firewall`, `--firewall-block/remove`,
+  `--hosts`, `--hosts-audit/remove`, Tools centre): manage AtlasKit block
+  rules, outbound summary, hosts viewer/audit with backup, duplicate/conflict
+  and telemetry-block detection.
+- **Disk space analyzer** (`--disk-analyze DIR [--disk-report FILE]`,
+  `--disk-delete PATH`, Tools centre): biggest folders/files (top 100) plus
+  extension totals on the worker thread with Cancel; delete ticked items only
+  via explicit confirm (Recycle Bin where possible), journalled.
+- **Privacy dashboard + HTML report** (`--privacy-dashboard`,
+  `--report-html FILE`, Tools centre): visual `--check-spying` score with
+  per-category PASS/LEAK rows and fix hints, self-contained HTML report
+  (privacy checks + applied-state), no scripts or external assets.
+  `--check-spying` gained Scanning/Browser checks (Defender real-time/cloud,
+  SmartScreen, Edge/Chrome/Firefox diagnostic + Safe Browsing policies).
+- **Remove all scanning & logging (Windows + browsers)** (`--preset noscan`,
+  Tools master button, `profiles/noscan.conf` 5 groups / 86 actions, all
+  `default=off`): Defender scanning leftovers, Windows SmartScreen/activity/
+  clipboard/typing/speech/search/location/diagnostics/WER/Recall/Copilot
+  logging, and Edge/Chrome/Firefox diagnostic, Safe Browsing, shopping/
+  password-monitor, suggestion and reporting policies — diffed
+  target-by-target against all existing profiles (74 candidates were already
+  covered elsewhere and are referenced by the preset, not duplicated).
+  Red tier where protection is removed, red confirmation before applying.
+  Not faked: AMSI provider unregistration, kernel ETW provider removal,
+  Defender driver start types (boot=never), Firefox nested Preferences
+  policy objects.
+- **Disable Open File warning / Mark of the Web blocking, Winaero-style**
+  (`--preset motw`, Tools buttons): beginner toggle ticks the shell-policy
+  openfile + new motw actions (SaveZoneInformation HKCU+HKLM, ScanWithAntiVirus,
+  Zones\3 1806/2103/2300, risk-level/low-risk lists) plus the existing
+  elevate.conf low-risk set — referenced, not duplicated. All red,
+  `default=off`: without MOTW, SmartScreen/Office lose the origin signal.
+  **`--strip-motw PATH [--recursive] [--dry-run|--apply]`** (GUI folder
+  picker too) removes the `Zone.Identifier` stream from files already tagged,
+  dry-run/report first, journalled for audit, honestly not undoable; new
+  **Remove Mark of the Web (Unblock)** context-menu verb for files and
+  folders in the context-menu manager.
+- **About logo, DPI/high-contrast, i18n:** Shternware logo rendered in About
+  (embedded PNG via GDI+), DPI-awareness manifest, high-contrast respect,
+  keyboard navigation in new centres, externalized main-UI strings in
+  English/Russian/Hebrew with language picker (RTL for Hebrew; CLI stays EN).
+- **Manifest:** 21 embedded profiles (`274` groups, `2,628` actions,
+  `curatedLost=0`). No CiPolicies/CodeIntegrity option. Clean-room only.
 
 ### 1.23.0
 
@@ -892,9 +962,9 @@ Released 2026-12-20. [Release notes](https://gitlab.com/ibay770/atlaskit/-/relea
 
 Downloads:
 - [screenshot-1.23.0.png](https://gitlab.com/-/project/90108178/uploads/50bc16f6425ff5e45a7bad5996fa4ea2/screenshot-1.23.0.png)
-- [AtlasKit-1.23.0-x86.exe](https://gitlab.com/-/project/90108178/uploads/bda1e00f192e4573ed0a63cee0344506/AtlasKit-1.23.0-x86.exe)
-- [AtlasKit-1.23.0-x64.exe](https://gitlab.com/-/project/90108178/uploads/fe09e23f2597c6725847a266dcd26af1/AtlasKit-1.23.0-x64.exe)
-- [AtlasKit-1.23.0.zip](https://gitlab.com/-/project/90108178/uploads/76cd2b73b69562c750788317834b9db2/AtlasKit-1.23.0.zip)
-- [AtlasKit-1.23.0-setup.exe](https://gitlab.com/-/project/90108178/uploads/faed746207e3fe9a31581e7be389a807/AtlasKit-1.23.0-setup.exe)
+- [AtlasKit-1.24.0-x86.exe](https://gitlab.com/-/project/90108178/uploads/bda1e00f192e4573ed0a63cee0344506/AtlasKit-1.24.0-x86.exe)
+- [AtlasKit-1.24.0-x64.exe](https://gitlab.com/-/project/90108178/uploads/fe09e23f2597c6725847a266dcd26af1/AtlasKit-1.24.0-x64.exe)
+- [AtlasKit-1.24.0.zip](https://gitlab.com/-/project/90108178/uploads/76cd2b73b69562c750788317834b9db2/AtlasKit-1.24.0.zip)
+- [AtlasKit-1.24.0-setup.exe](https://gitlab.com/-/project/90108178/uploads/faed746207e3fe9a31581e7be389a807/AtlasKit-1.24.0-setup.exe)
 
 <!-- latest-release:end -->

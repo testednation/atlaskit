@@ -11,6 +11,9 @@
 #include "runner.h"
 #include "optimize.h"
 #include "centres.h"
+#include "centres2.h"
+#include "i18n.h"
+#include <gdiplus.h>
 #include <atomic>
 #include <array>
 #include <memory>
@@ -34,6 +37,7 @@ static const int ID_GROUPS = 1001, ID_LIST = 1002, ID_FILTER = 1003, ID_LOG = 10
 static const int ID_PREVIEW = 1101, ID_APPLY = 1102, ID_UNDO = 1103, ID_REPORT = 1104;
 static const int ID_RUN_ALL = 1105, ID_CLEANUP = 1106, ID_RUN_RED = 1107;
 static const int ID_CHK_FORCE = 1108, ID_CHK_OWNED = 1109, ID_CHK_VERBOSE = 1110;
+static const int ID_CHK_ALLUSERS = 1114;
 static const int ID_WINOLD = 1111, ID_TOOLS = 1112, ID_STANDBY = 1113;
 static const int ID_STATUS = 1201, ID_CHK_RESTORE = 1202, ID_CHK_RESTORE_DISABLE = 1203;
 static const int ID_CHK_TI = 1204, ID_CHK_RED = 1205, ID_PROGRESS = 1206, ID_CANCEL = 1207;
@@ -58,7 +62,7 @@ struct UiState {
     HWND bRunAll = nullptr, bCleanup = nullptr, bRunRed = nullptr;
     HWND bWinOld = nullptr, bTools = nullptr, bStandby = nullptr;
     HWND chkRestore = nullptr, chkTi = nullptr, chkRed = nullptr;
-    HWND chkForce = nullptr, chkOwned = nullptr;
+    HWND chkForce = nullptr, chkOwned = nullptr, chkAllUsers = nullptr;
     HWND progress = nullptr, chkVerbose = nullptr, bCancel = nullptr;
     HWND mainHwnd = nullptr;
     DWORD uiThreadId = 0;
@@ -75,6 +79,7 @@ struct UiState {
     bool winreChecked = false, winreOk = true;
     bool includeRed = false; // opt-in: let tier=red actions run (skipped otherwise)
     bool verbose = false;    // per-action target and timing in the log (saved as a preference)
+    bool allUsers = false;   // also apply HKCU actions to every user hive (1.24)
 // Cleanup pass switches: closing a program that holds a binary is always the user's call.
 bool forceClose = false;     // terminate whatever holds a file (also asks nicely first)
 bool ownedFiles = false;     // delete Windows-owned binaries too, not just third-party ones
@@ -162,7 +167,7 @@ struct UiJob {
 static void setRunControlsEnabled(bool enabled) {
     for (HWND c : {g.bPreview, g.bApply, g.bUndo, g.bReport, g.bRunAll, g.bCleanup,
                    g.bRunRed, g.bWinOld, g.bTools, g.bStandby, g.chkRestore, g.chkTi,
-                   g.chkRed, g.chkForce, g.chkOwned, g.groups, g.list, g.filter})
+                   g.chkRed, g.chkForce, g.chkOwned, g.chkAllUsers, g.groups, g.list, g.filter})
         if (c) EnableWindow(c, enabled ? TRUE : FALSE);
     if (g.bCancel) EnableWindow(g.bCancel, enabled ? FALSE : TRUE);
 }
@@ -587,8 +592,10 @@ static void layout(HWND hwnd) {
     by += chkH + 4;
     // The cleanup switches live with the cleanup button's row: both decide what "delete the
     // disabled ones" is allowed to touch.
-    MoveWindow(g.chkForce, cx, by, halfW, chkH, TRUE);
-    MoveWindow(g.chkOwned, cx + halfW + 6, by, rightHalf, chkH, TRUE);
+    int thirdW = (cw - 12) / 3;
+    MoveWindow(g.chkForce, cx, by, thirdW, chkH, TRUE);
+    MoveWindow(g.chkOwned, cx + thirdW + 6, by, thirdW, chkH, TRUE);
+    if (g.chkAllUsers) MoveWindow(g.chkAllUsers, cx + 2 * (thirdW + 6), by, cw - 2 * (thirdW + 6), chkH, TRUE);
     by += chkH + 4;
     int bw = (cw - 3 * 6) / 4;
     MoveWindow(g.bPreview, cx, by, bw, btnH, TRUE);
@@ -897,9 +904,9 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& sel, const
     // on the worker thread. The UI keeps pumping; Cancel stops between actions and
     // the journal stays valid, so a partial run is undoable and reported as partial.
     std::vector<const Action*> runSel = sel;
-    bool snapRed = g.includeRed, snapVerbose = g.verbose;
+    bool snapRed = g.includeRed, snapVerbose = g.verbose, snapAllUsers = g.allUsers;
     bool snapRestore = g.makeRestorePoint;
-    runWorker(hwnd, [runSel, winreOk, snapRed, snapVerbose, snapRestore]() {
+    runWorker(hwnd, [runSel, winreOk, snapRed, snapVerbose, snapRestore, snapAllUsers]() {
         std::wstring jdir = dataDir() + L"\\journal";
         ensureDir(jdir);
         g.journalPath = newJournalPath(jdir);
@@ -995,6 +1002,14 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& sel, const
                 }
                 yieldBetweenActions();
             }
+        }
+        if (snapAllUsers && !cancelled) {
+            uiLog(1, L"all-users: applying HKCU actions to every user hive + Default...");
+            Journal aj;
+            std::wstring ajp = newJournalPath(jdir);
+            bool aopened = aj.open(ajp);
+            applyAllUsers(g.m, runSel, false, aopened ? &aj : nullptr, LogFn{uiLog});
+            if (aopened) { aj.close(); if (!dropEmptyJournal(ajp)) uiLog(1, L"all-users journal: " + ajp); }
         }
         tiEnd(ti);
         vrun.summary(g.applied, g.failed, skipped, cancelled);
@@ -1694,8 +1709,10 @@ static void openWinOldDialog(HWND parent) {
             DestroyWindow(dlg);
             continue;
         }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
     EnableWindow(parent, TRUE);
     SetForegroundWindow(parent);
@@ -1715,6 +1732,10 @@ static const int TL_EXTPROF = 2122, TL_STANDBY = 2123, TL_CLOSE = 2124, TL_DIREC
 static const int TL_C_STARTUP = 2131, TL_C_CLEANUP = 2132, TL_C_APPS = 2133, TL_C_REG = 2134;
 static const int TL_C_CTX = 2135, TL_C_SVC = 2136, TL_C_OPT = 2137, TL_EXP_SET = 2138;
 static const int TL_IMP_SET = 2139, TL_ABOUT = 2140;
+static const int TL_C_RESTORE = 2141, TL_C_TASKS = 2142, TL_C_FW = 2143, TL_C_DISK = 2144;
+static const int TL_C_PRIV = 2145, TL_OFFLINE = 2146, TL_UPDATE = 2147, TL_HTML = 2148;
+static const int TL_LANG_CB = 2149, TL_CHK_UPDATE = 2150, TL_NOSCAN = 2151;
+static const int TL_MOTW = 2152, TL_STRIPMOTW = 2153;
 
 // ---- AtlasKit 1.18.0 Suites modal dialog (Latency, Autoruns, Power, Caches, Network, GPU, Export/Import, Backup) ----
 static const int ST_LOG = 2401, ST_LAT = 2402, ST_AUTO = 2403, ST_PWR = 2404, ST_UNPARK = 2405, ST_PWR_RST = 2406;
@@ -2174,8 +2195,10 @@ static void openDirectIoDialog(HWND parent) {
             DestroyWindow(dlg);
             continue;
         }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
     EnableWindow(parent, TRUE);
     SetForegroundWindow(parent);
@@ -2492,8 +2515,10 @@ static void openSuitesDialog(HWND parent) {
             DestroyWindow(dlg);
             continue;
         }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
     EnableWindow(parent, TRUE);
     SetForegroundWindow(parent);
@@ -2506,7 +2531,8 @@ static void openSuitesDialog(HWND parent) {
 // Every scan/apply runs on the worker thread via runWorker(); log lines are
 // marshalled to the dialog with WM_AK_LOG, Cancel is live, close is blocked
 // while busy. No centre ever blocks the UI thread.
-enum CentreKind { CK_APPS, CK_STARTUP, CK_CLEANUP, CK_REGORPHAN, CK_CONTEXT, CK_SVCAUTO };
+enum CentreKind { CK_APPS, CK_STARTUP, CK_CLEANUP, CK_REGORPHAN, CK_CONTEXT, CK_SVCAUTO,
+                  CK_RESTORE, CK_TASKS, CK_FIREWALL, CK_DISK, CK_PRIVACY };
 static const int CT_LIST = 2501, CT_SEARCH = 2502, CT_SCAN = 2503, CT_PRIMARY = 2504;
 static const int CT_SECONDARY = 2505, CT_EXTRA = 2506, CT_CANCEL = 2507, CT_CLOSE = 2508;
 static const int CT_LOG = 2509, CT_DETAIL = 2510, CT_PROG = 2511;
@@ -2519,18 +2545,25 @@ struct CentreDlgState {
     std::vector<CentreRow> rows;
     std::vector<int> visible;  // row indices currently shown (filter)
     std::wstring svcPreset;
+    std::wstring diskDir;
+    int privacyScore = -1;
     bool closed = false;
 };
 static CentreDlgState* gCt = nullptr;
 
-static const wchar_t* centreTitle(CentreKind k) {
+static std::wstring centreTitle(CentreKind k) {
     switch (k) {
-    case CK_APPS: return L"AtlasKit - Tile App Restore";
-    case CK_STARTUP: return L"AtlasKit - Startup Manager";
-    case CK_CLEANUP: return L"AtlasKit - Cleanup Centre";
-    case CK_REGORPHAN: return L"AtlasKit - Registry Orphan Cleaner (report-first)";
-    case CK_CONTEXT: return L"AtlasKit - Context Menu Manager";
-    default: return L"AtlasKit - Services Intelligent Configurator";
+    case CK_APPS: return tr(L"centre_apps");
+    case CK_STARTUP: return tr(L"centre_startup");
+    case CK_CLEANUP: return tr(L"centre_cleanup");
+    case CK_REGORPHAN: return tr(L"centre_registry");
+    case CK_CONTEXT: return tr(L"centre_context");
+    case CK_RESTORE: return tr(L"centre_restore");
+    case CK_TASKS: return tr(L"centre_tasks");
+    case CK_FIREWALL: return tr(L"centre_firewall");
+    case CK_DISK: return tr(L"centre_disk");
+    case CK_PRIVACY: return tr(L"centre_privacy");
+    default: return tr(L"centre_services");
     }
 }
 static void centreButtons(CentreKind k, const wchar_t*& primary, const wchar_t*& secondary,
@@ -2550,6 +2583,21 @@ static void centreButtons(CentreKind k, const wchar_t*& primary, const wchar_t*&
         extra = L""; break;
     case CK_CONTEXT:
         primary = L"Turn ON ticked"; secondary = L"Turn OFF ticked";
+        extra = L""; break;
+    case CK_RESTORE:
+        primary = L"Delete ticked points"; secondary = L"Create restore point";
+        extra = L"Storage / protection"; break;
+    case CK_TASKS:
+        primary = L"Disable ticked"; secondary = L"Enable ticked";
+        extra = L"Run ticked now"; break;
+    case CK_FIREWALL:
+        primary = L"Remove ticked"; secondary = L"Add block for exe...";
+        extra = L"Audit hosts file"; break;
+    case CK_DISK:
+        primary = L"Delete ticked (Recycle Bin)"; secondary = L"Choose folder...";
+        extra = L"Export report"; break;
+    case CK_PRIVACY:
+        primary = L"Tick fixing groups"; secondary = L"Export HTML report";
         extra = L""; break;
     default:
         primary = L"Apply ticked diff"; secondary = L"Apply all recommended";
@@ -2637,14 +2685,30 @@ static void centreScan(CentreDlgState* st) {
     CentreKind kind = st->kind;
     auto rows = std::make_shared<std::vector<CentreRow>>();
     auto preset = std::make_shared<std::wstring>();
+    auto score = std::make_shared<int>(-1);
+    std::wstring diskDir = st->diskDir;
     LogFn cap = centreLog(st);
-    runWorker(st->dlgHwnd, [kind, rows, preset, cap]() {
+    runWorker(st->dlgHwnd, [kind, rows, preset, score, diskDir, cap]() {
         switch (kind) {
         case CK_APPS: *rows = scanAppRestore(g.m, cap); break;
         case CK_STARTUP: *rows = scanStartup(cap); break;
         case CK_CLEANUP: *rows = scanCleanupCentre(cap); break;
         case CK_REGORPHAN: *rows = scanRegOrphans(cap); break;
         case CK_CONTEXT: *rows = scanContextMenu(g.m, cap); break;
+        case CK_RESTORE: *rows = scanRestorePoints(cap); break;
+        case CK_TASKS: *rows = scanTasksCentre(cap); break;
+        case CK_FIREWALL: *rows = scanFirewallHosts(cap); break;
+        case CK_DISK: {
+            std::wstring dir = diskDir;
+            if (dir.empty()) {
+                wchar_t buf[MAX_PATH] = {0};
+                GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH);
+                dir = buf[0] ? buf : L"C:\\";
+            }
+            *rows = scanDiskUsage(dir, cap).rows;
+            break;
+        }
+        case CK_PRIVACY: *rows = scanPrivacyDashboard(cap, *score); break;
         case CK_SVCAUTO: {
             SvcAutoResult rec = svcAutoRecommend(g.m, cap);
             *rows = rec.diff;
@@ -2654,9 +2718,10 @@ static void centreScan(CentreDlgState* st) {
             break;
         }
         }
-    }, [st, rows, preset]() {
+    }, [st, rows, preset, score]() {
         st->rows = *rows;
         st->svcPreset = *preset;
+        st->privacyScore = *score;
         centreRender(st);
     });
 }
@@ -2742,8 +2807,10 @@ static bool promptAddStartup(HWND parent, AddStartupState& st) {
                                GetModuleHandleW(nullptr), nullptr);
     MSG msg;
     while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
     gAddSu = nullptr;
     return st.ok;
@@ -2796,6 +2863,145 @@ static void centrePrimary(CentreDlgState* st, bool secondary, bool extra) {
                   [st]() { centreScan(st); });
         return;
     }
+    // ---- 1.24 centres ----
+    if (kind == CK_RESTORE || kind == CK_TASKS || kind == CK_FIREWALL ||
+        kind == CK_DISK || kind == CK_PRIVACY) {
+        if (kind == CK_DISK && secondary) {
+            std::wstring dir = pickFolderDialog(dlg, L"Choose folder to analyze:");
+            if (!dir.empty()) { st->diskDir = dir; centreScan(st); }
+            return;
+        }
+        if (kind == CK_FIREWALL && secondary) {
+            wchar_t file[MAX_PATH] = {0};
+            OPENFILENAMEW ofn{};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = dlg;
+            ofn.lpstrFilter = L"Programs (*.exe)\0*.exe\0All files\0*.*\0";
+            ofn.lpstrFile = file;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            ofn.lpstrTitle = L"Choose program to block outbound";
+            if (!GetOpenFileNameW(&ofn)) return;
+            std::wstring exe = file;
+            std::wstring jp2;
+            auto j2 = centreJournal(jp2);
+            runWorker(dlg, [exe, j2, jp2, cap]() {
+                addFirewallBlock(exe, false, jp2.empty() ? nullptr : j2.get(), cap);
+                j2->close();
+                if (!jp2.empty()) dropEmptyJournal(jp2);
+            }, [st]() { centreScan(st); });
+            return;
+        }
+        if (kind == CK_PRIVACY && !secondary && !extra) {
+            // Tick the fixing groups for ticked leaks in the main checklist.
+            int groups = 0;
+            for (const auto& r : st->rows) {
+                if (!r.checked) continue;
+                size_t p = r.id.find(L"--group ");
+                if (p == std::wstring::npos) continue;
+                std::wstring grp = trim(r.id.substr(p + 8));
+                size_t sp = grp.find(L' ');
+                if (sp != std::wstring::npos) grp = grp.substr(0, sp);
+                for (const auto& a : g.m.actions)
+                    if (lower(a.group) == lower(grp)) {
+                        g.checkedOn.insert(a.id);
+                        g.checkedOff.erase(a.id);
+                    }
+                ++groups;
+                centreAppendLog(st, 1, L"privacy: ticked fixing group " + grp);
+            }
+            populate();
+            centreAppendLog(st, 1, format(L"privacy: %d fixing group(s) ticked in the main "
+                                          L"window - close this centre and Apply checked",
+                                          groups));
+            return;
+        }
+        bool destructive124 = (kind == CK_RESTORE && !secondary && !extra) ||
+                              (kind == CK_DISK && !secondary && !extra) ||
+                              (kind == CK_FIREWALL && !secondary && !extra);
+        if (destructive124 && ids->empty()) {
+            MessageBoxW(dlg, L"Nothing ticked.", L"AtlasKit", MB_ICONINFORMATION);
+            return;
+        }
+        if (destructive124) {
+            const wchar_t* q =
+                kind == CK_RESTORE ? L"Delete the ticked restore points?\n\nThis is "
+                                     L"permanent. The newest point is kept."
+                : kind == CK_DISK ? L"Send the ticked items to the Recycle Bin?"
+                                  : L"Remove the ticked firewall rules / hosts entries?\n\n"
+                                    L"The hosts file is backed up first.";
+            if (MessageBoxW(dlg, q, L"AtlasKit", MB_ICONWARNING | MB_YESNO |
+                                                     MB_DEFBUTTON2) != IDYES)
+                return;
+        }
+        std::wstring jp2;
+        auto j2 = centreJournal(jp2);
+        std::wstring diskDir = st->diskDir;
+        runWorker(dlg, [kind, ids, secondary, extra, j2, jp2, diskDir, cap]() {
+            Journal* jptr = jp2.empty() ? nullptr : j2.get();
+            switch (kind) {
+            case CK_RESTORE:
+                if (extra) {
+                    restoreStorageReport(cap);
+                    cap.info(L"restore: use Tools > System Restore Policy or "
+                             L"--protection on|off to toggle protection per drive");
+                } else if (secondary) {
+                    createNamedRestorePoint(L"AtlasKit manual restore point", false, cap);
+                } else {
+                    deleteRestorePoints(*ids, true, false, jptr, cap);
+                }
+                break;
+            case CK_TASKS:
+                setTasksState(*ids, extra ? L"run" : (secondary ? L"enable" : L"disable"),
+                              false, jptr, cap);
+                break;
+            case CK_FIREWALL:
+                if (extra) {
+                    auditHostsFile(cap);
+                } else {
+                    std::vector<std::wstring> fw, hosts;
+                    for (const auto& id : *ids) {
+                        if (iStartsWith(id, L"fw:")) fw.push_back(id.substr(3));
+                        else if (iStartsWith(id, L"hosts:")) hosts.push_back(id.substr(6));
+                    }
+                    if (!fw.empty()) removeFirewallRules(fw, false, jptr, cap);
+                    if (!hosts.empty()) removeHostsDomains(hosts, false, jptr, cap);
+                }
+                break;
+            case CK_DISK:
+                if (extra) {
+                    std::wstring dir = diskDir;
+                    if (dir.empty()) {
+                        wchar_t buf[MAX_PATH] = {0};
+                        GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH);
+                        dir = buf[0] ? buf : L"C:\\";
+                    }
+                    DiskScan scan = scanDiskUsage(dir, cap);
+                    ensureDir(dataDir());
+                    exportDiskReport(scan, dir,
+                                     dataDir() + L"\\disk-report-" + nowStamp() + L".txt",
+                                     cap);
+                } else {
+                    deleteDiskItems(*ids, false, jptr, cap);
+                }
+                break;
+            case CK_PRIVACY:
+                if (secondary) {
+                    ensureDir(dataDir());
+                    std::wstring path = dataDir() + L"\\atlaskit-report-" + nowStamp() +
+                                        L".html";
+                    if (writeHtmlReport(g.m, path, cap))
+                        ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr,
+                                      SW_SHOWNORMAL);
+                }
+                break;
+            default: break;
+            }
+            j2->close();
+            if (!jp2.empty() && !dropEmptyJournal(jp2)) cap.info(L"journal: " + jp2);
+        }, [st]() { centreScan(st); });
+        return;
+    }
     bool destructive = (kind == CK_CLEANUP && !extra) || (kind == CK_REGORPHAN && !secondary);
     if (destructive && ids->empty() && !(kind == CK_CLEANUP && secondary)) {
         MessageBoxW(dlg, L"Nothing ticked.", L"AtlasKit", MB_ICONINFORMATION);
@@ -2842,6 +3048,10 @@ static void centrePrimary(CentreDlgState* st, bool secondary, bool extra) {
             break;
         case CK_SVCAUTO:
             break;
+        default:
+            // 1.24 centres (restore/tasks/firewall/disk/privacy) run through
+            // centreApply124 above; nothing to do on this path.
+            break;
         }
         j->close();
         if (!jp.empty() && !dropEmptyJournal(jp)) cap.info(L"journal: " + jp);
@@ -2855,21 +3065,23 @@ static LRESULT CALLBACK CentreWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         st->dlgHwnd = hwnd;
         BOOL dark = g.dark ? TRUE : FALSE;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
-        CreateWindowExW(0, L"STATIC", L"Filter:", WS_CHILD | WS_VISIBLE, 12, 14, 44, 20,
+        CreateWindowExW(0, L"STATIC", tr(L"filter").c_str(), WS_CHILD | WS_VISIBLE, 12, 14, 44, 20,
                         hwnd, nullptr, nullptr, nullptr);
         st->search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                      WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 58, 10, 420, 24,
                                      hwnd, (HMENU)CT_SEARCH, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Scan / Refresh", WS_CHILD | WS_VISIBLE,
+        CreateWindowExW(0, L"BUTTON", tr(L"scan_refresh").c_str(), WS_CHILD | WS_VISIBLE,
                         490, 10, 140, 26, hwnd, (HMENU)CT_SCAN, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Cancel run", WS_CHILD | WS_VISIBLE,
+        CreateWindowExW(0, L"BUTTON", tr(L"cancel_run").c_str(), WS_CHILD | WS_VISIBLE,
                         642, 10, 110, 26, hwnd, (HMENU)CT_CANCEL, nullptr, nullptr);
         st->list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, nullptr,
                                    WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS,
                                    12, 44, 900, 300, hwnd, (HMENU)CT_LIST, nullptr, nullptr);
         SendMessageW(st->list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
                      LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
-        const wchar_t* cols[4] = {L"Item", L"State / Size", L"Detail", L"Target / Command"};
+        std::wstring colNames[4] = {tr(L"item"), tr(L"state_size"), tr(L"detail"), tr(L"target")};
+        const wchar_t* cols[4] = {colNames[0].c_str(), colNames[1].c_str(),
+                                  colNames[2].c_str(), colNames[3].c_str()};
         int widths[4] = {300, 150, 190, 252};
         for (int i = 0; i < 4; ++i) {
             LVCOLUMNW col{};
@@ -2890,7 +3102,7 @@ static LRESULT CALLBACK CentreWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (extra[0])
             CreateWindowExW(0, L"BUTTON", extra, WS_CHILD | WS_VISIBLE,
                             492, 390, 200, 32, hwnd, (HMENU)CT_EXTRA, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE,
+        CreateWindowExW(0, L"BUTTON", tr(L"close").c_str(), WS_CHILD | WS_VISIBLE,
                         802, 390, 110, 32, hwnd, (HMENU)CT_CLOSE, nullptr, nullptr);
         st->prog = CreateWindowExW(0, PROGRESS_CLASSW, nullptr,
                                    WS_CHILD | WS_VISIBLE | PBS_MARQUEE, 12, 428, 900, 12,
@@ -2995,7 +3207,10 @@ static void openCentreDialog(HWND parent, CentreKind kind) {
     int x = pr.left + ((pr.right - pr.left) - w) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
     EnableWindow(parent, FALSE);
-    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AtlasKitCentre", centreTitle(kind),
+    std::wstring title = centreTitle(kind);
+    DWORD exStyle = WS_EX_DLGMODALFRAME |
+                    (languageIsRtl(currentLanguage()) ? WS_EX_LAYOUTRTL : 0);
+    HWND dlg = CreateWindowExW(exStyle, L"AtlasKitCentre", title.c_str(),
                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                                x, y, w, h, parent, nullptr, GetModuleHandleW(nullptr),
                                nullptr);
@@ -3006,8 +3221,10 @@ static void openCentreDialog(HWND parent, CentreKind kind) {
             DestroyWindow(dlg);
             continue;
         }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
     EnableWindow(parent, TRUE);
     SetForegroundWindow(parent);
@@ -3261,8 +3478,10 @@ static void openOptimizationDialog(HWND parent) {
             DestroyWindow(dlg);
             continue;
         }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
     EnableWindow(parent, TRUE);
     SetForegroundWindow(parent);
@@ -3270,19 +3489,127 @@ static void openOptimizationDialog(HWND parent) {
 }
 
 // ---- About (Shternware co-branding) ----
+static Gdiplus::Image* g_aboutLogo = nullptr;
+static LRESULT CALLBACK AboutWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        FillRect(dc, &rc, g.dark ? g.bg : GetSysColorBrush(COLOR_WINDOW));
+        if (g_aboutLogo) {
+            Gdiplus::Graphics gfx(dc);
+            int w = rc.right - 48;
+            int h = w * 491 / 1580;  // logo aspect
+            if (h > 150) { h = 150; w = h * 1580 / 491; }
+            gfx.DrawImage(g_aboutLogo, 24, 18, w, h);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, g.dark ? C_TEXT : GetSysColor(COLOR_WINDOWTEXT));
+        SetBkColor(dc, g.dark ? C_BG : GetSysColor(COLOR_WINDOW));
+        return (LRESULT)(g.dark ? g.bg : GetSysColorBrush(COLOR_WINDOW));
+    }
+    case WM_DRAWITEM:
+        return SendMessageW(g.mainHwnd, WM_DRAWITEM, wp, lp);
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDCANCEL || LOWORD(wp) == IDOK) DestroyWindow(hwnd);
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 static void openAboutDialog(HWND parent) {
-    std::wstring text =
+    static bool regged = false;
+    if (!regged) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = AboutWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = g.bg;
+        wc.lpszClassName = L"AtlasKitAbout";
+        RegisterClassExW(&wc);
+        regged = true;
+    }
+    // Load embedded Shternware logo PNG (RCDATA) once via GDI+.
+    if (!g_aboutLogo) {
+        static ULONG_PTR gdipToken = 0;
+        Gdiplus::GdiplusStartupInput in;
+        if (Gdiplus::GdiplusStartup(&gdipToken, &in, nullptr) == Gdiplus::Ok) {
+            HRSRC res = FindResourceW(nullptr, L"SHTERNWARE_LOGO", RT_RCDATA);
+            if (res) {
+                HGLOBAL hg = LoadResource(nullptr, res);
+                DWORD sz = SizeofResource(nullptr, res);
+                const void* data = LockResource(hg);
+                if (data && sz) {
+                    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, sz);
+                    if (mem) {
+                        void* dst = GlobalLock(mem);
+                        memcpy(dst, data, sz);
+                        GlobalUnlock(mem);
+                        IStream* stream = nullptr;
+                        if (CreateStreamOnHGlobal(mem, TRUE, &stream) == S_OK) {
+                            g_aboutLogo = Gdiplus::Image::FromStream(stream);
+                            stream->Release();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    int w = 640, h = 560;
+    RECT pr{}; GetWindowRect(parent, &pr);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AtlasKitAbout",
+                               L"About AtlasKit",
+                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                               pr.left + ((pr.right - pr.left) - w) / 2,
+                               pr.top + ((pr.bottom - pr.top) - h) / 2, w, h, parent,
+                               nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!dlg) return;
+    int textY = g_aboutLogo ? 190 : 24;
+    std::wstring body =
         L"AtlasKit " AK_VERSION L"\n"
-        L"by Shternware by Merkosoft - Software that shines.\n\n"
-        L"Windows 11 AI removal, telemetry removal and performance tweaks in one "
-        L"dependency-free Win32 executable. Every change is journalled; if AtlasKit "
-        L"cannot put something back, it says so before it runs.\n\n"
-        L"Manifest: " + std::to_wstring(g.m.groups.size()) + L" groups, " +
-        std::to_wstring(g.m.actions.size()) + L" actions.\n"
-        L"Data: " + dataDir() + L" (journal, settings, backups)\n\n"
-        L"No warranty. Use at your own risk.";
-    MessageBoxW(parent, text.c_str(), L"About AtlasKit - Shternware by Merkosoft",
-                MB_ICONINFORMATION | MB_OK);
+        L"Shternware by Merkosoft - Software that shines.\n\n" +
+        format(L"%d groups, %d actions. Every change is journalled "
+               L"and undoable.\n\n", (int)g.m.groups.size(),
+               (int)g.m.actions.size()) +
+        L"Windows 11 AI removal & tweaks: privacy, debloat, services, context "
+        L"menu, cleanup, startup, registry orphans, optimization, offline "
+        L"image mode, multi-user apply, restore points, scheduled tasks, "
+        L"firewall + hosts, disk analyzer and a privacy dashboard.\n\n"
+        L"Beginner-first: Preview shows exactly what will change before "
+        L"anything runs. Red-tier actions are off until you opt in.\n\n"
+        L"Updates: gitlab.com/ibay770/atlaskit";
+    CreateWindowExW(0, L"STATIC", body.c_str(), WS_CHILD | WS_VISIBLE, 24, textY,
+                    w - 48, h - textY - 70, dlg, nullptr, nullptr, nullptr);
+    CreateWindowExW(0, L"BUTTON", tr(L"close").c_str(),
+                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, w - 144, h - 56, 120, 32,
+                    dlg, (HMENU)IDOK, nullptr, nullptr);
+    themeButtons(dlg);
+    EnableWindow(parent, FALSE);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            DestroyWindow(dlg);
+            continue;
+        }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(parent, TRUE);
+    SetForegroundWindow(parent);
 }
 
 
@@ -3290,6 +3617,7 @@ struct ToolsDlgState {
     HWND mainHwnd = nullptr, dlgHwnd = nullptr;
     HWND edText = nullptr, chkApplyNow = nullptr, edDriftTime = nullptr;
     HWND chkKeepFiles = nullptr, chkNoReboot = nullptr, cbHist = nullptr;
+    HWND cbLang = nullptr, chkUpdate = nullptr;
     std::vector<HistoryItem> history;
     bool applyAfterClose = false;
     bool closed = false;
@@ -3437,7 +3765,7 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         CreateWindowExW(0, L"BUTTON", L"Direct I/O Optimizer...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  500, 164, 32, hwnd, (HMENU)TL_DIRECTIO, nullptr, nullptr);
         CreateWindowExW(0, L"BUTTON", L"System Suites...",        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 182, 500, 150, 32, hwnd, (HMENU)TL_SUITES,   nullptr, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Extract Profiles...",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 338, 500, 156, 32, hwnd, (HMENU)TL_EXTPROF,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Clear Standby RAM",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 500, 500, 156, 32, hwnd, (HMENU)TL_STANDBY,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", tr(L"standby").c_str(),       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 500, 500, 156, 32, hwnd, (HMENU)TL_STANDBY,  nullptr, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Close",                   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 662, 500, 130, 32, hwnd, (HMENU)TL_CLOSE,    nullptr, nullptr);
 
         // Row 7 (1.23 centres): startup, cleanup, apps, registry, context, services
@@ -3454,6 +3782,44 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         CreateWindowExW(0, L"BUTTON", L"About AtlasKit",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 522, 578, 164, 32, hwnd, (HMENU)TL_ABOUT,   nullptr, nullptr);
         CreateWindowExW(0, L"STATIC", L"Shternware by Merkosoft - Software that shines.",
                         WS_CHILD | WS_VISIBLE, 692, 586, 100, 28, hwnd, nullptr, nullptr, nullptr);
+        // Row 9 (1.24 centres): restore points, tasks, firewall+hosts, disk, privacy, offline
+        CreateWindowExW(0, L"BUTTON", tr(L"restore_points").c_str(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  616, 124, 32, hwnd, (HMENU)TL_C_RESTORE, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", tr(L"tasks_centre").c_str(),   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 142, 616, 124, 32, hwnd, (HMENU)TL_C_TASKS,   nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", tr(L"firewall_hosts").c_str(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 272, 616, 124, 32, hwnd, (HMENU)TL_C_FW,      nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", tr(L"disk_analyzer").c_str(),  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 402, 616, 130, 32, hwnd, (HMENU)TL_C_DISK,    nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", tr(L"privacy_dash").c_str(),   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 538, 616, 124, 32, hwnd, (HMENU)TL_C_PRIV,    nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", tr(L"offline_image").c_str(),  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 668, 616, 124, 32, hwnd, (HMENU)TL_OFFLINE,   nullptr, nullptr);
+        // Row 10 (1.24): update check, HTML report, language picker, startup update opt-in
+        CreateWindowExW(0, L"BUTTON", tr(L"check_update").c_str(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12, 654, 164, 32, hwnd, (HMENU)TL_UPDATE, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"HTML Report", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 182, 654, 130, 32, hwnd, (HMENU)TL_HTML, nullptr, nullptr);
+        CreateWindowExW(0, L"STATIC", tr(L"language").c_str(), WS_CHILD | WS_VISIBLE, 322, 662, 70, 20, hwnd, nullptr, nullptr, nullptr);
+        st->cbLang = CreateWindowExW(0, L"COMBOBOX", nullptr,
+                                     WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
+                                     396, 656, 150, 120, hwnd, (HMENU)TL_LANG_CB, nullptr, nullptr);
+        SendMessageW(st->cbLang, CB_ADDSTRING, 0, (LPARAM)L"English");
+        SendMessageW(st->cbLang, CB_ADDSTRING, 0, (LPARAM)L"Русский");
+        SendMessageW(st->cbLang, CB_ADDSTRING, 0, (LPARAM)L"עברית");
+        SendMessageW(st->cbLang, CB_SETCURSEL, (WPARAM)currentLanguage(), 0);
+        st->chkUpdate = CreateWindowExW(0, L"BUTTON",
+                                        L"Check for updates at startup (off by default)",
+                                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                        556, 660, 240, 22, hwnd, (HMENU)TL_CHK_UPDATE,
+                                        nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON",
+                        L"Remove all scanning & logging (Windows + browsers) - tick full set",
+                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12, 692, 780, 32, hwnd,
+                        (HMENU)TL_NOSCAN, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON",
+                        L"Disable Mark of the Web blocking (Winaero-style) - tick set",
+                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12, 730, 386, 32, hwnd,
+                        (HMENU)TL_MOTW, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON",
+                        L"Strip Mark of the Web from a folder...",
+                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 406, 730, 386, 32, hwnd,
+                        (HMENU)TL_STRIPMOTW, nullptr, nullptr);
+        SendMessageW(st->chkUpdate, BM_SETCHECK,
+                     lower(settingGet(L"updateCheck", L"off")) == L"on" ? BST_CHECKED
+                                                                        : BST_UNCHECKED, 0);
 
         for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
             SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
@@ -3483,6 +3849,236 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (id == TL_C_SVC)     { openCentreDialog(hwnd, CK_SVCAUTO); return 0; }
         if (id == TL_C_OPT)     { openOptimizationDialog(hwnd); return 0; }
         if (id == TL_ABOUT)     { openAboutDialog(hwnd); return 0; }
+        if (id == TL_NOSCAN) {
+            if (MessageBoxW(hwnd,
+                    L"Tick the full scanning/logging removal set?\n\n"
+                    L"This includes RED-tier actions: Defender real-time/cloud/"
+                    L"behaviour scanning, SmartScreen and browser Safe Browsing "
+                    L"are turned OFF. You lose malware/phishing protection until "
+                    L"you Undo. Nothing runs until you Apply checked in the main "
+                    L"window (Preview first).",
+                    L"AtlasKit - Remove all scanning & logging",
+                    MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                return 0;
+            int ticked = 0;
+            for (const auto& a : g.m.actions) {
+                if (isNoscanPresetAction(a)) {
+                    g.checkedOn.insert(a.id);
+                    g.checkedOff.erase(a.id);
+                    ++ticked;
+                }
+            }
+            g.includeRed = true;
+            if (g.chkRed) SendMessageW(g.chkRed, BM_SETCHECK, BST_CHECKED, 0);
+            populate();
+            uiLog(2, format(L"noscan master toggle: %d action(s) ticked "
+                            L"(incl. red tier) - Preview, then Apply checked", ticked));
+            MessageBoxW(hwnd, format(L"%d actions ticked in the main window.\n\n"
+                                     L"Close Tools, Preview, then Apply checked.",
+                                     ticked).c_str(),
+                        L"AtlasKit", MB_ICONINFORMATION);
+            return 0;
+        }
+        if (id == TL_MOTW) {
+            if (MessageBoxW(hwnd,
+                    L"Tick the Mark of the Web blocking-off set (Winaero-style)?\n\n"
+                    L"Downloaded files stop being tagged with their zone of origin "
+                    L"and the Open File security warning goes away. RED tier: "
+                    L"SmartScreen and Office Protected View lose the origin "
+                    L"signal. Nothing runs until you Apply checked in the main "
+                    L"window (Preview first). Files already tagged need "
+                    L"Strip Mark of the Web / the Unblock context-menu verb.",
+                    L"AtlasKit - Disable Mark of the Web blocking",
+                    MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                return 0;
+            int ticked = 0;
+            for (const auto& a : g.m.actions) {
+                if (isMotwToggleAction(a)) {
+                    g.checkedOn.insert(a.id);
+                    g.checkedOff.erase(a.id);
+                    ++ticked;
+                }
+            }
+            g.includeRed = true;
+            if (g.chkRed) SendMessageW(g.chkRed, BM_SETCHECK, BST_CHECKED, 0);
+            populate();
+            uiLog(2, format(L"motw toggle: %d action(s) ticked (incl. red tier) "
+                            L"- Preview, then Apply checked", ticked));
+            MessageBoxW(hwnd, format(L"%d actions ticked in the main window.\n\n"
+                                     L"Close Tools, Preview, then Apply checked.",
+                                     ticked).c_str(),
+                        L"AtlasKit", MB_ICONINFORMATION);
+            return 0;
+        }
+        if (id == TL_STRIPMOTW) {
+            std::wstring dir = pickFolderDialog(
+                hwnd, L"Choose folder to strip Mark of the Web from (recursive):");
+            if (dir.empty()) return 0;
+            auto rc = std::make_shared<int>(0);
+            runWorker(hwnd, [dir, rc]() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                *rc = stripMotw(dir, true, true, nullptr, cap);
+            }, [hwnd, dir, rc]() {
+                if (*rc != 0) {
+                    MessageBoxW(hwnd, L"Strip scan failed - see the log.",
+                                L"AtlasKit - Strip Mark of the Web", MB_ICONWARNING);
+                    return;
+                }
+                if (MessageBoxW(hwnd,
+                        L"Dry-run report is in the log. Strip Zone.Identifier "
+                        L"from every tagged file under that folder?\n\n"
+                        L"This is NOT undoable.",
+                        L"AtlasKit - Strip Mark of the Web",
+                        MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                    return;
+                runWorker(hwnd, [dir]() {
+                    LogFn cap;
+                    cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                    std::wstring jdir = dataDir() + L"\\journal";
+                    ensureDir(jdir);
+                    std::wstring jp = newJournalPath(jdir);
+                    Journal j;
+                    bool opened = j.open(jp);
+                    stripMotw(dir, true, false, opened ? &j : nullptr, cap);
+                    if (opened) {
+                        j.close();
+                        if (!dropEmptyJournal(jp)) uiLog(1, L"journal: " + jp);
+                    }
+                });
+            });
+            return 0;
+        }
+        if (id == TL_C_RESTORE) { openCentreDialog(hwnd, CK_RESTORE); return 0; }
+        if (id == TL_C_TASKS)   { openCentreDialog(hwnd, CK_TASKS); return 0; }
+        if (id == TL_C_FW)      { openCentreDialog(hwnd, CK_FIREWALL); return 0; }
+        if (id == TL_C_DISK)    { openCentreDialog(hwnd, CK_DISK); return 0; }
+        if (id == TL_C_PRIV)    { openCentreDialog(hwnd, CK_PRIVACY); return 0; }
+        if (id == TL_LANG_CB && HIWORD(wp) == CBN_SELCHANGE) {
+            int sel = (int)SendMessageW(st->cbLang, CB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel <= 2) {
+                setLanguage((Lang)sel);
+                uiLog(1, std::wstring(L"language: ") +
+                             languageCode((Lang)sel) +
+                             L" (new windows use it; restart for the main window)");
+                MessageBoxW(hwnd, L"Language saved. New dialogs use it now; "
+                                  L"restart AtlasKit for the main window.",
+                            L"AtlasKit", MB_ICONINFORMATION);
+            }
+            return 0;
+        }
+        if (id == TL_CHK_UPDATE) {
+            bool on = SendMessageW(st->chkUpdate, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            settingPut(L"updateCheck", on ? L"on" : L"off");
+            uiLog(1, on ? L"update check at startup: ON (check only, never auto-install)"
+                        : L"update check at startup: OFF");
+            return 0;
+        }
+        if (id == TL_HTML) {
+            ensureDir(dataDir());
+            std::wstring path = dataDir() + L"\\atlaskit-report-" + nowStamp() + L".html";
+            runWorker(hwnd, [path]() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                if (writeHtmlReport(g.m, path, cap))
+                    ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr,
+                                  SW_SHOWNORMAL);
+            });
+            return 0;
+        }
+        if (id == TL_UPDATE) {
+            auto info = std::make_shared<UpdateInfo>();
+            runWorker(hwnd, [info]() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                *info = checkForUpdate(cap);
+            }, [hwnd, info]() {
+                if (!info->reachable) {
+                    MessageBoxW(hwnd, (L"Could not check for updates.\n\n" + info->error).c_str(),
+                                L"AtlasKit - Updates", MB_ICONWARNING);
+                    return;
+                }
+                if (!info->newer) {
+                    MessageBoxW(hwnd, (L"AtlasKit " AK_VERSION L" is up to date "
+                                       L"(latest: " + info->latestTag + L").").c_str(),
+                                L"AtlasKit - Updates", MB_ICONINFORMATION);
+                    return;
+                }
+                std::wstring q = L"AtlasKit " + info->latestTag + L" is available "
+                                 L"(you have " AK_VERSION L").\n\nDownload the installer "
+                                 L"now? It is SHA-256 verified when the release notes "
+                                 L"carry a hash, and nothing installs automatically.";
+                if (MessageBoxW(hwnd, q.c_str(), L"AtlasKit - Updates",
+                                MB_ICONQUESTION | MB_YESNO) != IDYES)
+                    return;
+                auto got = std::make_shared<std::wstring>();
+                runWorker(hwnd, [info, got]() {
+                    LogFn cap;
+                    cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                    *got = downloadUpdate(*info, true, dataDir() + L"\\updates", cap);
+                }, [hwnd, got]() {
+                    if (got->empty()) {
+                        MessageBoxW(hwnd, L"Download failed or hash mismatch - "
+                                          L"see the log. Nothing was run.",
+                                    L"AtlasKit - Updates", MB_ICONERROR);
+                        return;
+                    }
+                    std::wstring q2 = L"Downloaded and verified:\n" + *got +
+                                      L"\n\nRun the installer now?";
+                    if (MessageBoxW(hwnd, q2.c_str(), L"AtlasKit - Updates",
+                                    MB_ICONQUESTION | MB_YESNO) == IDYES)
+                        ShellExecuteW(nullptr, L"open", got->c_str(), nullptr, nullptr,
+                                      SW_SHOWNORMAL);
+                });
+            });
+            return 0;
+        }
+        if (id == TL_OFFLINE) {
+            std::wstring dir = pickFolderDialog(
+                hwnd, L"Choose mounted Windows image root (e.g. D:\\ or D:\\Windows):");
+            if (dir.empty()) return 0;
+            auto sel = checkedActions();
+            if (sel.empty()) {
+                for (const auto& a : g.m.actions)
+                    if (a.usable() && a.defaultOn) sel.push_back(&a);
+            }
+            bool snapRed = g.includeRed;
+            auto rc = std::make_shared<int>(0);
+            // Dry-run report first, always.
+            runWorker(hwnd, [dir, sel, snapRed, rc]() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                *rc = offlineApply(g.m, sel, dir, true, snapRed, nullptr, cap);
+            }, [hwnd, dir, sel, snapRed, rc]() {
+                if (*rc != 0) {
+                    MessageBoxW(hwnd, L"That folder does not look like a Windows "
+                                      L"install - see the log. Nothing was written.",
+                                L"AtlasKit - Offline Image", MB_ICONWARNING);
+                    return;
+                }
+                std::wstring q = format(
+                    L"Dry-run report is in the log (%d checked/default action(s)).\n\n"
+                    L"Apply into the offline image at %s?\n\nHive backups are copied "
+                    L"first; undo with --offline-undo. The image must not be booted.",
+                    (int)sel.size(), dir.c_str());
+                if (MessageBoxW(hwnd, q.c_str(), L"AtlasKit - Offline Image",
+                                MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                    return;
+                runWorker(hwnd, [dir, sel, snapRed]() {
+                    LogFn cap;
+                    cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                    std::wstring jdir = dataDir() + L"\\journal";
+                    ensureDir(jdir);
+                    std::wstring jp = newJournalPath(jdir);
+                    Journal j;
+                    bool opened = j.open(jp);
+                    offlineApply(g.m, sel, dir, false, snapRed,
+                                 opened ? &j : nullptr, cap);
+                    if (opened) {
+                        j.close();
+                        if (!dropEmptyJournal(jp)) uiLog(1, L"journal: " + jp);
+                    }
+                });
+            });
+            return 0;
+        }
+
         if (id == TL_EXP_SET) {
             std::wstring dir = pickFolderDialog(hwnd, L"Choose folder for settings export:");
             if (dir.empty()) return 0;
@@ -3797,7 +4393,7 @@ static void openToolsDialog(HWND parent) {
     gTl = &st;
     RECT pr{};
     GetWindowRect(parent, &pr);
-    int w = 820, h = 660;
+    int w = 820, h = 830;
     int x = pr.left + ((pr.right - pr.left) - w) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
     EnableWindow(parent, FALSE);
@@ -3812,8 +4408,10 @@ static void openToolsDialog(HWND parent) {
             DestroyWindow(dlg);
             continue;
         }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
     EnableWindow(parent, TRUE);
     SetForegroundWindow(parent);
@@ -3844,25 +4442,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.status = CreateWindowExW(0, L"EDIT", nullptr,
                                    WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_BORDER, 0, 0,
                                    0, 0, hwnd, (HMENU)ID_STATUS, nullptr, nullptr);
-        g.bPreview = CreateWindowExW(0, L"BUTTON", L"Preview", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        g.bPreview = CreateWindowExW(0, L"BUTTON", tr(L"preview").c_str(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                      0, 0, 0, 0, hwnd, (HMENU)ID_PREVIEW, nullptr, nullptr);
-        g.bApply = CreateWindowExW(0, L"BUTTON", L"Apply checked", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        g.bApply = CreateWindowExW(0, L"BUTTON", tr(L"apply_checked").c_str(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                    0, 0, 0, 0, hwnd, (HMENU)ID_APPLY, nullptr, nullptr);
-        g.bUndo = CreateWindowExW(0, L"BUTTON", L"Undo last run", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        g.bUndo = CreateWindowExW(0, L"BUTTON", tr(L"undo_last").c_str(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                   0, 0, 0, 0, hwnd, (HMENU)ID_UNDO, nullptr, nullptr);
-        g.bReport = CreateWindowExW(0, L"BUTTON", L"Status report", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        g.bReport = CreateWindowExW(0, L"BUTTON", tr(L"status_report").c_str(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                     0, 0, 0, 0, hwnd, (HMENU)ID_REPORT, nullptr, nullptr);
-        g.bRunAll = CreateWindowExW(0, L"BUTTON", L"Run everything", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        g.bRunAll = CreateWindowExW(0, L"BUTTON", tr(L"run_everything").c_str(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                                     0, 0, 0, 0, hwnd, (HMENU)ID_RUN_ALL, nullptr, nullptr);
         // The red tier on its own: the opt-in checkbox still decides whether it may run, but
         // this is the one click that says "do the high-impact half and nothing else".
         g.bRunRed = CreateWindowExW(0, L"BUTTON", L"Run red tier", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                                     0, 0, 0, 0, hwnd, (HMENU)ID_RUN_RED, nullptr, nullptr);
-        g.bCleanup = CreateWindowExW(0, L"BUTTON", L"Cleanup disabled", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        g.bCleanup = CreateWindowExW(0, L"BUTTON", tr(L"cleanup_disabled").c_str(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                                      0, 0, 0, 0, hwnd, (HMENU)ID_CLEANUP, nullptr, nullptr);
         g.bWinOld = CreateWindowExW(0, L"BUTTON", L"Windows.old...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                                     0, 0, 0, 0, hwnd, (HMENU)ID_WINOLD, nullptr, nullptr);
-        g.bTools = CreateWindowExW(0, L"BUTTON", L"Tools & Presets...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        g.bTools = CreateWindowExW(0, L"BUTTON", tr(L"tools").c_str(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                                    0, 0, 0, 0, hwnd, (HMENU)ID_TOOLS, nullptr, nullptr);
         g.bStandby = CreateWindowExW(0, L"BUTTON", L"Clear Standby RAM", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                                      0, 0, 0, 0, hwnd, (HMENU)ID_STANDBY, nullptr, nullptr);
@@ -3894,8 +4492,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
                                      (HMENU)ID_CHK_OWNED, nullptr, nullptr);
         SendMessageW(g.chkOwned, BM_SETCHECK, g.ownedFiles ? BST_CHECKED : BST_UNCHECKED, 0);
+        g.allUsers = lower(settingGet(L"allUsers", L"off")) == L"on";
+        g.chkAllUsers = CreateWindowExW(0, L"BUTTON", tr(L"all_users").c_str(),
+                                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0,
+                                        hwnd, (HMENU)ID_CHK_ALLUSERS, nullptr, nullptr);
+        SendMessageW(g.chkAllUsers, BM_SETCHECK, g.allUsers ? BST_CHECKED : BST_UNCHECKED, 0);
         g.verbose = lower(settingGet(L"verbose", L"off")) == L"on";
-        g.chkVerbose = CreateWindowExW(0, L"BUTTON", L"Verbose log",
+        g.chkVerbose = CreateWindowExW(0, L"BUTTON", tr(L"verbose_log").c_str(),
                                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
                                        (HMENU)ID_CHK_VERBOSE, nullptr, nullptr);
         SendMessageW(g.chkVerbose, BM_SETCHECK, g.verbose ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -3910,13 +4513,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g.progress, PBM_SETBARCOLOR, 0, (LPARAM)C_GREEN);
         SendMessageW(g.progress, PBM_SETPOS, 0, 0);
         g.mainHwnd = hwnd;
-        g.bCancel = CreateWindowExW(0, L"BUTTON", L"Cancel run", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        g.bCancel = CreateWindowExW(0, L"BUTTON", tr(L"cancel_run").c_str(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                                     0, 0, 0, 0, hwnd, (HMENU)ID_CANCEL, nullptr, nullptr);
         EnableWindow(g.bCancel, FALSE); // live only while a worker run is in flight
 
         for (HWND c : {g.groups, g.filter, g.list, g.logView, g.status, g.bPreview, g.bApply, g.bUndo,
                        g.bReport, g.bRunAll, g.bCleanup, g.bRunRed, g.bWinOld, g.bTools, g.bStandby,
-                       g.chkRestore, g.chkTi, g.chkRed, g.chkForce, g.chkOwned, g.chkVerbose,
+                       g.chkRestore, g.chkTi, g.chkRed, g.chkForce, g.chkOwned, g.chkVerbose, g.chkAllUsers,
                        g.bCancel})
             SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
 
@@ -3968,6 +4571,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                           L"valid, so Undo reverts the partial run. A single long action\n"
                           L"(AppX/DISM/restore point) finishes first - the log heartbeat\n"
                           L"names what it is waiting on.");
+        addTip(g.chkAllUsers, L"Also apply HKCU tweaks to every user hive + the Default "
+                              L"profile (loaded under temp keys, journalled per user). "
+                              L"Logged-on users are covered by the normal apply.");
         addTip(g.chkVerbose, L"Live verbose mode: each action's start, target, result, time\n"
                              L"and ETA in the log, plus a summary with the slowest actions,\n"
                              L"teed to a verbose-<stamp>.log file next to the journal.");
@@ -4008,7 +4614,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ListView_SetExtendedListViewStyle(g.list,
                                           LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
 
-        SendMessageW(g.groups, LB_ADDSTRING, 0, (LPARAM)L"All groups");
+        SendMessageW(g.groups, LB_ADDSTRING, 0, (LPARAM)tr(L"all_groups").c_str());
         for (const auto& gr : g.m.groups) {
             std::wstring label = gr.title;
             SendMessageW(g.groups, LB_ADDSTRING, 0, (LPARAM)label.c_str());
@@ -4018,7 +4624,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         applyTheme(hwnd);
         themeButtons(hwnd);
         populate();
-        uiLog(1, L"AtlasKit ready. Preview first, then Apply checked - or Run everything in one pass.");
+        uiLog(1, tr(L"ready"));
+        if (runningInWinPE()) {
+            uiLog(2, L"WinPE detected: use Tools & Presets > Offline Image to apply "
+                     L"tweaks into a mounted Windows install (host registry untouched)");
+            runWorker(hwnd, []() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                detectOfflineInstalls(cap);
+            });
+        } else if (lower(settingGet(L"updateCheck", L"off")) == L"on") {
+            runWorker(hwnd, []() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                checkForUpdate(cap);
+            });
+        }
         return 0;
     }
     case WM_AK_LOG: {
@@ -4122,6 +4741,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                  L"heartbeat on long actions, summary + slowest, teed to a "
                                  L"verbose-<stamp>.log next to the journal (saved as a preference)"
                                : L"verbose log: off - saved as a preference");
+            return 0;
+        }
+        if (id == ID_CHK_ALLUSERS) {
+            g.allUsers = SendMessageW(g.chkAllUsers, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            settingPut(L"allUsers", g.allUsers ? L"on" : L"off");
+            uiLog(1, g.allUsers ? L"all-users HKCU apply: ON" : L"all-users HKCU apply: OFF");
             return 0;
         }
         if (id == ID_CANCEL) {
@@ -4361,7 +4986,12 @@ static int probeTips() {
         g.checkedOff.erase(probe->id);
         std::string id;
         ascii(probe->id, id);
-        printf("centres 6 list dialogs + optimization + about present\n");
+        printf("centres 11 list dialogs + optimization + about present\n");
+    printf("allusers %s\n", g.chkAllUsers && IsWindow(g.chkAllUsers) ? "present" : "missing");
+    printf("i18n keys=%d lang=%s rtl=%d\n", i18nKeyCount(),
+           languageCode(currentLanguage()) == std::wstring(L"he") ? "he" :
+           languageCode(currentLanguage()) == std::wstring(L"ru") ? "ru" : "en",
+           languageIsRtl(currentLanguage()) ? 1 : 0);
     printf("tickkeep %s %s (unticked before=%d after filter=%d)\n", tickOk ? "ok" : "FAIL",
                id.c_str(), (int)before, (int)after);
         populate();
@@ -4372,7 +5002,20 @@ static int probeTips() {
 int runGui(HINSTANCE inst, const Manifest& m, const LogFn* sharedLog) {
     g.uiThreadId = GetCurrentThreadId();
     g.m = m;
-    g.bg = CreateSolidBrush(C_BG);
+    // DPI: manifest declares PerMonitorV2; set it programmatically too for
+    // hosts that strip manifests (WinPE shells). Failure is harmless.
+    if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+        using PFN = BOOL(WINAPI*)(HANDLE);
+        if (auto fn = (PFN)GetProcAddress(user32, "SetProcessDpiAwarenessContext"))
+            fn((HANDLE)-4);  // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    }
+    // High contrast: respect the system theme instead of the dark palette.
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
+        (hc.dwFlags & HCF_HIGHCONTRASTON))
+        g.dark = false;
+    g.bg = CreateSolidBrush(g.dark ? C_BG : GetSysColor(COLOR_WINDOW));
     g.bgPanel = CreateSolidBrush(C_PANEL);
     g.bgLog = CreateSolidBrush(C_BG);
 
@@ -4419,8 +5062,10 @@ int runGui(HINSTANCE inst, const Manifest& m, const LogFn* sharedLog) {
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+        if (!IsDialogMessageW(hwnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
     return 0;
 }

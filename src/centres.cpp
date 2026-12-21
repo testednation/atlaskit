@@ -1598,6 +1598,7 @@ std::vector<CtxGroup> ctxGroups(const Manifest& m) {
         {L"w10t.context.firewall.block", L"Block program in Windows Firewall", true},
         {L"w10t.context.firewall.unblock", L"Unblock program in Windows Firewall", true},
         {L"w10t.context.notepad", L"Open with Notepad", true},
+        {L"w10t.context.unblock", L"Remove Mark of the Web (Unblock)", true},
         {L"w10t.context.wmp", L"Remove Windows Media Player verbs", false},
         {L"w10t.context.photos", L"Hide Photos 'Edit' verb", false},
         {L"w10t.context.paint", L"Block Paint 'Edit' verb", false},

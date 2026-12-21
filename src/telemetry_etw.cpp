@@ -805,6 +805,18 @@ SpyVerifyReport runSpyVerify(bool emitJson, const LogFn& log) {
         {L"AI/Spying", L"Activity Feed / Timeline Off",  HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\System", L"EnableActivityFeed", 0, L"--apply --group anc-privacy"},
         {L"AI/Spying", L"Upload User Activities Off",    HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\System", L"UploadUserActivities", 0, L"--apply --group anc-privacy"},
         {L"AI/Spying", L"Typing/Input Telemetry Off",    HKEY_CURRENT_USER,  L"SOFTWARE\\Microsoft\\InputPersonalization", L"RestrictImplicitTextCollection", 1, L"--apply --group anc-privacy"},
+        {L"Scanning",  L"Defender Real-Time Monitoring Off", HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection", L"DisableRealtimeMonitoring", 1, L"--apply --group noscan-defender (red)"},
+        {L"Scanning",  L"Defender Cloud Reporting Off",      HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet", L"SpynetReporting", 0, L"--apply --group noscan-defender (red)"},
+        {L"Scanning",  L"SmartScreen App Policy Off",       HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\System", L"EnableSmartScreen", 0, L"--apply --group noscan-windows (red)"},
+        {L"Browser",   L"Edge DiagnosticData Off",          HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"DiagnosticData", 0, L"--apply --group noscan-edge"},
+        {L"Browser",   L"Edge SmartScreen Off",             HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"SmartScreenEnabled", 0, L"--apply --group noscan-edge (red)"},
+        {L"Browser",   L"Edge Shopping Assistant Off",      HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"EdgeShoppingAssistantEnabled", 0, L"--apply --group noscan-edge"},
+        {L"Browser",   L"Chrome Metrics Reporting Off",     HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Google\\Chrome", L"MetricsReportingEnabled", 0, L"--apply --group noscan-chrome"},
+        {L"Browser",   L"Chrome Safe Browsing Level 0",     HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Google\\Chrome", L"SafeBrowsingProtectionLevel", 0, L"--apply --group noscan-chrome (red)"},
+        {L"Browser",   L"Chrome Password Leak Detection Off",HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Google\\Chrome", L"PasswordLeakDetectionEnabled", 0, L"--apply --group noscan-chrome"},
+        {L"Browser",   L"Firefox Telemetry Off",            HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Mozilla\\Firefox", L"DisableTelemetry", 1, L"--apply --group noscan-firefox"},
+        {L"Browser",   L"Firefox Studies Off",              HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Mozilla\\Firefox", L"DisableFirefoxStudies", 1, L"--apply --group noscan-firefox"},
+        {L"Browser",   L"Firefox Safe Browsing Lookups Off",HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Mozilla\\Firefox", L"DisableSafeBrowsing", 1, L"--apply --group noscan-firefox (red)"},
     };
     for (const auto& c : kChecks) {
         DWORD v = 0;

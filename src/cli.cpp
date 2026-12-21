@@ -10,6 +10,8 @@
 #include "runner.h"
 #include "optimize.h"
 #include "centres.h"
+#include "centres2.h"
+#include "i18n.h"
 
 namespace {
 using namespace ak;
@@ -671,6 +673,9 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--apps-list", L"--store-recovery", L"--cleanup-scan", L"--reg-orphans",
             L"--svc-auto", L"--context-menu", L"--ram-watch-loop", L"--clean", L"--kill",
             L"--startup-elevated",
+            L"--all-users", L"--offline-detect", L"--check-update", L"--download-update",
+            L"--privacy-dashboard", L"--hosts-audit", L"--i18n-test", L"--keep-newest",
+            L"--recursive",
             L"-h", L"-v", L"-y",
         };
         static const wchar_t* kValued[] = {
@@ -693,6 +698,12 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--reg-orphans-clean", L"--context-menu-on", L"--context-menu-off",
             L"--export-settings", L"--import-settings", L"--ram-watcher",
             L"--auto-cleanup",
+            L"--offline", L"--offline-undo", L"--undo-all-users",
+            L"--restore-points", L"--restore-name", L"--restore-delete",
+            L"--restore-max", L"--protection", L"--tasks",
+            L"--firewall", L"--firewall-block", L"--firewall-remove",
+            L"--hosts", L"--hosts-remove", L"--disk-analyze", L"--disk-delete",
+            L"--disk-report", L"--report-html", L"--download-dir", L"--strip-motw",
         };
         for (int i = 1; i < argc; ++i) {
             std::wstring t = argv[i];
@@ -810,7 +821,10 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"  --hwscan                     hardware & OS snapshot (CPU, RAM, GPU, SSD, VBS/HAGS/UCPD)");
         log.info(L"  --score                      0-100 optimization score across 5 categories");
         log.info(L"  --recommend                  hardware-aware tweak recommendations");
-        log.info(L"  --preset NAME                starter | gaming | privacy | debloat (combine with --dry-run/--apply)");
+        log.info(L"  --preset NAME                starter | gaming | privacy | debloat | noscan | motw");
+        log.info(L"                               noscan = Remove all scanning & logging (Windows + browsers),");
+        log.info(L"                               motw = Disable Mark of the Web blocking (Winaero-style);");
+        log.info(L"                               both dry-run unless --apply --include-red --yes");
         log.info(L"  --clear-standby              flush standby memory list natively (NtSetSystemInformation)");
         log.info(L"  --history                    list all active and undone change journals");
         log.info(L"  --extract-profiles DIR       dump all embedded .conf profile files to DIR");
@@ -907,6 +921,36 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"  --auto-cleanup on|off        weekly scheduled silent /clean task");
         log.info(L"  /clean  /kill                automation switches: silent safe cleanup / RAM trim");
         log.info(L"                               (--clean / --kill spellings work too; --dry-run previews)");
+        log.info(L"  --offline DIR [--group G]    apply into a mounted Windows image (hives loaded");
+        log.info(L"                               under temp keys; dry-run unless --apply; backup first)");
+        log.info(L"  --offline-detect             list other Windows installs (WinPE rescue)");
+        log.info(L"  --offline-undo BACKUPDIR     restore offline hive backups");
+        log.info(L"  --all-users [--group G]      HKCU tweaks to every user hive + Default [--dry-run]");
+        log.info(L"  --undo-all-users [JOURNAL]   undo an all-users journal (hives reloaded)");
+        log.info(L"  --check-update               latest GitLab release vs this version (no download)");
+        log.info(L"  --download-update            check + download setup (explicit; SHA-256 verified)");
+        log.info(L"  --restore-points list|create|delete|storage");
+        log.info(L"                               restore point manager [--restore-name N]");
+        log.info(L"                               [--restore-delete ID[,ID]] [--keep-newest] [--dry-run]");
+        log.info(L"  --restore-max SIZE           max shadow storage, e.g. 10GB [--dry-run]");
+        log.info(L"  --protection on|off          System Protection on the OS drive [--dry-run]");
+        log.info(L"  --tasks list|disable|enable|run [ID...]");
+        log.info(L"                               scheduled-tasks centre; telemetry tasks flagged,");
+        log.info(L"                               XML backup before changes [--dry-run]");
+        log.info(L"  --firewall list              AtlasKit block rules + outbound allow/block summary");
+        log.info(L"  --firewall-block EXE         add outbound block rule [--dry-run]");
+        log.info(L"  --firewall-remove NAME       delete block rule [--dry-run]");
+        log.info(L"  --hosts list                 hosts entries (managed block marked)");
+        log.info(L"  --hosts-audit                duplicates/conflicts + telemetry block state");
+        log.info(L"  --hosts-remove DOMAIN        remove hosts entry (backup first) [--dry-run]");
+        log.info(L"  --disk-analyze DIR           biggest folders/files + extension totals");
+        log.info(L"  --disk-delete PATH           recycle one analyzed item [--dry-run]");
+        log.info(L"  --disk-report FILE           with --disk-analyze: also write a text report");
+        log.info(L"  --privacy-dashboard          privacy score + per-check PASS/LEAK rows");
+        log.info(L"  --report-html FILE           self-contained HTML privacy + applied-state report");
+        log.info(L"  --strip-motw PATH            remove Zone.Identifier (Mark of the Web) from file/folder");
+        log.info(L"                               [--recursive] [--dry-run]  NOT undoable");
+        log.info(L"  --i18n-test                  UI string table evidence (EN/RU/HE, CLI stays EN)");
         return 0;
     }
 
@@ -1004,11 +1048,38 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
     }
     if (hasFlag(argc, argv, L"--preset")) {
         std::wstring pname = trim(flagValue(argc, argv, L"--preset"));
+        if (lower(pname) == L"noscan" || lower(pname) == L"motw") {
+            bool motw = lower(pname) == L"motw";
+            std::vector<const Action*> raw;
+            for (const auto& a : m.actions)
+                if (motw ? isMotwToggleAction(a) : isNoscanPresetAction(a))
+                    raw.push_back(&a);
+            RunGates gates;
+            gates.redAllowed = true;
+            gates.assumeYes = assumeYes;
+            gates.winreOk = true;
+            std::vector<HeldBack> held;
+            auto sel = arbitrateByTarget(raw, held, gates);
+            for (const auto& h : held) log.warn(conflictLine(h));
+            log.info(format(L"preset '%s': %s (%d action(s), %d held back)",
+                            pname.c_str(),
+                            motw ? L"Disable Mark of the Web blocking (Winaero-style)"
+                                 : L"Remove all scanning & logging (Windows + browsers)",
+                            (int)sel.size(), (int)held.size()));
+            bool runDry = dry || !hasFlag(argc, argv, L"--apply");
+            if (!runDry && !(expert && assumeYes)) {
+                log.err(L"preset contains red-tier actions: add --include-red --yes "
+                        L"to apply for real (dry-run is the default)");
+                return 2;
+            }
+            return runApply(sel, runDry, true, wantPoint, wantTi, assumeYes,
+                            verbose, e, log);
+        }
         HardwareInfo hw = scanHardware();
         std::wstring desc;
         auto sel = selectPreset(m, pname, hw, expert, desc);
         if (desc.empty()) {
-            log.err(L"unknown preset: " + pname + L" (use starter | gaming | privacy | debloat)");
+            log.err(L"unknown preset: " + pname + L" (use starter | gaming | privacy | debloat | noscan | motw)");
             return 2;
         }
         log.info(format(L"preset '%s': %s (%d action(s))", pname.c_str(), desc.c_str(),
@@ -1568,6 +1639,242 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         if (opened) { j.close(); dropEmptyJournal(jp); }
         log.info(L"auto-cleanup: " + st);
         return ok ? 0 : 3;
+    }
+
+    // ---- 1.24.0 centres round 2 ----
+    if (hasFlag(argc, argv, L"--strip-motw")) {
+        std::wstring path = trim(flagValue(argc, argv, L"--strip-motw"));
+        if (path.empty()) { log.err(L"--strip-motw needs a file or folder path"); return 2; }
+        bool runDry = dry || !hasFlag(argc, argv, L"--apply");
+        Journal j; std::wstring jp = openCentreJournal();
+        bool opened = !runDry && j.open(jp);
+        int rc = stripMotw(path, hasFlag(argc, argv, L"--recursive"), runDry,
+                           opened ? &j : nullptr, log);
+        if (opened) { j.close(); if (!dropEmptyJournal(jp)) log.info(L"journal: " + jp); }
+        if (runDry) log.info(L"strip-motw: dry-run only - add --apply to strip for real");
+        return rc;
+    }
+    if (hasFlag(argc, argv, L"--i18n-test")) {
+        log.info(format(L"i18n: %d keys, language=%s (CLI stays EN)", i18nKeyCount(),
+                        languageCode(currentLanguage())));
+        log.info(L"i18n en: " + trIn(Lang::EN, L"apply_checked") + L" / " +
+                 trIn(Lang::EN, L"privacy_dash"));
+        log.info(L"i18n ru: " + trIn(Lang::RU, L"apply_checked") + L" / " +
+                 trIn(Lang::RU, L"privacy_dash"));
+        log.info(L"i18n he: " + trIn(Lang::HE, L"apply_checked") + L" / " +
+                 trIn(Lang::HE, L"privacy_dash") + L" (rtl=" +
+                 (languageIsRtl(Lang::HE) ? L"yes" : L"no") + L")");
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--offline-detect")) {
+        log.info(std::wstring(L"offline-detect: WinPE=") +
+                 (runningInWinPE() ? L"yes" : L"no"));
+        auto found = detectOfflineInstalls(log);
+        log.info(format(L"offline-detect: %d candidate install(s)", (int)found.size()));
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--offline-undo")) {
+        std::wstring dir = trim(flagValue(argc, argv, L"--offline-undo"));
+        if (dir.empty()) { log.err(L"--offline-undo needs a backup directory"); return 2; }
+        return offlineUndo(dir, log);
+    }
+    if (hasFlag(argc, argv, L"--offline")) {
+        std::wstring dir = trim(flagValue(argc, argv, L"--offline"));
+        if (dir.empty()) { log.err(L"--offline needs a mounted Windows directory"); return 2; }
+        auto sel = selectActions(m, groups, applyAll || wantAll || !groups.empty());
+        if (applyAll) {
+            RunGates gates;
+            gates.redAllowed = expert;
+            gates.assumeYes = assumeYes;
+            gates.winreOk = true;  // offline image: host WinRE is irrelevant
+            std::vector<HeldBack> held;
+            sel = arbitrateByTarget(sel, held, gates);
+            for (const auto& h : held) log.warn(conflictLine(h));
+        }
+        bool runDry = dry || !hasFlag(argc, argv, L"--apply");
+        Journal j; std::wstring jp = openCentreJournal();
+        bool opened = !runDry && j.open(jp);
+        int rc = offlineApply(m, sel, dir, runDry, expert, opened ? &j : nullptr, log);
+        if (opened) { j.close(); if (!dropEmptyJournal(jp)) log.info(L"journal: " + jp); }
+        return rc;
+    }
+    if (hasFlag(argc, argv, L"--undo-all-users")) {
+        std::wstring jp = trim(flagValue(argc, argv, L"--undo-all-users"));
+        if (jp.empty()) jp = Journal::latestPath();
+        if (jp.empty()) { log.err(L"no journal found"); return 2; }
+        return undoAllUsers(jp, log);
+    }
+    if (hasFlag(argc, argv, L"--all-users")) {
+        auto sel = selectActions(m, groups, applyAll || wantAll || !groups.empty());
+        Journal j; std::wstring jp = openCentreJournal();
+        bool opened = !dry && j.open(jp);
+        int rc = applyAllUsers(m, sel, dry, opened ? &j : nullptr, log);
+        if (opened) { j.close(); if (!dropEmptyJournal(jp)) log.info(L"journal: " + jp); }
+        return rc;
+    }
+    if (hasFlag(argc, argv, L"--check-update") || hasFlag(argc, argv, L"--download-update")) {
+        UpdateInfo info = checkForUpdate(log);
+        if (!info.reachable) return 3;
+        if (hasFlag(argc, argv, L"--download-update")) {
+            if (!info.newer && !assumeYes) {
+                log.info(L"update download: already up to date (add --yes to download anyway)");
+                return 0;
+            }
+            std::wstring destDir = trim(flagValue(argc, argv, L"--download-dir"));
+            if (destDir.empty()) destDir = dataDir() + L"\\updates";
+            std::wstring got = downloadUpdate(info, true, destDir, log);
+            if (got.empty()) return 3;
+            log.info(L"update download: ready at " + got +
+                     L" - run it yourself when ready (never auto-installed)");
+        }
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--restore-points")) {
+        std::wstring mode = lower(trim(flagValue(argc, argv, L"--restore-points")));
+        if (mode.empty() || mode == L"list") { printRows(scanRestorePoints(log)); return 0; }
+        if (mode == L"create")
+            return createNamedRestorePoint(trim(flagValue(argc, argv, L"--restore-name")),
+                                           dry, log);
+        if (mode == L"storage") return restoreStorageReport(log);
+        if (mode == L"delete") {
+            auto ids = flagValues(argc, argv, L"--restore-delete");
+            if (ids.empty()) {
+                log.err(L"--restore-points delete needs --restore-delete ID[,ID] "
+                        L"(see --restore-points list)");
+                return 2;
+            }
+            if (!dry && !assumeYes) {
+                log.err(L"deleting restore points is permanent; add --yes to confirm, "
+                        L"or --dry-run to preview");
+                return 2;
+            }
+            Journal j; std::wstring jp = openCentreJournal();
+            bool opened = !dry && j.open(jp);
+            int rc = deleteRestorePoints(ids, hasFlag(argc, argv, L"--keep-newest"),
+                                         dry, opened ? &j : nullptr, log);
+            if (opened) { j.close(); dropEmptyJournal(jp); }
+            return rc;
+        }
+        log.err(L"unknown --restore-points mode: " + mode + L" (list|create|delete|storage)");
+        return 2;
+    }
+    if (hasFlag(argc, argv, L"--restore-max")) {
+        std::wstring sz = trim(flagValue(argc, argv, L"--restore-max"));
+        if (sz.empty()) { log.err(L"--restore-max needs a size, e.g. 10GB"); return 2; }
+        return setRestoreMaxStorage(L"", sz, dry, log);
+    }
+    if (hasFlag(argc, argv, L"--protection")) {
+        std::wstring mode = lower(trim(flagValue(argc, argv, L"--protection")));
+        if (mode != L"on" && mode != L"off") {
+            log.err(L"--protection takes on|off");
+            return 2;
+        }
+        return setSystemProtection(L"", mode == L"on", dry, log);
+    }
+    if (hasFlag(argc, argv, L"--tasks")) {
+        std::wstring mode = lower(trim(flagValue(argc, argv, L"--tasks")));
+        if (mode.empty() || mode == L"list") { printRows(scanTasksCentre(log)); return 0; }
+        if (mode == L"telemetry") {
+            std::vector<std::wstring> ids;
+            for (const auto& r : scanTasksCentre(log))
+                if (r.checked) ids.push_back(r.id);
+            Journal j; std::wstring jp = openCentreJournal();
+            bool opened = !dry && j.open(jp);
+            int rc = setTasksState(ids, L"disable", dry, opened ? &j : nullptr, log);
+            if (opened) { j.close(); dropEmptyJournal(jp); }
+            return rc;
+        }
+        // Remaining bare tokens after the mode are task ids.
+        std::vector<std::wstring> ids;
+        for (int i = 1; i < argc; ++i)
+            if (_wcsicmp(argv[i], L"--tasks") == 0) {
+                for (int k = i + 2; k < argc; ++k)
+                    if (argv[k][0] != L'-') ids.push_back(argv[k]);
+                break;
+            }
+        if (ids.empty()) {
+            log.err(L"--tasks " + mode + L" needs task id(s) (see --tasks list), "
+                    L"or use --tasks telemetry for the flagged set");
+            return 2;
+        }
+        Journal j; std::wstring jp = openCentreJournal();
+        bool opened = !dry && j.open(jp);
+        int rc = setTasksState(ids, mode, dry, opened ? &j : nullptr, log);
+        if (opened) { j.close(); if (!dropEmptyJournal(jp)) log.info(L"journal: " + jp); }
+        return rc;
+    }
+    if (hasFlag(argc, argv, L"--firewall")) {
+        std::wstring mode = lower(trim(flagValue(argc, argv, L"--firewall")));
+        if (mode.empty() || mode == L"list") { printRows(scanFirewallHosts(log)); return 0; }
+        log.err(L"--firewall takes list (use --firewall-block EXE / --firewall-remove NAME)");
+        return 2;
+    }
+    if (hasFlag(argc, argv, L"--firewall-block")) {
+        Journal j; std::wstring jp = openCentreJournal();
+        bool opened = !dry && j.open(jp);
+        int rc = addFirewallBlock(trim(flagValue(argc, argv, L"--firewall-block")), dry,
+                                  opened ? &j : nullptr, log);
+        if (opened) { j.close(); dropEmptyJournal(jp); }
+        return rc;
+    }
+    if (hasFlag(argc, argv, L"--firewall-remove")) {
+        Journal j; std::wstring jp = openCentreJournal();
+        bool opened = !dry && j.open(jp);
+        int rc = removeFirewallRules(
+            {trim(flagValue(argc, argv, L"--firewall-remove"))}, dry,
+            opened ? &j : nullptr, log);
+        if (opened) { j.close(); dropEmptyJournal(jp); }
+        return rc;
+    }
+    if (hasFlag(argc, argv, L"--hosts-audit")) {
+        int findings = auditHostsFile(log);
+        return findings < 0 ? 3 : 0;
+    }
+    if (hasFlag(argc, argv, L"--hosts")) {
+        std::wstring mode = lower(trim(flagValue(argc, argv, L"--hosts")));
+        if (mode.empty() || mode == L"list") { printRows(scanFirewallHosts(log)); return 0; }
+        log.err(L"--hosts takes list (use --hosts-audit / --hosts-remove DOMAIN)");
+        return 2;
+    }
+    if (hasFlag(argc, argv, L"--hosts-remove")) {
+        Journal j; std::wstring jp = openCentreJournal();
+        bool opened = !dry && j.open(jp);
+        int rc = removeHostsDomains(
+            flagValues(argc, argv, L"--hosts-remove"), dry, opened ? &j : nullptr, log);
+        if (opened) { j.close(); dropEmptyJournal(jp); }
+        return rc;
+    }
+    if (hasFlag(argc, argv, L"--disk-analyze")) {
+        std::wstring dir = trim(flagValue(argc, argv, L"--disk-analyze"));
+        if (dir.empty()) { log.err(L"--disk-analyze needs a folder"); return 2; }
+        DiskScan scan = scanDiskUsage(dir, log);
+        std::wstring report = trim(flagValue(argc, argv, L"--disk-report"));
+        if (!report.empty()) exportDiskReport(scan, dir, report, log);
+        return scan.rows.empty() ? 3 : 0;
+    }
+    if (hasFlag(argc, argv, L"--disk-delete")) {
+        std::wstring p = trim(flagValue(argc, argv, L"--disk-delete"));
+        if (p.empty()) { log.err(L"--disk-delete needs a path"); return 2; }
+        if (!dry && !assumeYes) {
+            log.err(L"--disk-delete recycles the item; add --yes to confirm, "
+                    L"or --dry-run to preview");
+            return 2;
+        }
+        Journal j; std::wstring jp = openCentreJournal();
+        bool opened = !dry && j.open(jp);
+        int rc = deleteDiskItems({p}, dry, opened ? &j : nullptr, log);
+        if (opened) { j.close(); dropEmptyJournal(jp); }
+        return rc;
+    }
+    if (hasFlag(argc, argv, L"--privacy-dashboard")) {
+        int score = 0;
+        printRows(scanPrivacyDashboard(log, score));
+        return score == 100 ? 0 : 3;
+    }
+    if (hasFlag(argc, argv, L"--report-html")) {
+        std::wstring path = trim(flagValue(argc, argv, L"--report-html"));
+        if (path.empty()) { log.err(L"--report-html needs a file path"); return 2; }
+        return writeHtmlReport(m, path, log) ? 0 : 3;
     }
 
     // ---- 1.22.0 Optimization suite (clean-room Win10Tweaker-category equivalents) ----
