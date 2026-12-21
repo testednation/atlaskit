@@ -956,15 +956,15 @@ itself; pre-existing journals are snapshotted and left alone. Trace:
 - No code signing, so SmartScreen may warn on first run.
 
 <!-- latest-release:start -->
-## Latest release: AtlasKit 1.23.0
+## Latest release: AtlasKit 1.24.0
 
-Released 2026-12-20. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.23.0)
+Released 2026-12-21. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.24.0)
 
 Downloads:
-- [screenshot-1.23.0.png](https://gitlab.com/-/project/90108178/uploads/50bc16f6425ff5e45a7bad5996fa4ea2/screenshot-1.23.0.png)
-- [AtlasKit-1.24.0-x86.exe](https://gitlab.com/-/project/90108178/uploads/bda1e00f192e4573ed0a63cee0344506/AtlasKit-1.24.0-x86.exe)
-- [AtlasKit-1.24.0-x64.exe](https://gitlab.com/-/project/90108178/uploads/fe09e23f2597c6725847a266dcd26af1/AtlasKit-1.24.0-x64.exe)
-- [AtlasKit-1.24.0.zip](https://gitlab.com/-/project/90108178/uploads/76cd2b73b69562c750788317834b9db2/AtlasKit-1.24.0.zip)
-- [AtlasKit-1.24.0-setup.exe](https://gitlab.com/-/project/90108178/uploads/faed746207e3fe9a31581e7be389a807/AtlasKit-1.24.0-setup.exe)
+- [screenshot-1.24.0.png](https://gitlab.com/-/project/90108178/uploads/747ed0466bd23249806655cc677e489d/screenshot-1.24.0.png)
+- [AtlasKit-1.24.0-x86.exe](https://gitlab.com/-/project/90108178/uploads/7f8fa3fe42d7aacb41c2dfdfaf2a93b6/AtlasKit-1.24.0-x86.exe)
+- [AtlasKit-1.24.0-x64.exe](https://gitlab.com/-/project/90108178/uploads/bbaf9bd20f903e1dee7e9626b56c1031/AtlasKit-1.24.0-x64.exe)
+- [AtlasKit-1.24.0.zip](https://gitlab.com/-/project/90108178/uploads/8fcb8abecb9236393a6d3b8b45b17663/AtlasKit-1.24.0.zip)
+- [AtlasKit-1.24.0-setup.exe](https://gitlab.com/-/project/90108178/uploads/e09df636ee600621e3186ee07b0ff835/AtlasKit-1.24.0-setup.exe)
 
 <!-- latest-release:end -->
