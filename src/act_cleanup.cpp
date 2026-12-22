@@ -9,6 +9,7 @@
 #include "atlas.h"
 #include "engine.h"
 #include "runner.h"
+#include "deferred.h"
 
 namespace ak {
 
@@ -209,6 +210,14 @@ static bool deleteServiceRecord(SC_HANDLE scm, const std::wstring& name, std::ws
         if (q->lpDisplayName) display = q->lpDisplayName;
     }
     start = startNameOf(st);
+    DWORD svcType = 0;
+    if (QueryServiceConfigW(svc, (QUERY_SERVICE_CONFIGW*)cfg.data(), (DWORD)cfg.size(), &need))
+        svcType = ((QUERY_SERVICE_CONFIGW*)cfg.data())->dwServiceType;
+    if (isBootCriticalService(name) || svcType == SERVICE_KERNEL_DRIVER ||
+        svcType == SERVICE_FILE_SYSTEM_DRIVER) {
+        CloseServiceHandle(svc);
+        return false;  // drivers go through two-phase deferred removal only
+    }
     SERVICE_STATUS ss{};
     if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState != SERVICE_STOPPED)
         ControlService(svc, SERVICE_CONTROL_STOP, &ss);

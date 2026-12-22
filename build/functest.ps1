@@ -250,7 +250,7 @@ try {
     $h125 = Run $exe @("--help")
     Check "help lists 1.25.0 flags" ($h125 -match "--drivers" -and $h125 -match "--crashes" -and $h125 -match "--reg-snapshot" -and $h125 -match "--search" -and $h125 -match "--save-custom" -and $h125 -match "--diff") $h125
     $ver125 = Run $exe @("--version")
-    Check "version is 1.25.0" ($ver125 -match "AtlasKit 1\.25\.0") $ver125
+    Check "version is 1.26.0" ($ver125 -match "AtlasKit 1\.26\.0") $ver125
     $winDry = Run $exe @("--apply", "--dry-run", "--group", "winaero-context")
     Check "winaero-context dry-runs default-off" ($winDry -match "winaero-context") $winDry
     $winDry2 = Run $exe @("--apply", "--dry-run", "--group", "winaero-boot-login")
@@ -295,6 +295,59 @@ try {
     Check "import-custom dry-run validates bundle" ($impCust -match "import-custom") $impCust
     $selfLog = Run $exe @("--selftest-log")
     Check "selftest-log regression" ($selfLog -match "selftest-log") $selfLog
+
+
+    # ---------------------------------------------------------------- 1e. 1.26.0 centres round 4
+    Step "1.26.0 winutil parity + centres round 4"
+    $h126 = Run $exe @("--help")
+    Check "help lists 1.26.0 flags" ($h126 -match "--wu" -and $h126 -match "--power" -and $h126 -match "--network" -and $h126 -match "--health" -and $h126 -match "--bundles" -and $h126 -match "--verb" -and $h126 -match "--offline-autoruns") $h126
+    $wuDry = Run $exe @("--apply", "--dry-run", "--group", "winutil-essential")
+    Check "winutil-essential dry-runs default-off" ($wuDry -match "winutil-essential") $wuDry
+    $wuList = Run $exe @("--wu")
+    Check "wu centre lists status" ($wuList -match "wu:") $wuList
+    $wuPause = Run $exe @("--wu", "pause", "2", "--dry-run")
+    Check "wu pause dry-run plans expiry" ($wuPause -match "paused until") $wuPause
+    $pwr = Run $exe @("--power")
+    Check "power centre lists plans" ($pwr -match "power:") $pwr
+    $pwrDry = Run $exe @("--power", "sleep-ac", "30", "--dry-run")
+    Check "power timeout dry-run" ($pwrDry -match "dry-run") $pwrDry
+    $net = Run $exe @("--network")
+    Check "network centre lists adapters" ($net -match "network:") $net
+    $netDns = Run $exe @("--network", "dns", "cloudflare", "--dry-run")
+    Check "network dns dry-run" ($netDns -match "cloudflare") $netDns
+    $netReset = Run $exe @("--network", "winsock-reset", "--dry-run")
+    Check "winsock reset dry-run warns cannot-defer" ($netReset -match "cannot be reboot-deferred") $netReset
+    $health = Run $exe @("--health")
+    Check "health centre lists checks" ($health -match "health:") $health
+    $healthDry = Run $exe @("--health", "dism-check", "--dry-run")
+    Check "health dism dry-run" ($healthDry -match "dry-run") $healthDry
+    $healthHtml = Join-Path $env:TEMP "atlaskit-functest-health.html"
+    $hh = Run $exe @("--health-report", $healthHtml)
+    Check "health report writes HTML" ((Test-Path $healthHtml) -and ((Get-Content $healthHtml -Raw) -match "health report")) $hh
+    $bundles = Run $exe @("--bundles")
+    Check "bundles list runs" ($bundles -match "bundles:") $bundles
+    $bundleDry = Run $exe @("--bundles", "install", "utilities", "--dry-run")
+    Check "bundles install dry-run lists apps" ($bundleDry -match "7zip") $bundleDry
+    $verbPrev = Run $exe @("--verb", "preview", "FuncTest Verb", "notepad.exe %1", "files")
+    Check "verb preview shows registry diff" ($verbPrev -match "verb diff preview") $verbPrev
+    $verbList = Run $exe @("--verb", "list")
+    Check "verb list runs" ($verbList -match "verbs:") $verbList
+    $wmi = Run $exe @("--autoruns", "wmi")
+    Check "autoruns wmi lists consumers or unavailable" ($wmi -match "wmi") $wmi
+    $browserAu = Run $exe @("--autoruns", "browser")
+    Check "autoruns browser lists helpers" ($browserAu -match "browser") $browserAu
+    $ioDry = Run $exe @("--apply", "--dry-run", "--group", "io-storage")
+    Check "io-storage dry-runs with reboot-deferred plan" ($ioDry -match "io-storage" -and $ioDry -match "REBOOT-DEFERRED") $ioDry
+    $ioNtfs = Run $exe @("--apply", "--dry-run", "--group", "io-ntfs")
+    Check "io-ntfs dry-runs default-off" ($ioNtfs -match "io-ntfs") $ioNtfs
+    $purgeDry = Run $exe @("--purge-disabled", "--dry-run")
+    Check "purge-disabled dry-run previews two-phase plan" ($purgeDry -match "purge-disabled preview" -and $purgeDry -match "two-phase") $purgeDry
+    $defRunNow = Run $exe @("--deferred", "run-now")
+    Check "deferred run-now runs (phase2 verification)" ($defRunNow -match "deferred") $defRunNow
+    $drDry = Run $exe @("--apply", "--dry-run", "--group", "dr.removeservices")
+    Check "dr.removeservices dry-run shows two-phase deferred" ($drDry -match "REBOOT-DEFERRED|two-phase|deferred") $drDry
+    $offAu = Run $exe @("--offline-autoruns", $env:TEMP)
+    Check "offline-autoruns refuses non-image" ($offAu -match "not a Windows image|offline-autoruns") $offAu
 
     # ---------------------------------------------------------------- 2. release identity
     Step "release identity"

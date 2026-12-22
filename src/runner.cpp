@@ -121,6 +121,7 @@ bool bsodRiskyAction(const Action& a, std::wstring* why) {
         L"securityhealthservice", L"bfe", L"mpssvc", L"eventlog", L"wfp",
         L"ucpd", L"cldflt", L"bindflt", L"wcifs", L"wof", L"fileinfo",
         L"storqosflt", L"bindflt", L"luafv", L"npsvctrig", L"trkwks",
+        L"rdyboost", L"usbstor", L"storahci", L"stornvme",
     };
     if (a.kind == K_SVC) {
         std::wstring n = lower(a.svcName);
@@ -169,6 +170,7 @@ bool bsodRiskyAction(const Action& a, std::wstring* why) {
             c.find(L"mmagent") != std::wstring::npos ||
             c.find(L"disable-memorycompression") != std::wstring::npos ||
             c.find(L"dism") != std::wstring::npos ||
+            c.find(L"msisupported") != std::wstring::npos ||
             c.find(L"fltmc") != std::wstring::npos ||
             c.find(L"sc.exe config") != std::wstring::npos ||
             c.find(L"sc config") != std::wstring::npos)
@@ -181,8 +183,9 @@ bool bsodRiskyAction(const Action& a, std::wstring* why) {
     if (containsCI(a.id, L"directio") || containsCI(a.group, L"directio") ||
         containsCI(a.id, L"dio-") || containsCI(a.id, L"minifilter"))
         return hit(L"DirectIO / minifilter-adjacent");
-    if (containsCI(a.id, L"etw") || containsCI(a.id, L"eventlog") ||
-        containsCI(a.group, L"telemetry-etw"))
+    if (containsCI(a.id, L".etw.") || containsCI(a.id, L"-etw-") ||
+        containsCI(a.id, L"etw.") || containsCI(a.id, L"eventlog") ||
+        containsCI(a.group, L"telemetry-etw"))  // not "network" (contains etw)
         return hit(L"ETW/EventLog teardown");
     return false;
 }
@@ -238,6 +241,19 @@ static void pruneOldLogs(const std::wstring& dir, const std::wstring& keep) {
     for (size_t i = 30; i < logs.size(); ++i) {
         std::wstring full = dir + L"\\" + logs[i].name;
         if (lower(full) == lower(keep)) continue;
+        // Keep incomplete logs (no CLEAN EXIT): crash evidence.
+        bool incomplete = false;
+        FILE* f = _wfopen(full.c_str(), L"rb");
+        if (f) {
+            fseek(f, 0, SEEK_END); long sz = ftell(f);
+            long from = sz > 65536 ? sz - 65536 : 0;
+            fseek(f, from, SEEK_SET);
+            std::string tail; tail.resize((size_t)(sz - from));
+            size_t got = fread(&tail[0], 1, tail.size(), f);
+            tail.resize(got); fclose(f);
+            incomplete = tail.find("CLEAN EXIT") == std::string::npos;
+        }
+        if (incomplete) continue;
         DeleteFileW(full.c_str());
     }
 }

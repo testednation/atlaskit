@@ -1,12 +1,14 @@
 // AtlasKit 1.24.1: reboot-deferred filter/driver work.
 // User follow-up Dec 21 2026 (after a 0x7E BSOD): "possible to have all the
 // filter stuff done and the driver removed on reboot with clear info shown?"
-// Yes: filter/kernel-driver actions are never stopped/unloaded/disabled
-// live. Their Start type is staged in the registry (journalled), driver
-// files are queued in PendingFileRenameOperations, and service-key removal
-// is a labelled one-shot SYSTEM task at next boot. The running driver keeps
-// running until the reboot; the plan is shown before apply and a
-// "Reboot pending" state persists until verified after the reboot.
+// Two-phase removal (1.26.0, user Dec 22: "disable the driver/filter and
+// only remove it once booted"): phase 1 sets Start=Disabled only
+// (journalled); nothing is queued in PendingFileRenameOperations and no
+// key is deleted at boot. Phase 2 runs post-boot via the labelled
+// AtlasKit-DeferredCleanup SYSTEM task (delayed), verifies the driver/
+// filter is NOT loaded, and only then deletes key + file (quarantined
+// copy kept). Still loaded = abort, keep staged, retry next boot
+// (bounded). Plan shown before apply; banner until verified.
 #pragma once
 #include "atlas.h"
 #include "engine.h"
@@ -31,8 +33,9 @@ std::wstring deferredStatePath();
 std::wstring deferredPlanText(const std::vector<const Action*>& sel);
 int deferredCount(const std::vector<const Action*>& sel);
 int cannotDeferCount(const std::vector<const Action*>& sel);
-// --deferred list|cancel. Cancel restores Start values, removes
-// pending-delete entries and the one-shot task, clears state.
+// --deferred list|cancel|run-now. List shows phase per item; cancel
+// restores Start values and clears staging; run-now attempts phase 2
+// with the same not-loaded verification (refuses if loaded).
 int runDeferredCommand(const std::wstring& mode, const LogFn& log);
 // On launch: if entries were staged before this boot, verify each and
 // report; verified entries are cleared, failures stay listed. Returns the
@@ -44,4 +47,12 @@ int verifyDeferredAfterReboot(const LogFn& log, bool quietIfNone = true);
 bool applyOrStageDeferred(Engine& e, const Action& a, Journal& j,
                           const std::wstring& journalPath, std::wstring& status);
 
+} // namespace ak
+
+namespace ak {
+// --purge-disabled: scan Start=Disabled services/drivers, preview, stage
+// two-phase removal for ticked/--yes non-excluded items.
+int runPurgeDisabled(bool dryRun, bool yes, bool driversOnly, bool servicesOnly,
+                     bool includeMicrosoft, const LogFn& log);
+bool isBootCriticalService(const std::wstring& name);
 } // namespace ak

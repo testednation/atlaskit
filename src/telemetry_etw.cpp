@@ -44,6 +44,7 @@ struct AK_SERVICE_TRIGGER_INFO {
 };
 
 #include "telemetry_etw.h"
+#include "deferred.h"
 
 #include <algorithm>
 #include <atomic>
@@ -421,12 +422,12 @@ TelemetryNukeStats runTelemetryNuke(const TelemetryNukeOptions& opt, Journal* j,
             a.kind = K_SVC;
             a.svcName = L"EventLog";
             a.svcStart = L"disabled";
-            a.svcState = L"stopped";
+            a.svcState = L"";  // never stop EventLog live
             a.tier = TIER_RED;
             a.boot = BOOT_SAFE;
             std::wstring rst;
             Journal dummy;
-            bool ok = execSvc(a, j ? *j : dummy, rst);
+            Engine eng(log); bool ok = applyOrStageDeferred(eng, a, j ? *j : dummy, L"", rst);
             if (!ok) {
                 // Fallback: write Start=4 directly (journalled) if SCM refuses
                 ok = regWrite(L"HKLM\\SYSTEM\\CurrentControlSet\\Services\\EventLog",

@@ -12,15 +12,52 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.25.0-x64.exe        # 64-bit
-build\AtlasKit-1.25.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.26.0-x64.exe        # 64-bit
+build\AtlasKit-1.26.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.25.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.25.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.26.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.26.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.26.0
+
+WinUtil-style parity + IO tweaks + centres round 4 + BSOD-audit safety
+fixes. Manifest: **25 profiles, 294 groups, 2,795 actions** (was
+23/284/2,733): `profiles/winutil.conf` 38 new (151 candidates diffed out
+as duplicates) and `profiles/io.conf` 24 IO actions (NTFS, memory,
+storage, SMB, TCP, scheduling; storage MSI mode reboot-deferred), all
+`default=off`, 0 duplicate targets. No CiPolicies/CodeIntegrity option.
+
+- **Two-phase driver/filter removal**: phase 1 sets `Start=Disabled`
+  only — nothing deleted live or queued in
+  PendingFileRenameOperations. Phase 2 runs post-boot
+  (`AtlasKit-DeferredCleanup`, delayed SYSTEM task), verifies the
+  driver/filter is NOT loaded, and only then deletes key + file with a
+  quarantined copy kept for undo. Still loaded = abort, keep staged,
+  retry next boot (bounded, reported). `--deferred list` shows phase
+  per item; `--deferred cancel` undoes staging; `--deferred run-now`
+  attempts phase 2 with the same verification.
+- **`--purge-disabled`**: preview every disabled service/driver,
+  boot-critical excluded, Microsoft not pre-ticked
+  (`--include-microsoft` to tick), shared binaries kept, dry-run plan
+  by default; `--yes` stages removal through the same two-phase
+  post-boot verified path, journalled/logged.
+- **Audit fixes**: classification by target (not group name —
+  `dr.removeservices.*` key deletions now defer), boot-critical
+  denylist guard in staging/centres/cleanup (no phantom keys, no
+  guessed Start), `cancelPendingDelete` empty-destination parser bug
+  fixed (no false success), bypass centres routed through
+  gating/deferred (DirectIO never stops a driver live, EventLog
+  staged, cleanup refuses driver DeleteService), custom-profile
+  classification preserved on import, ETW false positives
+  ("network") fixed, incomplete crash logs kept by pruning.
+- **Centres round 4**: Windows Update, Power, Network, Health
+  (+HTML report), winget app bundles, context-menu verb builder,
+  offline autoruns, WMI consumer + browser-helper disable/enable
+  with backup-first. First-run welcome wizard, shortcuts dialog.
 
 ### 1.25.0
 

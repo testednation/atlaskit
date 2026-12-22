@@ -13,6 +13,7 @@
 #include "centres.h"
 #include "centres2.h"
 #include "centres3.h"
+#include "centres4.h"
 #include "i18n.h"
 
 namespace {
@@ -877,7 +878,9 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--log", L"--no-log", L"--last-run", L"--resume-skip-last", L"--deferred",
             L"--privacy-dashboard", L"--hosts-audit", L"--i18n-test", L"--keep-newest",
             L"--drivers", L"--crashes", L"--diff", L"--recent", L"--favourites",
-            L"--include-dumps", L"--autoruns-live",
+            L"--include-dumps", L"--autoruns-live", L"--wu", L"--power", L"--network",
+            L"--health", L"--bundles", L"--verb", L"--offline-autoruns",
+            L"--purge-disabled", L"--drivers-only", L"--services-only", L"--include-microsoft",
             L"--recursive",
             L"-h", L"-v", L"-y",
         };
@@ -913,6 +916,9 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--crash-bundle", L"--stop-code", L"--reg-snapshot",
             L"--diff-export", L"--search", L"--chip", L"--favourite",
             L"--save-custom", L"--custom-bundle", L"--import-custom",
+            L"--wu", L"--power", L"--network", L"--health", L"--bundles",
+            L"--verb", L"--offline-autoruns", L"--offline-autorun-disable",
+            L"--offline-autorun-enable", L"--health-report",
         };
         for (int i = 1; i < argc; ++i) {
             std::wstring t = argv[i];
@@ -1007,11 +1013,13 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"  --resume-skip-last           re-run the incomplete run's selection,");
         log.info(L"                               skipping the suspected last action");
         log.info(L"  --skip-action ID             skip one action id (repeatable, comma ok)");
-        log.info(L"  --deferred list|cancel       reboot-staged filter/driver changes:");
+        log.info(L"  --deferred list|cancel|run-now  two-phase filter/driver removal:");
+        log.info(L"  --purge-disabled [--dry-run|--yes] [--drivers-only|--services-only] [--include-microsoft]");
+        log.info(L"                               preview disabled services/drivers; two-phase post-boot verified removal");
         log.info(L"                               list them, or cancel staging before reboot");
         log.info(L"                               (filter/driver work is NEVER done live:");
         log.info(L"                               Start staged, driver file pending-delete,");
-        log.info(L"                               key removed by one-shot task at next boot)");
+        log.info(L"                               then deletes key+file, quarantine kept)");
         log.info(L"  --yes                        also allow unrecoverable red actions (BitLocker,");
         log.info(L"                               boot store / bcd.*) — read the warning first");
         log.info(L"                               without it, red actions are skipped; the GUI checkbox");
@@ -1199,6 +1207,22 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"  --save-custom NAME [--group G] [--custom-bundle FILE.akprofile]");
         log.info(L"                               save selection as custom profile (appears next launch)");
         log.info(L"  --import-custom FILE         import .akprofile bundle or .conf [--dry-run]");
+        log.info(L"  --wu [pause WEEKS|resume|defer-feature DAYS|pin VER|drivers exclude|include|");
+        log.info(L"        metered PROFILE on|off|cleanup]   Windows Update centre [--dry-run]");
+        log.info(L"  --power [activate|duplicate|delete GUID|ultimate|hibernate on|off|");
+        log.info(L"        hibernate-size PCT|fast-startup on|off|sleep-ac MIN|sleep-dc MIN|");
+        log.info(L"        display-ac MIN|display-dc MIN|usb-suspend on|off|pcie-aspm off|moderate|max|");
+        log.info(L"        cpu-min PCT|cpu-max PCT]   power centre [--dry-run] [--yes]");
+        log.info(L"  --network [dns PRESET [ADAPTER]|flush|winsock-reset|tcpip-reset|ping HOST|trace HOST]");
+        log.info(L"                               network centre (resets need --yes, reboot to finish)");
+        log.info(L"  --health [sfc|dism-check|dism-scan|dism-restore|component-cleanup|chkdsk [DRIVE]|memdiag]");
+        log.info(L"                               health centre [--dry-run] [--yes]; --health-report FILE.html");
+        log.info(L"  --bundles [install|uninstall BUNDLE-or-id]   winget bundles [--dry-run] [--yes]");
+        log.info(L"  --verb [list|add NAME COMMAND SCOPE [ICON] [admin]|preview ...|delete ID]");
+        log.info(L"                               context-menu verb builder (per-user) [--dry-run]");
+        log.info(L"  --offline-autoruns DIR       autoruns report on a mounted Windows image");
+        log.info(L"  --offline-autorun-disable ID with --offline-autoruns DIR [--dry-run]");
+        log.info(L"  --offline-autorun-enable ID  re-enable an offline autorun entry [--dry-run]");
         log.info(L"  --i18n-test                  UI string table evidence (EN/RU/HE, CLI stays EN)");
         return 0;
     }
@@ -1355,6 +1379,13 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
 
 
     verifyDeferredAfterReboot(log);  // report staged work finished by a reboot
+    if (hasFlag(argc, argv, L"--purge-disabled")) {
+        return runPurgeDisabled(hasFlag(argc, argv, L"--dry-run"),
+                                hasFlag(argc, argv, L"--yes"),
+                                hasFlag(argc, argv, L"--drivers-only"),
+                                hasFlag(argc, argv, L"--services-only"),
+                                hasFlag(argc, argv, L"--include-microsoft"), log);
+    }
     if (hasFlag(argc, argv, L"--deferred")) {
         std::wstring mode = lower(trim(flagValue(argc, argv, L"--deferred")));
         if (mode.empty() || mode[0] == L'-') mode = L"list";
@@ -2455,6 +2486,109 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             log.info(exactDiffText(m, sel, log));
             log.info(L"exact diff only - nothing was changed (add --apply without --diff to run)");
             return 0;
+        }
+    }
+
+
+    // ---- 1.26.0 centres round 4 ----
+    {
+        auto printRows4 = [&](const std::vector<CentreRow>& rows) {
+            for (const auto& r : rows)
+                log.info(format(L"  [%-16s] %-34s %-30s %s", r.c1.c_str(), r.c2.c_str(),
+                                r.c3.c_str(), r.c4.c_str()));
+        };
+        auto positionalAfter = [&](const wchar_t* flag) {
+            std::vector<std::wstring> out;
+            for (int i = 1; i < argc; ++i) {
+                if (_wcsicmp(argv[i], flag) != 0) continue;
+                for (int k = i + 1; k < argc; ++k) {
+                    std::wstring t = argv[k];
+                    if (t == L"--dry-run" || t == L"--yes" || t == L"-y" ||
+                        t == L"--verbose" || t == L"--log" || t == L"--no-log")
+                        continue;
+                    if (t.size() > 2 && t[0] == L'-' && t[1] == L'-') break;
+                    out.push_back(t);
+                }
+                break;
+            }
+            return out;
+        };
+        auto centreJournal4 = [&](Journal& j, std::wstring& jpath) {
+            std::wstring jdir = dataDir() + L"\\journal";
+            ensureDir(jdir);
+            jpath = newJournalPath(jdir);
+            return j.open(jpath);
+        };
+        struct Centre4Flag { const wchar_t* flag; int which; };
+        const Centre4Flag c4flags[] = {
+            {L"--wu", 0}, {L"--power", 1}, {L"--network", 2},
+            {L"--health", 3}, {L"--bundles", 4}, {L"--verb", 5},
+        };
+        for (auto cf : c4flags) {
+            if (!hasFlag(argc, argv, cf.flag)) continue;
+            auto args = positionalAfter(cf.flag);
+            std::wstring mode = args.empty() ? L"" : lower(args[0]);
+            std::wstring a1 = args.size() > 1 ? args[1] : L"";
+            std::wstring a2 = args.size() > 2 ? args[2] : L"";
+            bool listOnly = mode.empty() || mode == L"list" || mode == L"status";
+            if (listOnly) {
+                switch (cf.which) {
+                case 0: printRows4(scanWuCentre(log)); break;
+                case 1: printRows4(scanPowerCentre(log)); break;
+                case 2: printRows4(scanNetworkCentre(log)); break;
+                case 3: printRows4(scanHealthCentre(log)); break;
+                case 4: printRows4(scanBundlesCentre(log)); break;
+                case 5: printRows4(scanVerbsCentre(log)); break;
+                }
+                return 0;
+            }
+            Journal j; std::wstring jpath;
+            if (!dry && !centreJournal4(j, jpath)) {
+                log.err(L"cannot create journal");
+                return 2;
+            }
+            Journal* jp = dry ? nullptr : &j;
+            int rc = 2;
+            switch (cf.which) {
+            case 0: rc = wuCentreAction(mode, a1, a2, dry, assumeYes, jp, log); break;
+            case 1: rc = powerCentreAction(mode, a1, dry, assumeYes, jp, log); break;
+            case 2: rc = networkCentreAction(mode, a1, a2, dry, assumeYes, jp, log); break;
+            case 3: rc = healthCentreAction(mode, a1, dry, assumeYes, jp, log); break;
+            case 4: rc = bundlesCentreAction(mode, a1, dry, assumeYes, jp, log); break;
+            case 5: {
+                std::vector<std::wstring> rest(args.begin() + 1, args.end());
+                rc = verbCentreAction(mode, rest, dry, jp, log);
+                break;
+            }
+            }
+            if (!dry) { j.close(); dropEmptyJournal(jpath); }
+            return rc;
+        }
+        if (hasFlag(argc, argv, L"--health-report")) {
+            std::wstring out = trim(flagValue(argc, argv, L"--health-report"));
+            if (out.empty()) { log.err(L"--health-report requires a file path"); return 2; }
+            return exportHealthReport(out, log) ? 0 : 3;
+        }
+        if (hasFlag(argc, argv, L"--offline-autoruns")) {
+            std::wstring dir = trim(flagValue(argc, argv, L"--offline-autoruns"));
+            if (dir.empty()) { log.err(L"--offline-autoruns needs a mounted Windows directory"); return 2; }
+            bool dis = hasFlag(argc, argv, L"--offline-autorun-disable");
+            bool en = hasFlag(argc, argv, L"--offline-autorun-enable");
+            if (!dis && !en) {
+                printRows4(scanOfflineAutoruns(dir, log));
+                return 0;
+            }
+            std::wstring id = trim(flagValue(argc, argv,
+                dis ? L"--offline-autorun-disable" : L"--offline-autorun-enable"));
+            if (id.empty()) { log.err(L"offline autorun toggle needs an entry id"); return 2; }
+            Journal j; std::wstring jpath;
+            if (!dry && !centreJournal4(j, jpath)) {
+                log.err(L"cannot create journal");
+                return 2;
+            }
+            int rc = setOfflineAutorun(dir, id, en, dry, dry ? nullptr : &j, log);
+            if (!dry) { j.close(); dropEmptyJournal(jpath); }
+            return rc;
         }
     }
 

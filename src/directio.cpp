@@ -384,6 +384,11 @@ bool stopAndDisableSvc(const wchar_t* serviceName, bool stopFirst, std::wstring&
             errOut = L"REFUSED: boot/system-start driver";
             return false;
         }
+        if (cfg->dwServiceType == SERVICE_KERNEL_DRIVER ||
+            cfg->dwServiceType == SERVICE_FILE_SYSTEM_DRIVER) {
+            stopFirst = false;  // never stop a driver/filter live (0x7E class)
+            noteOut = L"driver/filter: start disabled only, not stopped live; takes effect at reboot";
+        }
     }
 
     if (stopFirst) {

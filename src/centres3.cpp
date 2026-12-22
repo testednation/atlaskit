@@ -1,6 +1,7 @@
 // See centres3.h. Clean-room documented Windows behaviour only.
 #include "centres3.h"
 #include "centres2.h"
+#include "centres4.h"
 #include "adv_features.h"
 #include "deferred.h"
 #include "runner.h"
@@ -596,44 +597,14 @@ std::vector<CentreRow> scanAutorunsLive(const std::wstring& category, const LogF
         }
     }
     if (wantCat(category, L"wmi")) {
-        // WMI permanent event consumers live in the ROOT\subscription namespace;
-        // listing them needs WMI queries. Report the registry-visible traces and
-        // say plainly that disable is report-only here (use wbemtest/WMI).
-        const std::wstring base = L"HKLM\\SOFTWARE\\Microsoft\\Wbem\\CIMOM";
-        bool present = false;
-        std::wstring data = regReadString(base, L"Autorecover MOFs", present);
-        CentreRow r = arow(L"wmi", L"ROOT\\subscription", L"permanent event consumers",
-                           L"report-only",
-                           L"Query ROOT\\subscription __EventConsumer / __FilterToConsumerBinding "
-                           L"in wbemtest; AtlasKit does not delete WMI bindings", false);
-        if (present && !trim(data).empty()) r.detail += L" :: Autorecover MOFs=" + data;
-        rows.push_back(r);
+        // 1.26: full WMI permanent-event-consumer listing (ROOT\subscription
+        // bindings + AtlasKit-disabled backups), disable/enable in centres4.
+        for (auto& r : scanWmiAutoruns(log)) rows.push_back(r);
     }
     if (wantCat(category, L"browser")) {
-        const wchar_t* keys[] = {
-            L"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects",
-            L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects",
-            L"HKLM\\SOFTWARE\\Microsoft\\Internet Explorer\\Extensions",
-            L"HKCU\\Software\\Microsoft\\Internet Explorer\\Extensions",
-        };
-        for (auto key : keys) {
-            for (const auto& sub : regKeys(key)) {
-                std::wstring full = std::wstring(key) + L"\\" + sub;
-                bool present = false;
-                std::wstring label = regReadString(full, L"", present);
-                if (label.empty()) label = regReadString(full, L"ButtonText", present);
-                rows.push_back(arow(L"browser", full, sub, L"report-only",
-                                    label.empty() ? sub : label, false));
-            }
-        }
-        if (rows.empty() || lower(category) == L"browser") {
-            bool any = false;
-            for (const auto& r : rows) if (r.c1 == L"browser") any = true;
-            if (!any)
-                rows.push_back(arow(L"browser", L"Browser Helper Objects", L"(none found)",
-                                    L"report-only", L"No BHO/IE extension entries registered",
-                                    false));
-        }
+        // 1.26: browser helpers are manageable (rename under AtlasKitDisabled
+        // after .reg backup), not report-only.
+        for (auto& r : scanBrowserAutoruns(log)) rows.push_back(r);
     }
     log.info(format(L"autoruns: %d entries (category=%s)", (int)rows.size(),
                     category.empty() ? L"all" : category.c_str()));
@@ -770,6 +741,14 @@ int setAutorunsLive(const std::vector<std::wstring>& ids, bool enable, bool dryR
             } else {
                 status = L"move failed: " + strerr(GetLastError());
             }
+        } else if (cat == L"wmi") {
+            good = setWmiAutorun(id, enable, false, j, log) == 0;
+            status = good ? L"WMI binding updated (backup-first)"
+                          : L"WMI update failed (see log)";
+        } else if (cat == L"browser") {
+            good = setBrowserAutorun(id, enable, false, j, log) == 0;
+            status = good ? L"browser helper updated (.reg backup first)"
+                          : L"browser helper update failed (see log)";
         } else {
             status = cat + L" entries are report-only in AtlasKit (see detail)";
         }
@@ -1730,7 +1709,9 @@ std::wstring actionToConf(const Action& a, const std::wstring& groupId) {
     s += L"kind=" + std::wstring(kind) + L"\n";
     s += L"group=" + groupId + L"\n";
     kv(L"title", a.title);
-    kv(L"why", a.why.empty() ? L"Custom profile copy of " + a.id : a.why);
+    kv(L"why", (a.why.empty() ? L"Custom profile copy of " + a.id : a.why) +
+               L" [orig group=" + a.group + L" id=" + a.id +
+               L" class=" + (deferClass(a)==DEFER_REBOOT?L"reboot-deferred":deferClass(a)==DEFER_CANNOT?L"cannot-defer":L"live") + L"]");
     if (a.kind == K_FILE || a.kind == K_DIR) kv(L"file", a.filePath);
     else kv(L"path", a.regPath);
     kv(L"value", a.regValue);
@@ -1840,12 +1821,17 @@ int importCustomProfile(const std::wstring& bundleOrConf, bool dryRun, const Log
         log.err(L"import-custom: profile does not parse: " + err);
         return 3;
     }
-    int usable = 0, never = 0, unknown = 0;
+    int usable = 0, never = 0, unknown = 0, deferredN = 0, cannotN = 0;
     for (const auto& a : parsed.actions) {
         if (a.boot == BOOT_NEVER) ++never;
         else if (!a.usable()) ++unknown;
-        else ++usable;
+        else { ++usable;
+               // Classification by target survives custom group/id renaming.
+               if (deferClass(a) == DEFER_REBOOT) ++deferredN;
+               else if (deferClass(a) == DEFER_CANNOT) ++cannotN; }
     }
+    log.info(format(L"import-custom: classification preserved by target: %d reboot-deferred, %d cannot-defer",
+                    deferredN, cannotN));
     log.info(format(L"import-custom: %s has %d usable actions, %d boot=never (refused "
                     L"at apply), %d unknown/dropped, %d groups",
                     confName.c_str(), usable, never, unknown, (int)parsed.groups.size()));

@@ -381,12 +381,24 @@ bool cancelPendingDelete(const std::wstring& path, std::wstring& status) {
     }
     const wchar_t* data = (const wchar_t*)buf.data();
     size_t total = bytes / sizeof(wchar_t);
+    // Pairs [source, destination]; a delete has an EMPTY destination, which
+    // must not be mistaken for the list terminator (audit bug: cancel
+    // falsely reported success). Parse by pair position: empty SOURCE ends.
     std::vector<std::wstring> items;
-    for (size_t i = 0; i < total && data[i] != L'\0'; ++i) {
+    size_t i = 0;
+    auto nextStr = [&]() {
         size_t start = i;
         while (i < total && data[i] != L'\0') ++i;
-        items.emplace_back(data + start, i - start);
-        if (i + 1 < total && data[i + 1] == L'\0') ++i;   // an empty entry ends the list
+        std::wstring s(data + start, i - start);
+        if (i < total) ++i;  // skip terminator
+        return s;
+    };
+    while (i < total) {
+        std::wstring src = nextStr();
+        if (src.empty()) break;
+        std::wstring dst = (i < total) ? nextStr() : std::wstring();
+        items.push_back(src);
+        items.push_back(dst);
     }
 
     const std::wstring want = lower(path);
@@ -407,8 +419,8 @@ bool cancelPendingDelete(const std::wstring& path, std::wstring& status) {
     }
     if (!removed) {
         RegCloseKey(hk);
-        status = L"not in the pending-rename queue";
-        return true;
+        status = L"not in the pending-rename queue (nothing removed)";
+        return false;  // honest: caller must not claim success
     }
 
     LSTATUS rc;

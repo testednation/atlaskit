@@ -14,6 +14,7 @@
 #include "centres.h"
 #include "centres2.h"
 #include "centres3.h"
+#include "centres4.h"
 #include "i18n.h"
 #include <gdiplus.h>
 #include <atomic>
@@ -1938,6 +1939,9 @@ static const int TL_MOTW = 2152, TL_STRIPMOTW = 2153;
 static const int TL_C_AUTORUNS = 2154, TL_C_DRIVERS = 2155, TL_C_CRASHES = 2156;
 static const int TL_C_REGSNAP = 2157, TL_C_SEARCH = 2158, TL_SAVE_CUSTOM = 2159;
 static const int TL_IMPORT_CUSTOM = 2160, TL_DIFF_EXPORT = 2161;
+static const int TL_C_WU = 2162, TL_C_POWER = 2163, TL_C_NETWORK = 2164;
+static const int TL_C_HEALTH = 2165, TL_C_BUNDLES = 2166, TL_C_VERBS = 2167;
+static const int TL_SHORTCUTS = 2168, TL_WELCOME = 2169;
 
 // ---- AtlasKit 1.18.0 Suites modal dialog (Latency, Autoruns, Power, Caches, Network, GPU, Export/Import, Backup) ----
 static const int ST_LOG = 2401, ST_LAT = 2402, ST_AUTO = 2403, ST_PWR = 2404, ST_UNPARK = 2405, ST_PWR_RST = 2406;
@@ -2735,7 +2739,8 @@ static void openSuitesDialog(HWND parent) {
 // while busy. No centre ever blocks the UI thread.
 enum CentreKind { CK_APPS, CK_STARTUP, CK_CLEANUP, CK_REGORPHAN, CK_CONTEXT, CK_SVCAUTO,
                   CK_RESTORE, CK_TASKS, CK_FIREWALL, CK_DISK, CK_PRIVACY,
-                  CK_AUTORUNS, CK_DRIVERS, CK_CRASHES, CK_REGSNAP, CK_SEARCH };
+                  CK_AUTORUNS, CK_DRIVERS, CK_CRASHES, CK_REGSNAP, CK_SEARCH,
+                  CK_WU, CK_POWER, CK_NETWORK, CK_HEALTH, CK_BUNDLES, CK_VERBS };
 static const int CT_LIST = 2501, CT_SEARCH = 2502, CT_SCAN = 2503, CT_PRIMARY = 2504;
 static const int CT_SECONDARY = 2505, CT_EXTRA = 2506, CT_CANCEL = 2507, CT_CLOSE = 2508;
 static const int CT_LOG = 2509, CT_DETAIL = 2510, CT_PROG = 2511;
@@ -2772,6 +2777,12 @@ static std::wstring centreTitle(CentreKind k) {
     case CK_CRASHES: return L"AtlasKit - Crash centre";
     case CK_REGSNAP: return L"AtlasKit - Registry snapshots";
     case CK_SEARCH: return L"AtlasKit - Search, favourites & recent";
+    case CK_WU: return L"AtlasKit - Windows Update centre";
+    case CK_POWER: return L"AtlasKit - Power centre";
+    case CK_NETWORK: return L"AtlasKit - Network centre";
+    case CK_HEALTH: return L"AtlasKit - Health centre";
+    case CK_BUNDLES: return L"AtlasKit - App bundles (winget)";
+    case CK_VERBS: return L"AtlasKit - Context-menu verb builder";
     default: return tr(L"centre_services");
     }
 }
@@ -2823,6 +2834,24 @@ static void centreButtons(CentreKind k, const wchar_t*& primary, const wchar_t*&
     case CK_SEARCH:
         primary = L"Tick in main list"; secondary = L"Star/unstar ticked";
         extra = L"Recent applied"; break;
+    case CK_WU:
+        primary = L"Pause updates 1 week"; secondary = L"Resume updates";
+        extra = L"Clean update cache"; break;
+    case CK_POWER:
+        primary = L"Activate ticked plan"; secondary = L"Unlock Ultimate Performance";
+        extra = L"Duplicate ticked plan"; break;
+    case CK_NETWORK:
+        primary = L"DNS: Cloudflare (ticked/all)"; secondary = L"Flush DNS cache";
+        extra = L"Ping 1.1.1.1"; break;
+    case CK_HEALTH:
+        primary = L"Run ticked check"; secondary = L"Export HTML report";
+        extra = L"SFC /scannow..."; break;
+    case CK_BUNDLES:
+        primary = L"Install ticked..."; secondary = L"Uninstall ticked...";
+        extra = L"Dry-run list ticked"; break;
+    case CK_VERBS:
+        primary = L"Delete ticked verb..."; secondary = L"Add verb...";
+        extra = L"Preview add (dry-run)..."; break;
     default:
         primary = L"Apply ticked diff"; secondary = L"Apply all recommended";
         extra = L""; break;
@@ -2938,6 +2967,12 @@ static void centreScan(CentreDlgState* st) {
         case CK_CRASHES: *rows = scanCrashes(cap); break;
         case CK_REGSNAP: *rows = scanRegSnapshots(cap); break;
         case CK_SEARCH: *rows = searchActions(g.m, L"", L"", cap); break;
+        case CK_WU: *rows = scanWuCentre(cap); break;
+        case CK_POWER: *rows = scanPowerCentre(cap); break;
+        case CK_NETWORK: *rows = scanNetworkCentre(cap); break;
+        case CK_HEALTH: *rows = scanHealthCentre(cap); break;
+        case CK_BUNDLES: *rows = scanBundlesCentre(cap); break;
+        case CK_VERBS: *rows = scanVerbsCentre(cap); break;
         case CK_SVCAUTO: {
             SvcAutoResult rec = svcAutoRecommend(g.m, cap);
             *rows = rec.diff;
@@ -3045,6 +3080,249 @@ static bool promptAddStartup(HWND parent, AddStartupState& st) {
     return st.ok;
 }
 
+
+// ---- 1.26 context-menu verb builder mini dialog + shortcuts + welcome ----
+struct AddVerbState {
+    HWND edName = nullptr, edCmd = nullptr, edIcon = nullptr;
+    HWND cbScope = nullptr, chkAdmin = nullptr;
+    bool ok = false, closed = false;
+    std::wstring name, cmd, icon, scope = L"files";
+    bool admin = false;
+};
+static AddVerbState* gAddVerb = nullptr;
+static LRESULT CALLBACK AddVerbProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        auto* st = gAddVerb;
+        auto label = [&](const wchar_t* t, int y) {
+            CreateWindowExW(0, L"STATIC", t, WS_CHILD | WS_VISIBLE, 12, y, 90, 20,
+                            hwnd, nullptr, nullptr, nullptr);
+        };
+        auto edit = [&](int y) {
+            return CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                106, y, 420, 24, hwnd, nullptr, nullptr, nullptr);
+        };
+        label(L"Name:", 14); st->edName = edit(10);
+        label(L"Command:", 48); st->edCmd = edit(44);
+        label(L"Icon (opt):", 82); st->edIcon = edit(78);
+        label(L"Scope:", 116);
+        st->cbScope = CreateWindowExW(0, L"COMBOBOX", nullptr,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+            106, 112, 200, 120, hwnd, nullptr, nullptr, nullptr);
+        for (const wchar_t* sc : {L"files", L"folders", L"background", L"drives"})
+            SendMessageW(st->cbScope, CB_ADDSTRING, 0, (LPARAM)sc);
+        SendMessageW(st->cbScope, CB_SETCURSEL, 0, 0);
+        st->chkAdmin = CreateWindowExW(0, L"BUTTON", L"Admin (UAC shield)",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            320, 114, 200, 22, hwnd, nullptr, nullptr, nullptr);
+        CreateWindowExW(0, L"STATIC",
+            L"Use %1 for the clicked file/folder, %V for background folder. "
+            L"Per-user (HKCU): no admin needed to create.",
+            WS_CHILD | WS_VISIBLE, 12, 146, 514, 32, hwnd, nullptr, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Create", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                        348, 186, 84, 30, hwnd, (HMENU)IDOK, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                        442, 186, 84, 30, hwnd, (HMENU)IDCANCEL, nullptr, nullptr);
+        for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+            SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
+        themeButtons(hwnd);
+        SetFocus(st->edName);
+        return 0;
+    }
+    case WM_COMMAND: {
+        auto* st = gAddVerb;
+        if (LOWORD(wp) == IDOK) {
+            wchar_t buf[1024] = {0};
+            GetWindowTextW(st->edName, buf, 1024); st->name = trim(buf);
+            GetWindowTextW(st->edCmd, buf, 1024); st->cmd = trim(buf);
+            GetWindowTextW(st->edIcon, buf, 1024); st->icon = trim(buf);
+            int sel = (int)SendMessageW(st->cbScope, CB_GETCURSEL, 0, 0);
+            const wchar_t* scopes[] = {L"files", L"folders", L"background", L"drives"};
+            st->scope = (sel >= 0 && sel < 4) ? scopes[sel] : L"files";
+            st->admin = SendMessageW(st->chkAdmin, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            st->ok = !st->name.empty() && !st->cmd.empty();
+            DestroyWindow(hwnd);
+        } else if (LOWORD(wp) == IDCANCEL) DestroyWindow(hwnd);
+        return 0;
+    }
+    case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    case WM_DESTROY: if (gAddVerb) gAddVerb->closed = true; return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static bool promptAddVerb(HWND parent, AddVerbState& st) {
+    static bool regged = false;
+    if (!regged) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = AddVerbProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = g.bg;
+        wc.lpszClassName = L"AtlasKitAddVerb";
+        RegisterClassExW(&wc);
+        regged = true;
+    }
+    gAddVerb = &st;
+    RECT pr{}; GetWindowRect(parent, &pr);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AtlasKitAddVerb",
+                               L"Add context-menu verb",
+                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                               pr.left + 120, pr.top + 120, 550, 260, parent, nullptr,
+                               GetModuleHandleW(nullptr), nullptr);
+    MSG msg;
+    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    gAddVerb = nullptr;
+    return st.ok;
+}
+
+static void showShortcutsDialog(HWND parent) {
+    MessageBoxW(parent,
+        L"Keyboard shortcuts\n\n"
+        L"F1 - this list\n"
+        L"Ctrl+F - jump to the filter box\n"
+        L"Ctrl+P - Preview ticked (exact diff, changes nothing)\n"
+        L"Esc - close Tools / centre dialogs (when no run is in flight)\n"
+        L"Tab / Shift+Tab - move between controls\n"
+        L"Space - tick/untick the focused list row\n"
+        L"Arrow keys - move in groups, checklist and centre lists\n\n"
+        L"Accessibility: every button and checkbox has a text label and a "
+        L"tooltip; Simple mode hides advanced actions; dark/light/system "
+        L"theme and high-contrast palettes are in the main window / Tools.",
+        L"AtlasKit - Keyboard shortcuts", MB_ICONINFORMATION);
+}
+
+// First-run welcome wizard: Simple/Advanced, log file, restore point, theme.
+// Shown once (welcomeDone setting), choices persisted immediately.
+struct WelcomeState {
+    HWND chkSimple = nullptr, chkLog = nullptr, chkRestore = nullptr;
+    HWND cbTheme = nullptr;
+    bool closed = false;
+};
+static WelcomeState* gWelcome = nullptr;
+static LRESULT CALLBACK WelcomeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        auto* st = gWelcome;
+        CreateWindowExW(0, L"STATIC",
+            L"Welcome to AtlasKit. Nothing is changed until you tick actions, "
+            L"Preview them, and Apply. Driver/filter changes are always "
+            L"staged for reboot, never done live.",
+            WS_CHILD | WS_VISIBLE, 12, 12, 514, 44, hwnd, nullptr, nullptr, nullptr);
+        st->chkSimple = CreateWindowExW(0, L"BUTTON",
+            L"Simple mode (big safe actions only; advanced stay in Tools)",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            12, 64, 514, 22, hwnd, nullptr, nullptr, nullptr);
+        SendMessageW(st->chkSimple, BM_SETCHECK,
+                     g.simpleMode ? BST_CHECKED : BST_UNCHECKED, 0);
+        st->chkLog = CreateWindowExW(0, L"BUTTON",
+            L"Log file ON (write-ahead crash trail - recommended)",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            12, 92, 514, 22, hwnd, nullptr, nullptr, nullptr);
+        SendMessageW(st->chkLog, BM_SETCHECK,
+                     g.logFile ? BST_CHECKED : BST_UNCHECKED, 0);
+        st->chkRestore = CreateWindowExW(0, L"BUTTON",
+            L"Create a restore point before applying (recommended)",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            12, 120, 514, 22, hwnd, nullptr, nullptr, nullptr);
+        SendMessageW(st->chkRestore, BM_SETCHECK,
+                     g.makeRestorePoint ? BST_CHECKED : BST_UNCHECKED, 0);
+        CreateWindowExW(0, L"STATIC", L"Theme:", WS_CHILD | WS_VISIBLE,
+                        12, 152, 60, 20, hwnd, nullptr, nullptr, nullptr);
+        st->cbTheme = CreateWindowExW(0, L"COMBOBOX", nullptr,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+            76, 148, 160, 120, hwnd, nullptr, nullptr, nullptr);
+        for (const wchar_t* t : {L"dark", L"light", L"system"})
+            SendMessageW(st->cbTheme, CB_ADDSTRING, 0, (LPARAM)t);
+        SendMessageW(st->cbTheme, CB_SETCURSEL,
+                     g.themeMode == L"light" ? 1 : g.themeMode == L"system" ? 2 : 0, 0);
+        CreateWindowExW(0, L"BUTTON", L"Start", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                        442, 186, 84, 30, hwnd, (HMENU)IDOK, nullptr, nullptr);
+        for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+            SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
+        themeButtons(hwnd);
+        return 0;
+    }
+    case WM_COMMAND: {
+        auto* st = gWelcome;
+        if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
+            g.simpleMode = SendMessageW(st->chkSimple, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g.logFile = SendMessageW(st->chkLog, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g.makeRestorePoint =
+                SendMessageW(st->chkRestore, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            int sel = (int)SendMessageW(st->cbTheme, CB_GETCURSEL, 0, 0);
+            g.themeMode = sel == 1 ? L"light" : sel == 2 ? L"system" : L"dark";
+            settingPut(L"simpleMode", g.simpleMode ? L"on" : L"off");
+            settingPut(L"logFile", g.logFile ? L"on" : L"off");
+            settingPut(L"restorePoint", g.makeRestorePoint ? L"on" : L"off");
+            settingPut(L"themeMode", g.themeMode);
+            settingPut(L"welcomeDone", L"on");
+            if (g.chkSimple)
+                SendMessageW(g.chkSimple, BM_SETCHECK,
+                             g.simpleMode ? BST_CHECKED : BST_UNCHECKED, 0);
+            if (g.chkLogFile)
+                SendMessageW(g.chkLogFile, BM_SETCHECK,
+                             g.logFile ? BST_CHECKED : BST_UNCHECKED, 0);
+            if (g.chkRestore)
+                SendMessageW(g.chkRestore, BM_SETCHECK,
+                             g.makeRestorePoint ? BST_CHECKED : BST_UNCHECKED, 0);
+            if (g.bTheme)
+                SetWindowTextW(g.bTheme, (L"Theme: " + g.themeMode).c_str());
+            RunLogOptions lo;
+            lo.logFile = g.logFile ? 1 : 0;
+            setRunLogOptions(lo);
+            g.dark = resolveDarkTheme();
+            DestroyWindow(hwnd);
+        }
+        return 0;
+    }
+    case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    case WM_DESTROY:
+        if (gWelcome) gWelcome->closed = true;
+        settingPut(L"welcomeDone", L"on");
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void openWelcomeWizard(HWND parent) {
+    static bool regged = false;
+    if (!regged) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = WelcomeProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = g.bg;
+        wc.lpszClassName = L"AtlasKitWelcome";
+        RegisterClassExW(&wc);
+        regged = true;
+    }
+    WelcomeState st;
+    gWelcome = &st;
+    RECT pr{}; GetWindowRect(parent, &pr);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AtlasKitWelcome",
+                               L"Welcome to AtlasKit",
+                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                               pr.left + 140, pr.top + 140, 550, 260, parent, nullptr,
+                               GetModuleHandleW(nullptr), nullptr);
+    MSG msg;
+    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    gWelcome = nullptr;
+    applyTheme(parent);
+    populate();
+}
+
 static void centrePrimary(CentreDlgState* st, bool secondary, bool extra) {
     CentreKind kind = st->kind;
     LogFn cap = centreLog(st);
@@ -3071,6 +3349,121 @@ static void centrePrimary(CentreDlgState* st, bool secondary, bool extra) {
         return;
     }
     auto ids = std::make_shared<std::vector<std::wstring>>(centreTickedIds(st));
+
+    // ---- 1.26 centres round 4 ----
+    if (kind == CK_WU || kind == CK_POWER || kind == CK_NETWORK ||
+        kind == CK_HEALTH || kind == CK_BUNDLES || kind == CK_VERBS) {
+        if (kind == CK_VERBS && (secondary || extra)) {
+            AddVerbState add;
+            if (!promptAddVerb(dlg, add)) return;
+            std::vector<std::wstring> args = {add.name, add.cmd, add.scope,
+                                              add.icon.empty() ? L"-" : add.icon,
+                                              add.admin ? L"admin" : L""};
+            bool preview = extra;
+            std::wstring jp4;
+            auto j4 = centreJournal(jp4);
+            runWorker(dlg, [args, preview, j4, jp4, cap]() {
+                verbCentreAction(preview ? L"preview" : L"add", args, preview,
+                                 jp4.empty() ? nullptr : j4.get(), cap);
+                j4->close();
+                if (!jp4.empty()) dropEmptyJournal(jp4);
+            }, [st]() { centreScan(st); });
+            return;
+        }
+        bool needsTick4 = (kind == CK_POWER && !secondary) ||
+                          (kind == CK_HEALTH && !secondary && !extra) ||
+                          (kind == CK_BUNDLES) ||
+                          (kind == CK_VERBS && !secondary && !extra);
+        if (needsTick4 && ids->empty()) {
+            MessageBoxW(dlg, L"Nothing ticked.", L"AtlasKit", MB_ICONINFORMATION);
+            return;
+        }
+        if (kind == CK_BUNDLES && !extra) {
+            if (MessageBoxW(dlg,
+                    secondary ? L"Uninstall the ticked bundle/app via winget?"
+                              : L"Install the ticked bundle/app via winget?\n\n"
+                                L"Downloads come from winget sources; each app "
+                                L"is logged. Dry-run list first if unsure.",
+                    L"AtlasKit - App bundles",
+                    MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                return;
+        }
+        if (kind == CK_VERBS && !secondary && !extra) {
+            if (MessageBoxW(dlg, L"Delete the ticked AtlasKit verb(s)?",
+                            L"AtlasKit - Verb builder",
+                            MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                return;
+        }
+        if (kind == CK_HEALTH && extra) {
+            if (MessageBoxW(dlg,
+                    L"Run SFC /scannow? It can take 10-30 minutes; the window "
+                    L"stays responsive and Cancel stops it.",
+                    L"AtlasKit - Health centre",
+                    MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                return;
+        }
+        std::wstring jp4;
+        auto j4 = centreJournal(jp4);
+        runWorker(dlg, [kind, ids, secondary, extra, j4, jp4, cap]() {
+            Journal* jptr = jp4.empty() ? nullptr : j4.get();
+            std::wstring first = ids->empty() ? L"" : (*ids)[0];
+            switch (kind) {
+            case CK_WU:
+                if (extra) wuCentreAction(L"cleanup", L"", L"", false, true, jptr, cap);
+                else if (secondary) wuCentreAction(L"resume", L"", L"", false, true, jptr, cap);
+                else wuCentreAction(L"pause", L"1", L"", false, true, jptr, cap);
+                break;
+            case CK_POWER: {
+                std::wstring guid = first;
+                if (guid.rfind(L"power:plan:", 0) == 0) guid = guid.substr(11);
+                if (secondary) powerCentreAction(L"ultimate", L"", false, true, jptr, cap);
+                else if (extra) powerCentreAction(L"duplicate", guid, false, true, jptr, cap);
+                else powerCentreAction(L"activate", guid, false, true, jptr, cap);
+                break;
+            }
+            case CK_NETWORK:
+                if (extra) networkCentreAction(L"ping", L"1.1.1.1", L"", false, true, jptr, cap);
+                else if (secondary) networkCentreAction(L"flush", L"", L"", false, true, jptr, cap);
+                else networkCentreAction(L"dns", L"cloudflare", L"", false, true, jptr, cap);
+                break;
+            case CK_HEALTH:
+                if (extra) {
+                    healthCentreAction(L"sfc", L"", false, true, jptr, cap);
+                } else if (secondary) {
+                    ensureDir(dataDir());
+                    std::wstring path = dataDir() + L"\\atlaskit-health-" +
+                                        nowStamp() + L".html";
+                    if (exportHealthReport(path, cap))
+                        ShellExecuteW(nullptr, L"open", path.c_str(), nullptr,
+                                      nullptr, SW_SHOWNORMAL);
+                } else {
+                    std::wstring mode = first;
+                    if (mode.rfind(L"health:", 0) == 0) mode = mode.substr(7);
+                    healthCentreAction(mode, L"", false, true, jptr, cap);
+                }
+                break;
+            case CK_BUNDLES:
+                for (const auto& id : *ids) {
+                    std::wstring arg = id;
+                    if (arg.rfind(L"bundle:", 0) == 0) arg = arg.substr(7);
+                    else if (arg.rfind(L"app:", 0) == 0) arg = arg.substr(4);
+                    else continue;
+                    bundlesCentreAction(secondary ? L"uninstall" : L"install",
+                                        arg, extra, true, jptr, cap);
+                }
+                break;
+            case CK_VERBS:
+                for (const auto& id : *ids)
+                    verbCentreAction(L"delete", {id}, false, jptr, cap);
+                break;
+            default: break;
+            }
+            j4->close();
+            if (!jp4.empty() && !dropEmptyJournal(jp4)) cap.info(L"journal: " + jp4);
+        }, [st]() { centreScan(st); });
+        return;
+    }
+
     // ---- 1.25 centres ----
     if (kind == CK_AUTORUNS || kind == CK_DRIVERS || kind == CK_CRASHES ||
         kind == CK_REGSNAP || kind == CK_SEARCH) {
@@ -4201,6 +4594,16 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         // Row 12 (1.25): custom profile builder
         CreateWindowExW(0, L"BUTTON", L"Save checked as custom profile (+ bundle)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12, 806, 386, 32, hwnd, (HMENU)TL_SAVE_CUSTOM, nullptr, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Import custom profile (.akprofile / .conf)...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 406, 806, 386, 32, hwnd, (HMENU)TL_IMPORT_CUSTOM, nullptr, nullptr);
+        // Row 13 (1.26 centres): update, power, network, health, bundles, verbs
+        CreateWindowExW(0, L"BUTTON", L"Windows Update...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 12,  844, 124, 32, hwnd, (HMENU)TL_C_WU,      nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Power centre...",   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 142, 844, 124, 32, hwnd, (HMENU)TL_C_POWER,   nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Network centre...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 272, 844, 124, 32, hwnd, (HMENU)TL_C_NETWORK, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Health centre...",  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 402, 844, 130, 32, hwnd, (HMENU)TL_C_HEALTH,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"App bundles...",    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 538, 844, 124, 32, hwnd, (HMENU)TL_C_BUNDLES, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Verb builder...",   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 668, 844, 124, 32, hwnd, (HMENU)TL_C_VERBS,   nullptr, nullptr);
+        // Row 14 (1.26): shortcuts + welcome wizard re-open
+        CreateWindowExW(0, L"BUTTON", L"Keyboard shortcuts (F1)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 12, 882, 386, 32, hwnd, (HMENU)TL_SHORTCUTS, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Welcome wizard (Simple/log/theme)...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 406, 882, 386, 32, hwnd, (HMENU)TL_WELCOME, nullptr, nullptr);
         SendMessageW(st->chkUpdate, BM_SETCHECK,
                      lower(settingGet(L"updateCheck", L"off")) == L"on" ? BST_CHECKED
                                                                         : BST_UNCHECKED, 0);
@@ -4342,6 +4745,14 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (id == TL_C_CRASHES)  { openCentreDialog(hwnd, CK_CRASHES); return 0; }
         if (id == TL_C_REGSNAP)  { openCentreDialog(hwnd, CK_REGSNAP); return 0; }
         if (id == TL_C_SEARCH)   { openCentreDialog(hwnd, CK_SEARCH); return 0; }
+        if (id == TL_C_WU)       { openCentreDialog(hwnd, CK_WU); return 0; }
+        if (id == TL_C_POWER)    { openCentreDialog(hwnd, CK_POWER); return 0; }
+        if (id == TL_C_NETWORK)  { openCentreDialog(hwnd, CK_NETWORK); return 0; }
+        if (id == TL_C_HEALTH)   { openCentreDialog(hwnd, CK_HEALTH); return 0; }
+        if (id == TL_C_BUNDLES)  { openCentreDialog(hwnd, CK_BUNDLES); return 0; }
+        if (id == TL_C_VERBS)    { openCentreDialog(hwnd, CK_VERBS); return 0; }
+        if (id == TL_SHORTCUTS)  { showShortcutsDialog(hwnd); return 0; }
+        if (id == TL_WELCOME)    { openWelcomeWizard(hwnd); return 0; }
         if (id == TL_DIFF_EXPORT) {
             std::vector<const Action*> sel = checkedActions();
             runWorker(hwnd, [sel]() {
@@ -4832,7 +5243,7 @@ static void openToolsDialog(HWND parent) {
     gTl = &st;
     RECT pr{};
     GetWindowRect(parent, &pr);
-    int w = 820, h = 906;
+    int w = 820, h = 982;
     int x = pr.left + ((pr.right - pr.left) - w) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
     EnableWindow(parent, FALSE);
@@ -5105,7 +5516,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         applyTheme(hwnd);
         themeButtons(hwnd);
         populate();
+        // Accessibility: every interactive control reachable by Tab.
+        for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+            wchar_t cls[64] = {0};
+            GetClassNameW(c, cls, 64);
+            if (_wcsicmp(cls, L"Button") == 0 || _wcsicmp(cls, L"Edit") == 0 ||
+                _wcsicmp(cls, L"ListBox") == 0 || _wcsicmp(cls, L"ComboBox") == 0 ||
+                _wcsicmp(cls, L"SysListView32") == 0) {
+                LONG_PTR style = GetWindowLongPtrW(c, GWL_STYLE);
+                SetWindowLongPtrW(c, GWL_STYLE, style | WS_TABSTOP);
+            }
+        }
         uiLog(1, tr(L"ready"));
+        if (lower(settingGet(L"welcomeDone", L"off")) != L"on")
+            PostMessageW(hwnd, WM_COMMAND, (WPARAM)2169, 0);
         if (runningInWinPE()) {
             uiLog(2, L"WinPE detected: use Tools & Presets > Offline Image to apply "
                      L"tweaks into a mounted Windows install (host registry untouched)");
@@ -5120,6 +5544,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             });
         }
         return 0;
+    }
+    case WM_KEYDOWN: {
+        bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (wp == VK_F1) { showShortcutsDialog(hwnd); return 0; }
+        if (ctrl && wp == 'F') { SetFocus(g.filter); return 0; }
+        if (ctrl && wp == 'P') { previewSelected(); return 0; }
+        return DefWindowProcW(hwnd, msg, wp, lp);
     }
     case WM_AK_LOG: {
         auto* payload = (std::pair<int, std::wstring>*)lp;
@@ -5292,6 +5723,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == ID_CLEANUP) { doCleanup(hwnd); return 0; }
         if (id == ID_WINOLD) { openWinOldDialog(hwnd); return 0; }
         if (id == ID_TOOLS) { openToolsDialog(hwnd); return 0; }
+        if (id == 2169) { openWelcomeWizard(hwnd); return 0; }
         if (id == ID_STANDBY) { doStandbyFlush(hwnd); return 0; }
         if (id == ID_UNDO) { doUndo(hwnd); return 0; }
         if (id == ID_REPORT) { doReport(hwnd); return 0; }
