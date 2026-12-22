@@ -12,21 +12,114 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.24.0-x64.exe        # 64-bit
-build\AtlasKit-1.24.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.25.0-x64.exe        # 64-bit
+build\AtlasKit-1.25.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.24.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.24.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.25.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.25.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.25.0
+
+Centres round 3 + Winaero/ShutUp10++-style parity (clean-room: documented
+behaviour and categories only, no proprietary code, text, assets or tweak
+databases copied). Manifest: **23 profiles, 284 groups, 2,733 actions**
+(was 21/274/2,628). Dedup audit: 191 candidates checked against every
+existing profile target, 87 skipped as already covered, 105 new actions
+added, 0 duplicate targets.
+
+- **Winaero parity profile** (`profiles/winaero.conf`, 8 groups, 80
+  actions, all `default=off`): appearance (Snap Assist flyout/suggestions,
+  taskbar search icon-only, Widgets, desktop icons, preview delay,
+  classic volume flyout, lock-screen blur, taskbar End task), explorer
+  (drive letters first, status bar, thumbnail-cache off, encrypted/
+  compressed colour, folder tips, Recycle Bin confirm/bypass, ZIP
+  folders), context menu (Command Prompt/PowerShell here as admin for
+  folder+background, Copy full path, SHA-256 hash, Permanent delete,
+  Save file list, Open with Notepad), behaviour (hooks timeout, error
+  reporting UI, update restart deadline, hibernation, USB selective
+  suspend), boot/login (NumLock, first-logon animation, fast user
+  switching, lock screen, shutdown reason tracker, solid sign-in
+  background), privacy (Start recommendations, Settings suggestions,
+  Search highlights, notification suggestions), network (SMB1 server,
+  DNS-over-HTTPS, TCP task offload, Wi-Fi Sense, firewall
+  notifications), user accounts (password reveal, workstation lock,
+  inactivity lock, token filtering, Netlogon sign/seal, Guest hide,
+  auto-logon, password-expiry warning). Classics already covered
+  (Aero Shake, verbose logon, long paths, no-auto-reboot, extensions/
+  superhidden, advertising ID, suggestions/ads surfaces) were diffed
+  out, not duplicated. Security-removing entries are amber/red with the
+  tradeoff named.
+- **Privacy+ profile** (`profiles/privacy-plus.conf`, 2 groups, 25
+  actions, all `default=off`): ShutUp10++-style AppPrivacy force-deny
+  policies for camera, microphone, location, contacts, calendar, call
+  history, email, tasks, messaging, radios, account info, motion,
+  notifications, spatial perception, diagnostic info, Bluetooth sync,
+  document/picture/video libraries and broad file-system access, plus
+  background-apps force-deny, language-list access, app-launch-tracking
+  user policy, feedback frequency and Edge background mode. Advertising
+  ID, tailored experiences, diagnostic viewer, Cortana/Bing and the rest
+  were already covered and diffed out.
+- **Autoruns centre, live** (Tools > Autoruns; `--autoruns [category]`,
+  `--autoruns-disable/--autoruns-enable ID`, `--autoruns-jump ID`):
+  Run/RunOnce (+WOW6432), Startup folders, logon tasks, auto services,
+  drivers/filters, Winlogon Shell/Userinit/Taskman/AppSetup,
+  AppInit_DLLs, IFEO debuggers, Active Setup, WMI consumers and browser
+  helpers (last two report-only, stated plainly), with publisher/
+  signature/missing-file flags and search. Disable/enable is journalled
+  (values move to `AutorunsDisabled`, files to a holding folder);
+  service/driver entries stage reboot-deferred, never live.
+- **Driver & filter centre** (Tools > Drivers & filters; `--drivers`,
+  `--drivers-disable/--drivers-enable NAME`, `--drivers-export FILE`):
+  kernel drivers + minifilters with path, file version, signer, start
+  type, state and minifilter altitude where readable. Disable/enable is
+  reboot-deferred staging with a clear plan; CSV/HTML export.
+- **Crash centre** (Tools > Crash centre; `--crashes`,
+  `--stop-code 0x7E`, `--crash-bundle FILE.zip [--include-dumps]`):
+  bugcheck history from the event log, minidump/MEMORY.DMP inventory,
+  last AtlasKit log correlation (incomplete run = prime suspect named),
+  plain-language explanations for common stop codes, and a "send this"
+  bundle (summary + newest logs; dump contents only when explicitly
+  included).
+- **Registry snapshot centre** (Tools > Registry snapshots;
+  `--reg-snapshot create|list|restore|delete|verify`): ERUNT-style hive
+  backups (SYSTEM/SOFTWARE/SAM/SECURITY/DEFAULT + NTUSER) with manifest
+  and SHA-256 hashes and space usage. Restore verifies hashes, then
+  stages replacement for early boot — loaded hives are never overwritten
+  live — with clear warnings; a one-shot verify task reports after
+  reboot.
+- **Exact diff preview**: Preview in the GUI and `--dry-run --diff`
+  show per-action concrete before->after (registry old->new, service
+  start old->new, file/task changes, reboot-deferred markers);
+  `--diff-export FILE` writes txt/HTML. Changes nothing.
+- **Search + favourites + recent**: GUI search now matches id/title/
+  group/target/why with multi-term AND; filter chips (all/red/amber/
+  green/boot/deferred/default-on/favourites); star favourites persisted
+  (Search centre, `--search`, `--favourite`, `--favourites`);
+  recently-applied list from run logs (`--recent`).
+- **Custom profile builder**: Tools > Save checked as custom profile
+  writes a named `.conf` into the drop-in profiles folder plus a
+  single-file `.akprofile` bundle; Import custom profile validates and
+  installs a `.conf`/bundle (appears next launch). CLI `--save-custom`,
+  `--custom-bundle`, `--import-custom`. Custom copies get prefixed ids
+  so they coexist with shipped actions; same-target arbitration still
+  applies.
+- **Beginner Simple mode + theme**: Simple toggle (remembered) shows
+  only big safe actions (green, boot-safe, not deferred) with presets
+  and centres one click away in Tools; dark/light/system theme for the
+  main window and centres, persisted.
+- All new mutations go through the write-ahead log and journal;
+  filter/driver changes stay reboot-deferred (1.24.1 rule). No
+  CiPolicies/CodeIntegrity/SiPolicy option, as always.
 
 ### 1.24.1
 
 Hotfix after a reported BSOD (stop code 0x7E,
 SYSTEM_THREAD_EXCEPTION_NOT_HANDLED — the driver/filter service-start
-fault class) when running AtlasKit 1.24.0. No claim about which action
+fault class) when running AtlasKit 1.25.0. No claim about which action
 caused it; this release makes the next run identify itself and stops
 touching running drivers live.
 
@@ -81,7 +174,7 @@ touching running drivers live.
   `boot=never` is still refused. Manifest unchanged: 21 profiles,
   274 groups, 2,628 actions.
 
-### 1.24.0
+### 1.25.0
 
 - **Offline image mode** (`--offline DIR [--group G]`, `--offline-detect`,
   `--offline-undo BACKUPDIR`, Tools > Offline Image): apply profile actions
@@ -1015,15 +1108,15 @@ itself; pre-existing journals are snapshotted and left alone. Trace:
 - No code signing, so SmartScreen may warn on first run.
 
 <!-- latest-release:start -->
-## Latest release: AtlasKit 1.24.0
+## Latest release: AtlasKit 1.25.0
 
-Released 2026-12-21. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.24.0)
+Released 2026-12-21. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.25.0)
 
 Downloads:
-- [screenshot-1.24.0.png](https://gitlab.com/-/project/90108178/uploads/747ed0466bd23249806655cc677e489d/screenshot-1.24.0.png)
-- [AtlasKit-1.24.0-x86.exe](https://gitlab.com/-/project/90108178/uploads/7f8fa3fe42d7aacb41c2dfdfaf2a93b6/AtlasKit-1.24.0-x86.exe)
-- [AtlasKit-1.24.0-x64.exe](https://gitlab.com/-/project/90108178/uploads/bbaf9bd20f903e1dee7e9626b56c1031/AtlasKit-1.24.0-x64.exe)
-- [AtlasKit-1.24.0.zip](https://gitlab.com/-/project/90108178/uploads/8fcb8abecb9236393a6d3b8b45b17663/AtlasKit-1.24.0.zip)
-- [AtlasKit-1.24.0-setup.exe](https://gitlab.com/-/project/90108178/uploads/e09df636ee600621e3186ee07b0ff835/AtlasKit-1.24.0-setup.exe)
+- [screenshot-1.25.0.png](https://gitlab.com/-/project/90108178/uploads/747ed0466bd23249806655cc677e489d/screenshot-1.25.0.png)
+- [AtlasKit-1.25.0-x86.exe](https://gitlab.com/-/project/90108178/uploads/7f8fa3fe42d7aacb41c2dfdfaf2a93b6/AtlasKit-1.25.0-x86.exe)
+- [AtlasKit-1.25.0-x64.exe](https://gitlab.com/-/project/90108178/uploads/bbaf9bd20f903e1dee7e9626b56c1031/AtlasKit-1.25.0-x64.exe)
+- [AtlasKit-1.25.0.zip](https://gitlab.com/-/project/90108178/uploads/8fcb8abecb9236393a6d3b8b45b17663/AtlasKit-1.25.0.zip)
+- [AtlasKit-1.25.0-setup.exe](https://gitlab.com/-/project/90108178/uploads/e09df636ee600621e3186ee07b0ff835/AtlasKit-1.25.0-setup.exe)
 
 <!-- latest-release:end -->

@@ -245,6 +245,57 @@ try {
     $upd = Run $exe @("--check-update")
     Check "check-update fails gracefully or reports" ($upd -match "update")
 
+    # ---------------------------------------------------------------- 1d. 1.25.0 centres round 3
+    Step "1.25.0 winaero/privacy-plus + centres round 3"
+    $h125 = Run $exe @("--help")
+    Check "help lists 1.25.0 flags" ($h125 -match "--drivers" -and $h125 -match "--crashes" -and $h125 -match "--reg-snapshot" -and $h125 -match "--search" -and $h125 -match "--save-custom" -and $h125 -match "--diff") $h125
+    $ver125 = Run $exe @("--version")
+    Check "version is 1.25.0" ($ver125 -match "AtlasKit 1\.25\.0") $ver125
+    $winDry = Run $exe @("--apply", "--dry-run", "--group", "winaero-context")
+    Check "winaero-context dry-runs default-off" ($winDry -match "winaero-context") $winDry
+    $winDry2 = Run $exe @("--apply", "--dry-run", "--group", "winaero-boot-login")
+    Check "winaero-boot-login dry-runs" ($winDry2 -match "winaero-boot-login") $winDry2
+    $ppDry = Run $exe @("--apply", "--dry-run", "--group", "privacyplus-apppermissions")
+    Check "privacyplus-apppermissions dry-runs" ($ppDry -match "privacyplus-apppermissions") $ppDry
+    $auLive = Run $exe @("--autoruns", "logon")
+    Check "autoruns logon lists live entries" ($auLive -match "autoruns") $auLive
+    $drv = Run $exe @("--drivers")
+    Check "drivers list runs" ($drv -match "drivers:") $drv
+    $drvCsv = Join-Path $env:TEMP "atlaskit-functest-drivers.csv"
+    $drvExp = Run $exe @("--drivers-export", $drvCsv)
+    Check "drivers-export writes CSV" ((Test-Path $drvCsv) -and ((Get-Content $drvCsv -Raw) -match "name")) $drvExp
+    $cr = Run $exe @("--crashes")
+    Check "crashes list runs" ($cr -match "crashes:") $cr
+    $sc = Run $exe @("--stop-code", "0x7E")
+    Check "stop-code 0x7E explains" ($sc -match "SYSTEM_THREAD_EXCEPTION_NOT_HANDLED") $sc
+    $bundle = Join-Path $env:TEMP "atlaskit-functest-crash.zip"
+    $cb = Run $exe @("--crash-bundle", $bundle)
+    Check "crash bundle writes zip without dumps" ((Test-Path $bundle) -and ($cb -match "dumps NOT included")) $cb
+    $rs = Run $exe @("--reg-snapshot", "list")
+    Check "reg-snapshot list runs" ($rs -match "reg-snapshot") $rs
+    $rsDry = Run $exe @("--reg-snapshot", "create", "functest", "--dry-run")
+    Check "reg-snapshot create dry-run plans hives" ($rsDry -match "SYSTEM") $rsDry
+    $diff = Run $exe @("--dry-run", "--diff", "--group", "winaero-appearance")
+    Check "exact diff dry-run shows before->after" ($diff -match "exact diff" -and $diff -match "->") $diff
+    $diffFile = Join-Path $env:TEMP "atlaskit-functest-diff.txt"
+    $de = Run $exe @("--diff-export", $diffFile, "--group", "winaero-appearance")
+    Check "diff-export writes file" ((Test-Path $diffFile) -and ((Get-Content $diffFile -Raw) -match "exact diff")) $de
+    $srch = Run $exe @("--search", "numlock")
+    Check "search finds numlock action" ($srch -match "numlock") $srch
+    $fav = Run $exe @("--favourite", "winaero.boot.numlock")
+    Check "favourite toggles" ($fav -match "favourite") $fav
+    $favs = Run $exe @("--favourites")
+    Check "favourites list runs" ($favs -match "favourites") $favs
+    $recent = Run $exe @("--recent")
+    Check "recent list runs" ($recent -match "recent") $recent
+    $custBundle = Join-Path $env:TEMP "atlaskit-functest-custom.akprofile"
+    $saveCust = Run $exe @("--save-custom", "functest", "--group", "winaero-appearance", "--custom-bundle", $custBundle)
+    Check "save-custom writes profile+bundle" (($saveCust -match "custom profile saved") -and (Test-Path $custBundle)) $saveCust
+    $impCust = Run $exe @("--import-custom", $custBundle, "--dry-run")
+    Check "import-custom dry-run validates bundle" ($impCust -match "import-custom") $impCust
+    $selfLog = Run $exe @("--selftest-log")
+    Check "selftest-log regression" ($selfLog -match "selftest-log") $selfLog
+
     # ---------------------------------------------------------------- 2. release identity
     Step "release identity"
     $ver = Run $exe @("--version")

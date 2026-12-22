@@ -12,6 +12,7 @@
 #include "optimize.h"
 #include "centres.h"
 #include "centres2.h"
+#include "centres3.h"
 #include "i18n.h"
 
 namespace {
@@ -875,6 +876,8 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--all-users", L"--offline-detect", L"--check-update", L"--download-update",
             L"--log", L"--no-log", L"--last-run", L"--resume-skip-last", L"--deferred",
             L"--privacy-dashboard", L"--hosts-audit", L"--i18n-test", L"--keep-newest",
+            L"--drivers", L"--crashes", L"--diff", L"--recent", L"--favourites",
+            L"--include-dumps", L"--autoruns-live",
             L"--recursive",
             L"-h", L"-v", L"-y",
         };
@@ -905,6 +908,11 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--hosts", L"--hosts-remove", L"--disk-analyze", L"--disk-delete",
             L"--disk-report", L"--report-html", L"--download-dir", L"--strip-motw",
             L"--log-file", L"--skip-action",
+            L"--autoruns", L"--autoruns-enable", L"--autoruns-jump",
+            L"--drivers-disable", L"--drivers-enable", L"--drivers-export",
+            L"--crash-bundle", L"--stop-code", L"--reg-snapshot",
+            L"--diff-export", L"--search", L"--chip", L"--favourite",
+            L"--save-custom", L"--custom-bundle", L"--import-custom",
         };
         for (int i = 1; i < argc; ++i) {
             std::wstring t = argv[i];
@@ -1170,6 +1178,27 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"  --report-html FILE           self-contained HTML privacy + applied-state report");
         log.info(L"  --strip-motw PATH            remove Zone.Identifier (Mark of the Web) from file/folder");
         log.info(L"                               [--recursive] [--dry-run]  NOT undoable");
+        log.info(L"  --autoruns [CATEGORY]        Autoruns centre (live): logon|tasks|services|drivers|ifeo|wmi|browser|all");
+        log.info(L"  --autoruns-disable ID        disable entry (journalled; drivers/services reboot-deferred)");
+        log.info(L"  --autoruns-enable ID         re-enable entry [--dry-run]");
+        log.info(L"  --autoruns-jump ID           open entry location (Explorer/regedit/tasks/services)");
+        log.info(L"  --drivers                    driver & filter centre: start/state/altitude/version/signer");
+        log.info(L"  --drivers-disable NAME       stage driver/filter disable for reboot (never live) [--dry-run]");
+        log.info(L"  --drivers-enable NAME        stage driver/filter enable for reboot [--dry-run]");
+        log.info(L"  --drivers-export FILE        export driver list (.csv or .html by extension)");
+        log.info(L"  --crashes                    crash centre: bugchecks, minidumps, last AtlasKit log");
+        log.info(L"  --stop-code 0x7E             plain-language stop-code explanation");
+        log.info(L"  --crash-bundle FILE.zip      send-this bundle (summary + logs; --include-dumps adds dumps)");
+        log.info(L"  --reg-snapshot list|create [NAME]|restore ID|delete ID|verify");
+        log.info(L"                               ERUNT-style hive snapshot; restore staged for reboot, --yes required");
+        log.info(L"  --dry-run --diff [--group G] exact before -> after diff preview");
+        log.info(L"  --diff-export FILE [--group G] export exact diff (.txt or .html)");
+        log.info(L"  --search TEXT [--chip red|amber|green|boot|deferred|default-on|favourites]");
+        log.info(L"  --favourite ACTION-ID        star/unstar an action (persisted)");
+        log.info(L"  --recent                     recently applied actions from AtlasKit logs");
+        log.info(L"  --save-custom NAME [--group G] [--custom-bundle FILE.akprofile]");
+        log.info(L"                               save selection as custom profile (appears next launch)");
+        log.info(L"  --import-custom FILE         import .akprofile bundle or .conf [--dry-run]");
         log.info(L"  --i18n-test                  UI string table evidence (EN/RU/HE, CLI stays EN)");
         return 0;
     }
@@ -1292,6 +1321,8 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--winold-extract", L"--winold-restore", L"--cleanup-records",
             L"--autoruns-disable", L"--autoruns-restore", L"--reapply-drifted",
             L"--power-tune", L"--power-restore", L"--net-dns", L"--net-tcp",
+            L"--autoruns-enable", L"--drivers-disable", L"--drivers-enable",
+            L"--reg-snapshot", L"--save-custom", L"--import-custom",
         };
         std::wstring mutating;
         for (const wchar_t* f : kMutating)
@@ -1662,11 +1693,39 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         runLatencyAudit(log);
         return 0;
     }
-    if (hasFlag(argc, argv, L"--autoruns")) {
+    if (hasFlag(argc, argv, L"--autoruns") || hasFlag(argc, argv, L"--autoruns-live")) {
         std::wstring testKey = trim(flagValue(argc, argv, L"--autoruns-test"));
-        auto items = scanAutoruns(testKey);
-        printAutoruns(items, log);
+        if (!testKey.empty()) {
+            auto items = scanAutoruns(testKey);
+            printAutoruns(items, log);
+            return 0;
+        }
+        std::wstring cat = trim(flagValue(argc, argv, L"--autoruns"));
+        if (cat.empty() || cat[0] == L'-') cat = L"all";
+        for (const auto& r : scanAutorunsLive(cat, log))
+            log.info(format(L"  [%-10s] %-34s %-30s %s", r.c1.c_str(), r.c2.c_str(),
+                            r.c3.c_str(), r.c4.c_str()));
         return 0;
+    }
+    if (hasFlag(argc, argv, L"--autoruns-enable") || hasFlag(argc, argv, L"--autoruns-jump")) {
+        bool jump = hasFlag(argc, argv, L"--autoruns-jump");
+        std::wstring target = trim(flagValue(argc, argv,
+            jump ? L"--autoruns-jump" : L"--autoruns-enable"));
+        if (target.empty()) { log.err(L"--autoruns-enable/--autoruns-jump requires an entry id"); return 2; }
+        if (jump) {
+            std::wstring st;
+            bool ok = jumpToAutorunLocation(target, st);
+            log.info(L"autoruns-jump: " + st);
+            return ok ? 0 : 3;
+        }
+        Journal j; std::wstring jpath;
+        if (!dry) {
+            std::wstring jdir = dataDir() + L"\\journal";
+            ensureDir(jdir); jpath = newJournalPath(jdir); j.open(jpath);
+        }
+        int rc = setAutorunsLive({target}, true, dry, dry ? nullptr : &j, log);
+        if (!dry) { j.close(); dropEmptyJournal(jpath); }
+        return rc;
     }
     if (hasFlag(argc, argv, L"--autoruns-disable")) {
         std::wstring target = trim(flagValue(argc, argv, L"--autoruns-disable"));
@@ -1679,6 +1738,11 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             ensureDir(jdir);
             jpath = newJournalPath(jdir);
             j.open(jpath);
+        }
+        if (target.find(L'|') != std::wstring::npos) {
+            int rc = setAutorunsLive({target}, false, dry, dry ? nullptr : &j, log);
+            if (!dry) { j.close(); dropEmptyJournal(jpath); }
+            return rc;
         }
         std::wstring st;
         bool ok = disableAutorun(target, dry, testKey, dry ? nullptr : &j, st);
@@ -2250,6 +2314,148 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             log.info(format(L"  %-28s service %s -> disabled", a->id.c_str(), a->svcName.c_str()));
         bool runDry = dry || !hasFlag(argc, argv, L"--apply");
         return runApply(sel, runDry, expert, wantPoint, wantTi, assumeYes, verbose, e, log);
+    }
+
+
+    // ---- 1.25.0 centres round 3 ----
+    {
+        auto printRows3 = [&](const std::vector<CentreRow>& rows) {
+            for (const auto& r : rows)
+                log.info(format(L"  [%-12s] %-34s %-30s %s", r.c1.c_str(), r.c2.c_str(),
+                                r.c3.c_str(), r.c4.c_str()));
+        };
+        auto centreJournal3 = [&](Journal& j, std::wstring& jpath) {
+            std::wstring jdir = dataDir() + L"\\journal";
+            ensureDir(jdir);
+            jpath = newJournalPath(jdir);
+            return j.open(jpath);
+        };
+        if (hasFlag(argc, argv, L"--drivers")) {
+            printRows3(scanDrivers(log));
+            return 0;
+        }
+        if (hasFlag(argc, argv, L"--drivers-disable") ||
+            hasFlag(argc, argv, L"--drivers-enable")) {
+            bool disable = hasFlag(argc, argv, L"--drivers-disable");
+            auto names = flagValues(argc, argv,
+                                    disable ? L"--drivers-disable" : L"--drivers-enable");
+            if (names.empty()) { log.err(L"--drivers-disable/--drivers-enable requires a driver name"); return 2; }
+            Journal j; std::wstring jpath;
+            if (!dry && !centreJournal3(j, jpath)) { log.err(L"cannot create journal"); return 2; }
+            int rc = setDriversDeferred(names, disable, dry, dry ? nullptr : &j, log);
+            if (!dry) { j.close(); dropEmptyJournal(jpath); }
+            return rc;
+        }
+        if (hasFlag(argc, argv, L"--drivers-export")) {
+            std::wstring out = trim(flagValue(argc, argv, L"--drivers-export"));
+            if (out.empty()) { log.err(L"--drivers-export requires a file path"); return 2; }
+            return exportDrivers(scanDrivers(log), out, iEndsWith(out, L".html"), log) ? 0 : 3;
+        }
+        if (hasFlag(argc, argv, L"--crashes")) {
+            printRows3(scanCrashes(log));
+            return 0;
+        }
+        if (hasFlag(argc, argv, L"--stop-code")) {
+            std::wstring code = trim(flagValue(argc, argv, L"--stop-code"));
+            if (code.empty()) { log.err(L"--stop-code requires a code like 0x7E"); return 2; }
+            log.info(stopCodeExplanation(code));
+            return 0;
+        }
+        if (hasFlag(argc, argv, L"--crash-bundle")) {
+            std::wstring out = trim(flagValue(argc, argv, L"--crash-bundle"));
+            if (out.empty()) { log.err(L"--crash-bundle requires a file path"); return 2; }
+            return exportCrashBundle(out, hasFlag(argc, argv, L"--include-dumps"), log) ? 0 : 3;
+        }
+        if (hasFlag(argc, argv, L"--reg-snapshot")) {
+            std::wstring mode = lower(trim(flagValue(argc, argv, L"--reg-snapshot")));
+            // mode is the first value; a second positional (name/id) follows it.
+            std::wstring arg;
+            for (int i = 1; i + 2 < argc; ++i)
+                if (_wcsicmp(argv[i], L"--reg-snapshot") == 0 && argv[i + 2][0] != L'-')
+                    arg = argv[i + 2];
+            if (mode.empty() || mode == L"list") {
+                printRows3(scanRegSnapshots(log));
+                return 0;
+            }
+            if (mode == L"verify") {
+                // One-shot boot task target: report snapshots + deferred state.
+                printRows3(scanRegSnapshots(log));
+                int pending = verifyDeferredAfterReboot(log);
+                log.info(format(L"reg-snapshot verify: %d deferred item(s) still pending", pending));
+                return 0;
+            }
+            Journal j; std::wstring jpath;
+            bool mutating = mode == L"create" || mode == L"restore" || mode == L"delete";
+            if (mutating && !dry && !centreJournal3(j, jpath)) {
+                log.err(L"cannot create journal"); return 2;
+            }
+            int rc = 2;
+            if (mode == L"create") rc = regSnapshotCreate(arg, dry, dry ? nullptr : &j, log);
+            else if (mode == L"restore") {
+                if (arg.empty()) log.err(L"--reg-snapshot restore requires a snapshot id");
+                else rc = regSnapshotRestore(arg, dry, assumeYes, dry ? nullptr : &j, log);
+            } else if (mode == L"delete") {
+                if (arg.empty()) log.err(L"--reg-snapshot delete requires a snapshot id");
+                else rc = regSnapshotDelete({arg}, dry, dry ? nullptr : &j, log);
+            } else {
+                log.err(L"--reg-snapshot takes list|create|restore|delete|verify");
+            }
+            if (mutating && !dry) { j.close(); dropEmptyJournal(jpath); }
+            return rc;
+        }
+        if (hasFlag(argc, argv, L"--search") || hasFlag(argc, argv, L"--favourites")) {
+            std::wstring q = trim(flagValue(argc, argv, L"--search"));
+            std::wstring chip = trim(flagValue(argc, argv, L"--chip"));
+            if (hasFlag(argc, argv, L"--favourites") && chip.empty()) chip = L"favourites";
+            printRows3(searchActions(m, q, chip, log));
+            return 0;
+        }
+        if (hasFlag(argc, argv, L"--favourite")) {
+            std::wstring id = trim(flagValue(argc, argv, L"--favourite"));
+            if (id.empty() || !knownSelector(m, id)) {
+                log.err(L"--favourite requires a known action id");
+                return 2;
+            }
+            bool now = false;
+            bool ok = toggleFavourite(id, now);
+            log.info(format(L"favourite: %s %s", id.c_str(),
+                            now ? L"starred" : L"unstarred"));
+            return ok ? 0 : 3;
+        }
+        if (hasFlag(argc, argv, L"--recent")) {
+            printRows3(recentApplied(m, log));
+            return 0;
+        }
+        if (hasFlag(argc, argv, L"--save-custom")) {
+            std::wstring name = trim(flagValue(argc, argv, L"--save-custom"));
+            if (name.empty()) { log.err(L"--save-custom requires a profile name"); return 2; }
+            auto sel = selectActions(m, groups, applyAll || wantAll || !groups.empty());
+            if (sel.empty()) {
+                log.err(L"save-custom: nothing selected (use --group G or --all)");
+                return 2;
+            }
+            std::wstring bundle = trim(flagValue(argc, argv, L"--custom-bundle"));
+            return saveCustomProfile(m, sel, name, bundle, log) ? 0 : 3;
+        }
+        if (hasFlag(argc, argv, L"--import-custom")) {
+            std::wstring path = trim(flagValue(argc, argv, L"--import-custom"));
+            if (path.empty()) { log.err(L"--import-custom requires a bundle/.conf path"); return 2; }
+            return importCustomProfile(path, dry, log);
+        }
+        if (hasFlag(argc, argv, L"--diff-export")) {
+            std::wstring out = trim(flagValue(argc, argv, L"--diff-export"));
+            if (out.empty()) { log.err(L"--diff-export requires a file path"); return 2; }
+            auto sel = selectActions(m, groups, applyAll || wantAll || !groups.empty());
+            if (sel.empty()) { log.err(L"diff-export: nothing selected (use --group G or --all)"); return 2; }
+            return exportExactDiff(m, sel, out, iEndsWith(out, L".html"), log) ? 0 : 3;
+        }
+        if (hasFlag(argc, argv, L"--diff")) {
+            auto sel = selectActions(m, groups, applyAll || wantAll || !groups.empty());
+            if (sel.empty()) { log.err(L"--diff: nothing selected (use --group G or --all)"); return 2; }
+            log.info(exactDiffText(m, sel, log));
+            log.info(L"exact diff only - nothing was changed (add --apply without --diff to run)");
+            return 0;
+        }
     }
 
     // ---- Windows.old scan / ACL fix / extract / restore ----

@@ -13,6 +13,7 @@
 #include "optimize.h"
 #include "centres.h"
 #include "centres2.h"
+#include "centres3.h"
 #include "i18n.h"
 #include <gdiplus.h>
 #include <atomic>
@@ -40,6 +41,7 @@ static const int ID_RUN_ALL = 1105, ID_CLEANUP = 1106, ID_RUN_RED = 1107;
 static const int ID_CHK_FORCE = 1108, ID_CHK_OWNED = 1109, ID_CHK_VERBOSE = 1110;
 static const int ID_CHK_ALLUSERS = 1114;
 static const int ID_CHK_LOGFILE = 1115, ID_LOG_FOLDER = 1116;
+static const int ID_CHK_SIMPLE = 1117, ID_THEME = 1118, ID_CHIP = 1119;
 static const int ID_WINOLD = 1111, ID_TOOLS = 1112, ID_STANDBY = 1113;
 static const int ID_STATUS = 1201, ID_CHK_RESTORE = 1202, ID_CHK_RESTORE_DISABLE = 1203;
 static const int ID_CHK_TI = 1204, ID_CHK_RED = 1205, ID_PROGRESS = 1206, ID_CANCEL = 1207;
@@ -67,6 +69,10 @@ struct UiState {
     HWND chkForce = nullptr, chkOwned = nullptr, chkAllUsers = nullptr;
     HWND progress = nullptr, chkVerbose = nullptr, bCancel = nullptr;
     HWND chkLogFile = nullptr, bLogFolder = nullptr;
+    HWND chkSimple = nullptr, bTheme = nullptr, bChip = nullptr;
+    bool simpleMode = false;
+    std::wstring themeMode = L"dark"; // dark|light|system (1.25)
+    std::wstring chip;                // filter chip (1.25)
     HWND mainHwnd = nullptr;
     DWORD uiThreadId = 0;
     std::atomic<bool> busy{false}; // a worker run is in flight (Cancel is live)
@@ -440,10 +446,37 @@ static LRESULT CALLBACK RowTipProc(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PT
 
 static bool matchesFilter(const Action& a) {
     if (!g.groupFilter.empty() && lower(a.group) != lower(g.groupFilter)) return false;
+    // 1.25 Simple mode: big safe actions only (green, boot-safe, not
+    // reboot-deferred/cannot-defer); presets+centres stay in Tools.
+    if (g.simpleMode) {
+        if (a.tier != TIER_GREEN || a.boot != BOOT_SAFE) return false;
+        DeferClass dc = deferClass(a);
+        if (dc == DEFER_REBOOT || dc == DEFER_CANNOT) return false;
+    }
+    // 1.25 filter chips.
+    if (!g.chip.empty()) {
+        if (g.chip == L"red" && a.tier != TIER_RED) return false;
+        else if (g.chip == L"amber" && a.tier != TIER_AMBER) return false;
+        else if (g.chip == L"green" && a.tier != TIER_GREEN) return false;
+        else if (g.chip == L"boot" && a.boot == BOOT_SAFE) return false;
+        else if (g.chip == L"deferred" && deferClass(a) != DEFER_REBOOT) return false;
+        else if (g.chip == L"default-on" && !a.defaultOn) return false;
+        else if (g.chip == L"favourites" && !favouriteIds().count(lower(a.id))) return false;
+    }
     if (g.filterText.empty()) return true;
+    // 1.25 search: multi-term AND over id/title/group/target/why.
+    std::wstring hay = lower(a.id + L" " + a.title + L" " + a.group + L" " +
+                             a.regPath + L" " + a.regValue + L" " + a.svcName + L" " + a.taskPath + L" " + a.filePath + L" " + a.cmd + L" " + a.why);
     std::wstring f = lower(g.filterText);
-    return lower(a.title).find(f) != std::wstring::npos || lower(a.id).find(f) != std::wstring::npos ||
-           lower(a.why).find(f) != std::wstring::npos;
+    size_t pos = 0;
+    while (pos < f.size()) {
+        size_t sp = f.find(L' ', pos);
+        std::wstring term = trim(f.substr(pos, sp == std::wstring::npos ? sp : sp - pos));
+        if (!term.empty() && hay.find(term) == std::wstring::npos) return false;
+        if (sp == std::wstring::npos) break;
+        pos = sp + 1;
+    }
+    return true;
 }
 
 static bool rowChecked(const Action& a) {
@@ -509,7 +542,10 @@ static void populate() {
         it.iSubItem = 0;
         it.pszText = const_cast<wchar_t*>(tierName(a->tier));
         ListView_InsertItem(g.list, &it);
-        ListView_SetItemText(g.list, row, 1, const_cast<wchar_t*>(a->title.c_str()));
+        {
+            std::wstring shown = (favouriteIds().count(lower(a->id)) ? L"\u2605 " : L"") + a->title;
+            ListView_SetItemText(g.list, row, 1, &shown[0]);
+        }
         ListView_SetItemText(g.list, row, 2, const_cast<wchar_t*>(a->boot == BOOT_SAFE ? L"" : bootName(a->boot)));
         ListView_SetCheckState(g.list, row, rowChecked(*a) ? TRUE : FALSE);
         // store pointer so commands can map row -> action
@@ -556,7 +592,22 @@ static void themeButtons(HWND hwnd) {
     }
 }
 
+// 1.25 theme: dark / light / system (Windows app theme), persisted.
+static bool resolveDarkTheme() {
+    if (g.themeMode == L"light") return false;
+    if (g.themeMode == L"system") {
+        DWORD v = 1, sz = sizeof(v);
+        if (RegGetValueW(HKEY_CURRENT_USER,
+                         L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                         L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &sz) ==
+            ERROR_SUCCESS)
+            return v == 0;
+        return true;
+    }
+    return true; // dark
+}
 static void applyTheme(HWND hwnd) {
+    g.dark = resolveDarkTheme();
     BOOL dark = g.dark ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     if (g.groups) SetWindowTheme(g.groups, g.dark ? L"DarkMode_Explorer" : nullptr, nullptr);
@@ -644,7 +695,13 @@ static void layout(HWND hwnd) {
     } else {
         ShowWindow(g.logView, SW_HIDE);
     }
-    MoveWindow(g.progress, pad, H - statusH - progH - 2, W - 2 * pad - 470, progH, TRUE);
+    MoveWindow(g.progress, pad, H - statusH - progH - 2, W - 2 * pad - 760, progH, TRUE);
+    if (g.chkSimple)
+        MoveWindow(g.chkSimple, W - pad - 754, H - statusH - progH - 6, 76, 20, TRUE);
+    if (g.bTheme)
+        MoveWindow(g.bTheme, W - pad - 674, H - statusH - progH - 7, 104, 22, TRUE);
+    if (g.bChip)
+        MoveWindow(g.bChip, W - pad - 566, H - statusH - progH - 7, 96, 22, TRUE);
     if (g.bCancel)
         MoveWindow(g.bCancel, W - pad - 464, H - statusH - progH - 7, 90, 22, TRUE);
     if (g.chkLogFile)
@@ -656,22 +713,22 @@ static void layout(HWND hwnd) {
     MoveWindow(g.status, 0, H - statusH, W, statusH, TRUE);
 }
 static void previewSelected() {
+    // 1.25 exact diff preview: concrete before->after per ticked action.
     std::vector<const Action*> sel = checkedActions();
     runWorker(g.mainHwnd, [sel]() {
-        Engine e(LogFn{uiLog});
-        int shown = 0;
-        for (const Action* a : sel) {
-            if (cancelRequested()) { uiLog(2, L"preview cancelled"); break; }
-            if (a->boot == BOOT_NEVER) {
-                uiLog(2, format(L"%s: boot=never - refused by policy", a->id.c_str()));
-                continue;
-            }
-            uiLog(1, format(L"%s  [%s/%s]\r\n  %s", a->id.c_str(), tierName(a->tier), bootName(a->boot),
-                            e.preview(*a).c_str()));
-            ++shown;
-            yieldBetweenActions();
+        LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+        std::wstring diff = exactDiffText(g.m, sel, cap);
+        // Log line by line so the pane stays readable.
+        size_t pos = 0;
+        while (pos < diff.size()) {
+            size_t nl = diff.find(L'\n', pos);
+            std::wstring line = diff.substr(pos, nl == std::wstring::npos ? nl : nl - pos);
+            if (!line.empty()) uiLog(1, line);
+            if (nl == std::wstring::npos) break;
+            pos = nl + 1;
         }
-        setStatus(format(L"preview: %d action(s) checked", shown));
+        setStatus(format(L"exact diff preview: %d action(s) checked - nothing changed",
+                         (int)sel.size()));
     });
 }
 
@@ -1878,6 +1935,9 @@ static const int TL_C_RESTORE = 2141, TL_C_TASKS = 2142, TL_C_FW = 2143, TL_C_DI
 static const int TL_C_PRIV = 2145, TL_OFFLINE = 2146, TL_UPDATE = 2147, TL_HTML = 2148;
 static const int TL_LANG_CB = 2149, TL_CHK_UPDATE = 2150, TL_NOSCAN = 2151;
 static const int TL_MOTW = 2152, TL_STRIPMOTW = 2153;
+static const int TL_C_AUTORUNS = 2154, TL_C_DRIVERS = 2155, TL_C_CRASHES = 2156;
+static const int TL_C_REGSNAP = 2157, TL_C_SEARCH = 2158, TL_SAVE_CUSTOM = 2159;
+static const int TL_IMPORT_CUSTOM = 2160, TL_DIFF_EXPORT = 2161;
 
 // ---- AtlasKit 1.18.0 Suites modal dialog (Latency, Autoruns, Power, Caches, Network, GPU, Export/Import, Backup) ----
 static const int ST_LOG = 2401, ST_LAT = 2402, ST_AUTO = 2403, ST_PWR = 2404, ST_UNPARK = 2405, ST_PWR_RST = 2406;
@@ -2674,7 +2734,8 @@ static void openSuitesDialog(HWND parent) {
 // marshalled to the dialog with WM_AK_LOG, Cancel is live, close is blocked
 // while busy. No centre ever blocks the UI thread.
 enum CentreKind { CK_APPS, CK_STARTUP, CK_CLEANUP, CK_REGORPHAN, CK_CONTEXT, CK_SVCAUTO,
-                  CK_RESTORE, CK_TASKS, CK_FIREWALL, CK_DISK, CK_PRIVACY };
+                  CK_RESTORE, CK_TASKS, CK_FIREWALL, CK_DISK, CK_PRIVACY,
+                  CK_AUTORUNS, CK_DRIVERS, CK_CRASHES, CK_REGSNAP, CK_SEARCH };
 static const int CT_LIST = 2501, CT_SEARCH = 2502, CT_SCAN = 2503, CT_PRIMARY = 2504;
 static const int CT_SECONDARY = 2505, CT_EXTRA = 2506, CT_CANCEL = 2507, CT_CLOSE = 2508;
 static const int CT_LOG = 2509, CT_DETAIL = 2510, CT_PROG = 2511;
@@ -2690,6 +2751,7 @@ struct CentreDlgState {
     std::wstring diskDir;
     int privacyScore = -1;
     bool closed = false;
+    bool searchRecent = false; // CK_SEARCH: recent-applied instead of search
 };
 static CentreDlgState* gCt = nullptr;
 
@@ -2705,6 +2767,11 @@ static std::wstring centreTitle(CentreKind k) {
     case CK_FIREWALL: return tr(L"centre_firewall");
     case CK_DISK: return tr(L"centre_disk");
     case CK_PRIVACY: return tr(L"centre_privacy");
+    case CK_AUTORUNS: return L"AtlasKit - Autoruns (live)";
+    case CK_DRIVERS: return L"AtlasKit - Drivers & filters";
+    case CK_CRASHES: return L"AtlasKit - Crash centre";
+    case CK_REGSNAP: return L"AtlasKit - Registry snapshots";
+    case CK_SEARCH: return L"AtlasKit - Search, favourites & recent";
     default: return tr(L"centre_services");
     }
 }
@@ -2741,6 +2808,21 @@ static void centreButtons(CentreKind k, const wchar_t*& primary, const wchar_t*&
     case CK_PRIVACY:
         primary = L"Tick fixing groups"; secondary = L"Export HTML report";
         extra = L""; break;
+    case CK_AUTORUNS:
+        primary = L"Disable ticked"; secondary = L"Enable ticked";
+        extra = L"Jump to location"; break;
+    case CK_DRIVERS:
+        primary = L"Stage disable (reboot)"; secondary = L"Stage enable (reboot)";
+        extra = L"Export CSV/HTML"; break;
+    case CK_CRASHES:
+        primary = L"Export send-this bundle"; secondary = L"Bundle WITH dumps...";
+        extra = L"Open log folder"; break;
+    case CK_REGSNAP:
+        primary = L"Create snapshot"; secondary = L"Stage restore ticked...";
+        extra = L"Delete ticked..."; break;
+    case CK_SEARCH:
+        primary = L"Tick in main list"; secondary = L"Star/unstar ticked";
+        extra = L"Recent applied"; break;
     default:
         primary = L"Apply ticked diff"; secondary = L"Apply all recommended";
         extra = L""; break;
@@ -2851,6 +2933,11 @@ static void centreScan(CentreDlgState* st) {
             break;
         }
         case CK_PRIVACY: *rows = scanPrivacyDashboard(cap, *score); break;
+        case CK_AUTORUNS: *rows = scanAutorunsLive(L"all", cap); break;
+        case CK_DRIVERS: *rows = scanDrivers(cap); break;
+        case CK_CRASHES: *rows = scanCrashes(cap); break;
+        case CK_REGSNAP: *rows = scanRegSnapshots(cap); break;
+        case CK_SEARCH: *rows = searchActions(g.m, L"", L"", cap); break;
         case CK_SVCAUTO: {
             SvcAutoResult rec = svcAutoRecommend(g.m, cap);
             *rows = rec.diff;
@@ -2984,6 +3071,151 @@ static void centrePrimary(CentreDlgState* st, bool secondary, bool extra) {
         return;
     }
     auto ids = std::make_shared<std::vector<std::wstring>>(centreTickedIds(st));
+    // ---- 1.25 centres ----
+    if (kind == CK_AUTORUNS || kind == CK_DRIVERS || kind == CK_CRASHES ||
+        kind == CK_REGSNAP || kind == CK_SEARCH) {
+        if (kind == CK_SEARCH && extra) {
+            st->searchRecent = !st->searchRecent;
+            bool recent = st->searchRecent;
+            auto rows = std::make_shared<std::vector<CentreRow>>();
+            runWorker(dlg, [recent, rows, cap]() {
+                *rows = recent ? recentApplied(g.m, cap)
+                               : searchActions(g.m, L"", L"", cap);
+            }, [st, rows]() { st->rows = *rows; centreRender(st); });
+            return;
+        }
+        if (kind == CK_SEARCH && !secondary && !extra) {
+            int ticked = 0;
+            for (const auto& id : *ids) {
+                g.checkedOn.insert(id);
+                g.checkedOff.erase(id);
+                ++ticked;
+            }
+            populate();
+            centreAppendLog(st, 1, format(L"search: %d action(s) ticked in the main "
+                                          L"window - close this centre, Preview "
+                                          L"(exact diff), then Apply checked", ticked));
+            return;
+        }
+        if (kind == CK_SEARCH && secondary) {
+            for (const auto& id : *ids) {
+                bool now = false;
+                toggleFavourite(id, now);
+                centreAppendLog(st, 1, std::wstring(now ? L"starred " : L"unstarred ") + id);
+            }
+            populate();
+            centreScan(st);
+            return;
+        }
+        if (kind == CK_CRASHES && extra) {
+            std::wstring dir = runLogDir();
+            ensureDir(dir);
+            ShellExecuteW(dlg, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return;
+        }
+        if (kind == CK_AUTORUNS && extra) {
+            if (ids->empty()) {
+                MessageBoxW(dlg, L"Tick one entry first.", L"AtlasKit",
+                            MB_ICONINFORMATION);
+                return;
+            }
+            std::wstring status;
+            bool ok = jumpToAutorunLocation((*ids)[0], status);
+            centreAppendLog(st, ok ? 1 : 2, L"autoruns jump: " + status);
+            return;
+        }
+        bool needsTick = (kind == CK_AUTORUNS) || (kind == CK_DRIVERS && !extra) ||
+                         (kind == CK_REGSNAP && (secondary || extra));
+        if (needsTick && ids->empty()) {
+            MessageBoxW(dlg, L"Nothing ticked.", L"AtlasKit", MB_ICONINFORMATION);
+            return;
+        }
+        if (kind == CK_DRIVERS && !secondary && !extra) {
+            if (MessageBoxW(dlg,
+                    L"Stage the ticked driver(s)/filter(s) to NOT load at next "
+                    L"reboot?\n\nNothing is stopped live (that is what blue-screens "
+                    L"machines). The Start type is staged, the plan is logged, and "
+                    L"Undo / --deferred cancel can undo staging before reboot. "
+                    L"Disabling a boot-critical driver can make Windows "
+                    L"unbootable - only tick drivers you recognise.",
+                    L"AtlasKit - Drivers & filters",
+                    MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                return;
+        }
+        if (kind == CK_CRASHES && secondary) {
+            if (MessageBoxW(dlg,
+                    L"Include minidump contents in the bundle?\n\nDumps can "
+                    L"contain memory contents (paths, fragments of documents). "
+                    L"Only send this bundle to someone you trust.",
+                    L"AtlasKit - Crash centre",
+                    MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                return;
+        }
+        if (kind == CK_REGSNAP && secondary) {
+            if (MessageBoxW(dlg,
+                    L"Stage restore of the ticked registry snapshot?\n\nHashes "
+                    L"are verified first. Loaded hives are NEVER overwritten "
+                    L"live: replacement is queued for early boot and needs a "
+                    L"reboot. Restoring only some hives, or an old snapshot, "
+                    L"can break sign-in - WinRE/offline repair may be needed.",
+                    L"AtlasKit - Registry snapshots",
+                    MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                return;
+        }
+        if (kind == CK_REGSNAP && extra) {
+            if (MessageBoxW(dlg, L"Delete the ticked registry snapshot(s)?",
+                            L"AtlasKit - Registry snapshots",
+                            MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                return;
+        }
+        std::wstring jp3;
+        auto j3 = centreJournal(jp3);
+        runWorker(dlg, [kind, ids, secondary, extra, j3, jp3, cap]() {
+            Journal* jptr = jp3.empty() ? nullptr : j3.get();
+            switch (kind) {
+            case CK_AUTORUNS:
+                setAutorunsLive(*ids, secondary, false, jptr, cap);
+                break;
+            case CK_DRIVERS:
+                if (extra) {
+                    ensureDir(dataDir());
+                    std::wstring base = dataDir() + L"\\drivers-" + nowStamp();
+                    auto drows = scanDrivers(cap);
+                    exportDrivers(drows, base + L".csv", false, cap);
+                    exportDrivers(drows, base + L".html", true, cap);
+                    ShellExecuteW(nullptr, L"open", (base + L".html").c_str(),
+                                  nullptr, nullptr, SW_SHOWNORMAL);
+                } else {
+                    setDriversDeferred(*ids, !secondary, false, jptr, cap);
+                }
+                break;
+            case CK_CRASHES: {
+                ensureDir(dataDir());
+                std::wstring path = dataDir() + L"\\atlaskit-crash-bundle-" +
+                                    nowStamp() + L".zip";
+                if (exportCrashBundle(path, secondary, cap))
+                    ShellExecuteW(nullptr, L"open", dataDir().c_str(), nullptr,
+                                  nullptr, SW_SHOWNORMAL);
+                break;
+            }
+            case CK_REGSNAP:
+                if (!secondary && !extra) {
+                    regSnapshotCreate(L"", false, jptr, cap);
+                } else if (secondary) {
+                    for (const auto& id : *ids)
+                        regSnapshotRestore(id, false, true, jptr, cap);
+                } else {
+                    regSnapshotDelete(*ids, false, jptr, cap);
+                }
+                break;
+            default: break;
+            }
+            j3->close();
+            if (!jp3.empty() && !dropEmptyJournal(jp3)) cap.info(L"journal: " + jp3);
+        }, [st]() { centreScan(st); });
+        return;
+    }
+
     if (kind == CK_STARTUP && extra) {
         AddStartupState add;
         if (!promptAddStartup(dlg, add)) return;
@@ -3959,6 +4191,16 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         L"Strip Mark of the Web from a folder...",
                         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 406, 730, 386, 32, hwnd,
                         (HMENU)TL_STRIPMOTW, nullptr, nullptr);
+        // Row 11 (1.25 centres): autoruns, drivers, crashes, snapshots, search
+        CreateWindowExW(0, L"BUTTON", L"Autoruns (live)...",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  768, 124, 32, hwnd, (HMENU)TL_C_AUTORUNS, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Drivers & filters...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 142, 768, 124, 32, hwnd, (HMENU)TL_C_DRIVERS,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Crash centre...",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 272, 768, 124, 32, hwnd, (HMENU)TL_C_CRASHES,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Registry snapshots...",WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 402, 768, 130, 32, hwnd, (HMENU)TL_C_REGSNAP,  nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Search / favourites...",WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 538, 768, 124, 32, hwnd, (HMENU)TL_C_SEARCH,   nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Exact diff export",    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 668, 768, 124, 32, hwnd, (HMENU)TL_DIFF_EXPORT, nullptr, nullptr);
+        // Row 12 (1.25): custom profile builder
+        CreateWindowExW(0, L"BUTTON", L"Save checked as custom profile (+ bundle)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12, 806, 386, 32, hwnd, (HMENU)TL_SAVE_CUSTOM, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Import custom profile (.akprofile / .conf)...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 406, 806, 386, 32, hwnd, (HMENU)TL_IMPORT_CUSTOM, nullptr, nullptr);
         SendMessageW(st->chkUpdate, BM_SETCHECK,
                      lower(settingGet(L"updateCheck", L"off")) == L"on" ? BST_CHECKED
                                                                         : BST_UNCHECKED, 0);
@@ -4095,6 +4337,61 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (id == TL_C_FW)      { openCentreDialog(hwnd, CK_FIREWALL); return 0; }
         if (id == TL_C_DISK)    { openCentreDialog(hwnd, CK_DISK); return 0; }
         if (id == TL_C_PRIV)    { openCentreDialog(hwnd, CK_PRIVACY); return 0; }
+        if (id == TL_C_AUTORUNS) { openCentreDialog(hwnd, CK_AUTORUNS); return 0; }
+        if (id == TL_C_DRIVERS)  { openCentreDialog(hwnd, CK_DRIVERS); return 0; }
+        if (id == TL_C_CRASHES)  { openCentreDialog(hwnd, CK_CRASHES); return 0; }
+        if (id == TL_C_REGSNAP)  { openCentreDialog(hwnd, CK_REGSNAP); return 0; }
+        if (id == TL_C_SEARCH)   { openCentreDialog(hwnd, CK_SEARCH); return 0; }
+        if (id == TL_DIFF_EXPORT) {
+            std::vector<const Action*> sel = checkedActions();
+            runWorker(hwnd, [sel]() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                ensureDir(dataDir());
+                std::wstring base = dataDir() + L"\\atlaskit-diff-" + nowStamp();
+                exportExactDiff(g.m, sel, base + L".txt", false, cap);
+                exportExactDiff(g.m, sel, base + L".html", true, cap);
+                ShellExecuteW(nullptr, L"open", (base + L".html").c_str(), nullptr,
+                              nullptr, SW_SHOWNORMAL);
+            });
+            return 0;
+        }
+        if (id == TL_SAVE_CUSTOM) {
+            std::vector<const Action*> sel = checkedActions();
+            if (sel.empty()) {
+                MessageBoxW(hwnd, L"Nothing ticked in the main window.", L"AtlasKit",
+                            MB_ICONINFORMATION);
+                return 0;
+            }
+            runWorker(hwnd, [sel]() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                ensureDir(dataDir());
+                std::wstring bundle = dataDir() + L"\\custom-" + nowStamp() +
+                                      L".akprofile";
+                saveCustomProfile(g.m, sel, L"custom-" + nowStamp(), bundle, cap);
+                cap.info(L"custom profile appears in the group list next launch; "
+                         L"bundle: " + bundle);
+            });
+            return 0;
+        }
+        if (id == TL_IMPORT_CUSTOM) {
+            wchar_t file[MAX_PATH] = {0};
+            OPENFILENAMEW ofn{};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = hwnd;
+            ofn.lpstrFilter = L"AtlasKit profile bundle (*.akprofile)\0*.akprofile\0"
+                              L"Profile (*.conf)\0*.conf\0All files\0*.*\0";
+            ofn.lpstrFile = file;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            ofn.lpstrTitle = L"Import custom profile";
+            if (!GetOpenFileNameW(&ofn)) return 0;
+            std::wstring path = file;
+            runWorker(hwnd, [path]() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                importCustomProfile(path, false, cap);
+            });
+            return 0;
+        }
         if (id == TL_LANG_CB && HIWORD(wp) == CBN_SELCHANGE) {
             int sel = (int)SendMessageW(st->cbLang, CB_GETCURSEL, 0, 0);
             if (sel >= 0 && sel <= 2) {
@@ -4535,7 +4832,7 @@ static void openToolsDialog(HWND parent) {
     gTl = &st;
     RECT pr{};
     GetWindowRect(parent, &pr);
-    int w = 820, h = 830;
+    int w = 820, h = 906;
     int x = pr.left + ((pr.right - pr.left) - w) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
     EnableWindow(parent, FALSE);
@@ -4652,6 +4949,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.bLogFolder = CreateWindowExW(0, L"BUTTON", L"Open log folder",
                                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
                                        (HMENU)ID_LOG_FOLDER, nullptr, nullptr);
+        // 1.25 beginner Simple mode + theme + filter chip (all persisted).
+        g.simpleMode = lower(settingGet(L"simpleMode", L"off")) == L"on";
+        g.themeMode = lower(settingGet(L"themeMode", L"dark"));
+        if (g.themeMode != L"light" && g.themeMode != L"system") g.themeMode = L"dark";
+        g.dark = resolveDarkTheme();
+        g.chkSimple = CreateWindowExW(0, L"BUTTON", L"Simple",
+                                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0,
+                                      hwnd, (HMENU)ID_CHK_SIMPLE, nullptr, nullptr);
+        SendMessageW(g.chkSimple, BM_SETCHECK, g.simpleMode ? BST_CHECKED : BST_UNCHECKED, 0);
+        g.bTheme = CreateWindowExW(0, L"BUTTON",
+                                   (L"Theme: " + g.themeMode).c_str(),
+                                   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0,
+                                   hwnd, (HMENU)ID_THEME, nullptr, nullptr);
+        g.bChip = CreateWindowExW(0, L"BUTTON", L"Filter: all",
+                                  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0,
+                                  hwnd, (HMENU)ID_CHIP, nullptr, nullptr);
         {
             RunLogOptions lo;
             lo.logFile = g.logFile ? 1 : 0;
@@ -4675,7 +4988,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (HWND c : {g.groups, g.filter, g.list, g.logView, g.status, g.bPreview, g.bApply, g.bUndo,
                        g.bReport, g.bRunAll, g.bCleanup, g.bRunRed, g.bWinOld, g.bTools, g.bStandby,
                        g.chkRestore, g.chkTi, g.chkRed, g.chkForce, g.chkOwned, g.chkVerbose, g.chkAllUsers,
-                       g.chkLogFile, g.bLogFolder,
+                       g.chkLogFile, g.bLogFolder, g.chkSimple, g.bTheme, g.bChip,
                        g.bCancel})
             SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
 
@@ -4738,6 +5051,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                              L"on finish - so a blue screen names the last action started.\n"
                              L"Saved in %ProgramData%\\AtlasKit\\journal\\atlaskit-<stamp>.log");
         addTip(g.bLogFolder, L"Open the folder with run logs and journals.");
+        addTip(g.chkSimple, L"Simple mode: only big safe actions (green, boot-safe,\n"
+                            L"not reboot-deferred). Presets and centres stay in "
+                            L"Tools & Presets. Remembered.");
+        addTip(g.bTheme, L"Theme: dark / light / system (follows Windows). Remembered, "
+                         L"applies to the main window and centres.");
+        addTip(g.bChip, L"Filter chip: all / red / amber / green / boot / deferred / "
+                        L"default-on / favourites (starred).");
         addTip(g.bStandby, L"Immediately flush the Windows standby memory list (NtSetSystemInformation)\n"
                            L"to reclaim cached RAM without rebooting.");
 
@@ -4925,6 +5245,38 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.allUsers = SendMessageW(g.chkAllUsers, BM_GETCHECK, 0, 0) == BST_CHECKED;
             settingPut(L"allUsers", g.allUsers ? L"on" : L"off");
             uiLog(1, g.allUsers ? L"all-users HKCU apply: ON" : L"all-users HKCU apply: OFF");
+            return 0;
+        }
+        if (id == ID_CHK_SIMPLE) {
+            g.simpleMode = SendMessageW(g.chkSimple, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            settingPut(L"simpleMode", g.simpleMode ? L"on" : L"off");
+            populate();
+            uiLog(1, g.simpleMode
+                         ? L"Simple mode ON: big safe actions only - presets and "
+                           L"centres are in Tools & Presets (saved as a preference)"
+                         : L"Simple mode off: full advanced list (saved as a preference)");
+            return 0;
+        }
+        if (id == ID_THEME) {
+            g.themeMode = g.themeMode == L"dark" ? L"light"
+                          : g.themeMode == L"light" ? L"system" : L"dark";
+            settingPut(L"themeMode", g.themeMode);
+            SetWindowTextW(g.bTheme, (L"Theme: " + g.themeMode).c_str());
+            applyTheme(hwnd);
+            uiLog(1, L"theme: " + g.themeMode + L" (saved as a preference)");
+            return 0;
+        }
+        if (id == ID_CHIP) {
+            static const wchar_t* chips[] = {L"", L"red", L"amber", L"green", L"boot",
+                                             L"deferred", L"default-on", L"favourites"};
+            int idx = 0;
+            for (int i = 0; i < 8; ++i)
+                if (g.chip == chips[i]) idx = i;
+            g.chip = chips[(idx + 1) % 8];
+            SetWindowTextW(g.bChip,
+                           (L"Filter: " + (g.chip.empty() ? std::wstring(L"all") : g.chip))
+                               .c_str());
+            populate();
             return 0;
         }
         if (id == ID_CANCEL) {
