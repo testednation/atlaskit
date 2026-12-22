@@ -1145,15 +1145,15 @@ itself; pre-existing journals are snapshotted and left alone. Trace:
 - No code signing, so SmartScreen may warn on first run.
 
 <!-- latest-release:start -->
-## Latest release: AtlasKit 1.25.0
+## Latest release: AtlasKit 1.26.0 — WinUtil + IO parity, centres round 4, two-phase removal, purge-disabled
 
-Released 2026-12-21. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.25.0)
+Released 2026-12-22. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.26.0)
 
 Downloads:
-- [screenshot-1.25.0.png](https://gitlab.com/-/project/90108178/uploads/747ed0466bd23249806655cc677e489d/screenshot-1.25.0.png)
-- [AtlasKit-1.25.0-x86.exe](https://gitlab.com/-/project/90108178/uploads/7f8fa3fe42d7aacb41c2dfdfaf2a93b6/AtlasKit-1.25.0-x86.exe)
-- [AtlasKit-1.25.0-x64.exe](https://gitlab.com/-/project/90108178/uploads/bbaf9bd20f903e1dee7e9626b56c1031/AtlasKit-1.25.0-x64.exe)
-- [AtlasKit-1.25.0.zip](https://gitlab.com/-/project/90108178/uploads/8fcb8abecb9236393a6d3b8b45b17663/AtlasKit-1.25.0.zip)
-- [AtlasKit-1.25.0-setup.exe](https://gitlab.com/-/project/90108178/uploads/e09df636ee600621e3186ee07b0ff835/AtlasKit-1.25.0-setup.exe)
+- [AtlasKit-1.26.0-setup.exe](https://gitlab.com/-/project/90108178/uploads/f0a19efc3ccda8ac61d50a409b859a2d/AtlasKit-1.26.0-setup.exe)
+- [AtlasKit-1.26.0.zip](https://gitlab.com/-/project/90108178/uploads/54b3450a0966ebdc7669fd21aa13a313/AtlasKit-1.26.0.zip)
+- [AtlasKit-1.26.0-x64.exe](https://gitlab.com/-/project/90108178/uploads/088831086a10205ed9358e7683aec2d8/AtlasKit-1.26.0-x64.exe)
+- [AtlasKit-1.26.0-x86.exe](https://gitlab.com/-/project/90108178/uploads/132b47c90f0e576bd43805e6c43c0884/AtlasKit-1.26.0-x86.exe)
+- [screenshot-1.26.0.png](https://gitlab.com/-/project/90108178/uploads/b149f2735511b2359d7da8315dff0cea/screenshot-1.26.0.png)
 
 <!-- latest-release:end -->
