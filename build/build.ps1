@@ -64,7 +64,7 @@ function Build-Target {
     if ($Name -eq "x64") { $flags += "-Wl,--high-entropy-va" }   # ASLR entropy needs a 64-bit image
     $libs = @("-lwindowsapp", "-ltaskschd", "-ldismapi", "-lole32", "-loleaut32", "-luuid",
               "-ladvapi32", "-lwevtapi", "-lwbemuuid", "-lbcrypt", "-lpowrprof", "-ldwmapi", "-lcomctl32", "-luxtheme",
-              "-lshlwapi", "-lshell32", "-luser32", "-lgdi32", "-lrstrtmgr",
+              "-lnetapi32", "-lshlwapi", "-lshell32", "-luser32", "-lgdi32", "-lrstrtmgr",
               "-liphlpapi", "-lws2_32", "-lpsapi", "-lversion", "-lwinhttp", "-lbcrypt", "-lgdiplus", "-lcomdlg32", "-lkernel32")
 
     Write-Host "compiling $($sources.Count) source file(s) for $Name..."

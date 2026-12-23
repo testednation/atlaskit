@@ -15,6 +15,7 @@
 #include "centres2.h"
 #include "centres3.h"
 #include "centres4.h"
+#include "centres5.h"
 #include "i18n.h"
 #include <gdiplus.h>
 #include <atomic>
@@ -517,6 +518,7 @@ static void populate() {
     }
 
     g.populating = true;
+    const std::set<std::wstring> favs = favouriteIds();  // once, not per row
     int row = 0;
     std::wstring lastGroup;
     for (const Action* a : items) {
@@ -544,7 +546,7 @@ static void populate() {
         it.pszText = const_cast<wchar_t*>(tierName(a->tier));
         ListView_InsertItem(g.list, &it);
         {
-            std::wstring shown = (favouriteIds().count(lower(a->id)) ? L"\u2605 " : L"") + a->title;
+            std::wstring shown = (favs.count(lower(a->id)) ? L"\u2605 " : L"") + a->title;
             ListView_SetItemText(g.list, row, 1, &shown[0]);
         }
         ListView_SetItemText(g.list, row, 2, const_cast<wchar_t*>(a->boot == BOOT_SAFE ? L"" : bootName(a->boot)));
@@ -1942,6 +1944,10 @@ static const int TL_IMPORT_CUSTOM = 2160, TL_DIFF_EXPORT = 2161;
 static const int TL_C_WU = 2162, TL_C_POWER = 2163, TL_C_NETWORK = 2164;
 static const int TL_C_HEALTH = 2165, TL_C_BUNDLES = 2166, TL_C_VERBS = 2167;
 static const int TL_SHORTCUTS = 2168, TL_WELCOME = 2169;
+static const int TL_C_PURGE = 2170, TL_C_DEFERRED = 2171, TL_C_DRVSTORE = 2172;
+static const int TL_C_COMPONENT = 2173, TL_C_ACCOUNTS = 2174, TL_C_LANGUAGE = 2175;
+static const int TL_C_EVENTLOG = 2176, TL_C_MAINT = 2177, TL_C_WIM = 2178;
+static const int TL_UNATTENDED = 2179, TL_C_LATENCY = 2180;
 
 // ---- AtlasKit 1.18.0 Suites modal dialog (Latency, Autoruns, Power, Caches, Network, GPU, Export/Import, Backup) ----
 static const int ST_LOG = 2401, ST_LAT = 2402, ST_AUTO = 2403, ST_PWR = 2404, ST_UNPARK = 2405, ST_PWR_RST = 2406;
@@ -2740,7 +2746,10 @@ static void openSuitesDialog(HWND parent) {
 enum CentreKind { CK_APPS, CK_STARTUP, CK_CLEANUP, CK_REGORPHAN, CK_CONTEXT, CK_SVCAUTO,
                   CK_RESTORE, CK_TASKS, CK_FIREWALL, CK_DISK, CK_PRIVACY,
                   CK_AUTORUNS, CK_DRIVERS, CK_CRASHES, CK_REGSNAP, CK_SEARCH,
-                  CK_WU, CK_POWER, CK_NETWORK, CK_HEALTH, CK_BUNDLES, CK_VERBS };
+                  CK_WU, CK_POWER, CK_NETWORK, CK_HEALTH, CK_BUNDLES, CK_VERBS,
+                  CK_PURGE, CK_DEFERRED, CK_DRVSTORE, CK_COMPONENT,
+                  CK_ACCOUNTS, CK_LANGUAGE, CK_EVENTLOG, CK_MAINT, CK_WIM,
+                  CK_LATENCY };
 static const int CT_LIST = 2501, CT_SEARCH = 2502, CT_SCAN = 2503, CT_PRIMARY = 2504;
 static const int CT_SECONDARY = 2505, CT_EXTRA = 2506, CT_CANCEL = 2507, CT_CLOSE = 2508;
 static const int CT_LOG = 2509, CT_DETAIL = 2510, CT_PROG = 2511;
@@ -2783,6 +2792,16 @@ static std::wstring centreTitle(CentreKind k) {
     case CK_HEALTH: return L"AtlasKit - Health centre";
     case CK_BUNDLES: return L"AtlasKit - App bundles (winget)";
     case CK_VERBS: return L"AtlasKit - Context-menu verb builder";
+    case CK_PURGE: return L"AtlasKit - Purge disabled services/drivers";
+    case CK_DEFERRED: return L"AtlasKit - Deferred removal queue";
+    case CK_DRVSTORE: return L"AtlasKit - Driver store";
+    case CK_COMPONENT: return L"AtlasKit - Component store (WinSxS)";
+    case CK_ACCOUNTS: return L"AtlasKit - User accounts & UAC";
+    case CK_LANGUAGE: return L"AtlasKit - Language & keyboard";
+    case CK_EVENTLOG: return L"AtlasKit - Event log viewer";
+    case CK_MAINT: return L"AtlasKit - Weekly maintenance";
+    case CK_WIM: return L"AtlasKit - install.wim servicing (DISM)";
+    case CK_LATENCY: return L"AtlasKit - Latency / lag suggestions";
     default: return tr(L"centre_services");
     }
 }
@@ -2852,6 +2871,46 @@ static void centreButtons(CentreKind k, const wchar_t*& primary, const wchar_t*&
     case CK_VERBS:
         primary = L"Delete ticked verb..."; secondary = L"Add verb...";
         extra = L"Preview add (dry-run)..."; break;
+    case CK_PURGE:
+        primary = L"Stage ticked (two-phase)...";
+        secondary = L"Include Microsoft (rescan)";
+        extra = L"Dry-run ticked"; break;
+    case CK_DEFERRED:
+        primary = L"Run phase 2 now (verify not loaded)";
+        secondary = L"Cancel all staging...";
+        extra = L"Open log folder"; break;
+    case CK_DRVSTORE:
+        primary = L"Delete ticked packages...";
+        secondary = L"Export all drivers...";
+        extra = L"Dry-run delete ticked"; break;
+    case CK_COMPONENT:
+        primary = L"Run ticked DISM mode...";
+        secondary = L"Analyze only";
+        extra = L"Dry-run ticked"; break;
+    case CK_ACCOUNTS:
+        primary = L"Disable ticked user...";
+        secondary = L"Enable ticked user";
+        extra = L"UAC: default (3)"; break;
+    case CK_LANGUAGE:
+        primary = L"Remove ticked layout...";
+        secondary = L"Add US layout (00000409)";
+        extra = L"CapsLock -> Esc remap..."; break;
+    case CK_EVENTLOG:
+        primary = L"Export ticked channel...";
+        secondary = L"Clear ticked channel...";
+        extra = L"Recent errors (System)"; break;
+    case CK_MAINT:
+        primary = L"Install weekly task (Sun 09:00)";
+        secondary = L"Remove task";
+        extra = L"Run maintenance now"; break;
+    case CK_WIM:
+        primary = L"List indexes (pick folder with install.wim)...";
+        secondary = L"DISM status";
+        extra = L""; break;
+    case CK_LATENCY:
+        primary = L"Apply ticked suggestions...";
+        secondary = L"Export HTML report";
+        extra = L"Dry-run ticked"; break;
     default:
         primary = L"Apply ticked diff"; secondary = L"Apply all recommended";
         extra = L""; break;
@@ -2973,6 +3032,16 @@ static void centreScan(CentreDlgState* st) {
         case CK_HEALTH: *rows = scanHealthCentre(cap); break;
         case CK_BUNDLES: *rows = scanBundlesCentre(cap); break;
         case CK_VERBS: *rows = scanVerbsCentre(cap); break;
+        case CK_PURGE: *rows = scanPurgeDisabled(false, cap); break;
+        case CK_DEFERRED: *rows = scanDeferredQueue(cap); break;
+        case CK_DRVSTORE: *rows = scanDriverStore(cap); break;
+        case CK_COMPONENT: *rows = scanComponentStore(cap); break;
+        case CK_ACCOUNTS: *rows = scanAccounts(cap); break;
+        case CK_LANGUAGE: *rows = scanLanguage(cap); break;
+        case CK_EVENTLOG: *rows = scanEventLog(L"", cap); break;
+        case CK_MAINT: *rows = scanMaintenance(cap); break;
+        case CK_WIM: *rows = scanWimCentre(L"", cap); break;
+        case CK_LATENCY: *rows = scanLatency(g.m, cap); break;
         case CK_SVCAUTO: {
             SvcAutoResult rec = svcAutoRecommend(g.m, cap);
             *rows = rec.diff;
@@ -3349,6 +3418,221 @@ static void centrePrimary(CentreDlgState* st, bool secondary, bool extra) {
         return;
     }
     auto ids = std::make_shared<std::vector<std::wstring>>(centreTickedIds(st));
+
+
+    // ---- 1.27 centres round 5 ----
+    if (kind == CK_PURGE || kind == CK_DEFERRED || kind == CK_DRVSTORE ||
+        kind == CK_COMPONENT || kind == CK_ACCOUNTS || kind == CK_LANGUAGE ||
+        kind == CK_EVENTLOG || kind == CK_MAINT || kind == CK_WIM ||
+        kind == CK_LATENCY) {
+        if (kind == CK_DEFERRED && extra) {
+            std::wstring dir = runLogDir(); ensureDir(dir);
+            ShellExecuteW(dlg, L"open", dir.c_str(), nullptr, nullptr,
+                          SW_SHOWNORMAL);
+            return;
+        }
+        if (kind == CK_PURGE && secondary) {
+            auto rows = std::make_shared<std::vector<CentreRow>>();
+            runWorker(dlg, [rows, cap]() {
+                *rows = scanPurgeDisabled(true, cap);
+            }, [st, rows]() { st->rows = *rows; centreRender(st); });
+            return;
+        }
+        if (kind == CK_EVENTLOG && extra) {
+            auto rows = std::make_shared<std::vector<CentreRow>>();
+            runWorker(dlg, [rows, cap]() {
+                *rows = scanEventLog(L"System", cap);
+            }, [st, rows]() { st->rows = *rows; centreRender(st); });
+            return;
+        }
+        if (kind == CK_WIM) {
+            if (secondary) {
+                auto rows = std::make_shared<std::vector<CentreRow>>();
+                runWorker(dlg, [rows, cap]() {
+                    *rows = scanWimCentre(L"", cap);
+                }, [st, rows]() { st->rows = *rows; centreRender(st); });
+                return;
+            }
+            std::wstring dir = pickFolderDialog(
+                dlg, L"Choose folder containing install.wim / install.esd:");
+            if (dir.empty()) return;
+            std::wstring wim = dir + L"\\install.wim";
+            if (!fileExists(wim)) wim = dir + L"\\sources\\install.wim";
+            if (!fileExists(wim)) wim = dir + L"\\install.esd";
+            if (!fileExists(wim)) wim = dir + L"\\sources\\install.esd";
+            auto rows = std::make_shared<std::vector<CentreRow>>();
+            runWorker(dlg, [rows, wim, cap]() {
+                *rows = scanWimCentre(wim, cap);
+            }, [st, rows]() { st->rows = *rows; centreRender(st); });
+            return;
+        }
+        bool needsTick5 = (kind == CK_PURGE && !secondary) ||
+                          (kind == CK_DRVSTORE && !secondary) ||
+                          (kind == CK_COMPONENT && !secondary) ||
+                          (kind == CK_ACCOUNTS && !extra) ||
+                          (kind == CK_LANGUAGE && !secondary && !extra) ||
+                          (kind == CK_EVENTLOG && !extra) ||
+                          (kind == CK_LATENCY && !secondary);
+        if (needsTick5 && ids->empty()) {
+            MessageBoxW(dlg, L"Nothing ticked.", L"AtlasKit",
+                        MB_ICONINFORMATION);
+            return;
+        }
+        const wchar_t* confirm = nullptr;
+        if (kind == CK_PURGE && !extra)
+            confirm = L"Stage ticked disabled services/drivers for two-phase "
+                      L"removal?\n\nNothing is deleted live. After reboot, "
+                      L"cleanup verifies each is not loaded, quarantines "
+                      L"the file, then deletes key + file. Boot-critical "
+                      L"items are excluded. Cancel staging any time in "
+                      L"the Deferred queue.";
+        else if (kind == CK_DEFERRED && secondary)
+            confirm = L"Cancel ALL deferred staging and restore Start "
+                      L"values?";
+        else if (kind == CK_DRVSTORE && !secondary && !extra)
+            confirm = L"Delete ticked driver-store packages?\n\nExport "
+                      L"first if unsure. Packages in use are refused "
+                      L"(no /force).";
+        else if (kind == CK_COMPONENT && !secondary && !extra)
+            confirm = L"Run ticked DISM component mode? ResetBase is RED: "
+                      L"installed updates become uninstallable.";
+        else if (kind == CK_ACCOUNTS && !secondary && !extra)
+            confirm = L"Disable ticked user account(s)?";
+        else if (kind == CK_LANGUAGE && !secondary && !extra)
+            confirm = L"Remove ticked keyboard layout(s)? (sign out/in "
+                      L"to fully apply)";
+        else if (kind == CK_LANGUAGE && extra)
+            confirm = L"Remap CapsLock -> Esc via Scancode Map? "
+                      L"Reboot to apply; CLI --language remap-clear undoes.";
+        else if (kind == CK_LATENCY && !secondary && !extra)
+            confirm = L"Apply ticked latency suggestions?\n\nEach maps to "
+                      L"journalled manifest actions; driver/MSI items are "
+                      L"staged two-phase for reboot, BCD items are "
+                      L"next-boot. Defender/BCD suggestions are never "
+                      L"pre-ticked.";
+        else if (kind == CK_EVENTLOG && secondary)
+            confirm = L"Clear ticked event channel(s)? History is "
+                      L"destroyed - export first.";
+        if (confirm &&
+            MessageBoxW(dlg, confirm, L"AtlasKit", MB_ICONWARNING | MB_YESNO |
+                            MB_DEFBUTTON2) != IDYES)
+            return;
+        std::wstring jp5;
+        auto j5 = centreJournal(jp5);
+        runWorker(dlg, [kind, ids, secondary, extra, j5, jp5, cap]() {
+            Journal* jptr = jp5.empty() ? nullptr : j5.get();
+            std::wstring first = ids->empty() ? L"" : (*ids)[0];
+            switch (kind) {
+            case CK_PURGE:
+                if (extra) {
+                    cap.info(L"purge-disabled dry-run: would stage " +
+                             std::to_wstring(ids->size()) +
+                             L" item(s) two-phase; nothing changed");
+                    for (const auto& id : *ids) cap.info(L"  would stage " + id);
+                } else {
+                    stagePurgeDisabledIds(*ids, jptr, cap);
+                }
+                break;
+            case CK_DEFERRED:
+                runDeferredCommand(secondary ? L"cancel" : L"run-now", cap);
+                break;
+            case CK_DRVSTORE:
+                if (secondary) {
+                    ensureDir(dataDir() + L"\\driver-export");
+                    driverStoreAction(L"export",
+                                      {dataDir() + L"\\driver-export"},
+                                      false, true, jptr, cap);
+                } else {
+                    driverStoreAction(L"delete-old", *ids, extra, true,
+                                      jptr, cap);
+                }
+                break;
+            case CK_COMPONENT:
+                if (secondary) {
+                    componentStoreAction(L"analyze", false, true, jptr, cap);
+                } else {
+                    std::wstring mode = first;
+                    if (mode.rfind(L"component:", 0) == 0) mode = mode.substr(10);
+                    componentStoreAction(mode, extra, true, jptr, cap);
+                }
+                break;
+            case CK_ACCOUNTS:
+                if (extra) {
+                    accountsAction(L"uac", L"3", false, true, jptr, cap);
+                } else {
+                    for (const auto& id : *ids) {
+                        std::wstring name = id;
+                        if (name.rfind(L"user:", 0) == 0) name = name.substr(5);
+                        else continue;
+                        accountsAction(secondary ? L"enable" : L"disable",
+                                       name, false, true, jptr, cap);
+                    }
+                }
+                break;
+            case CK_LANGUAGE:
+                if (extra) {
+                    languageAction(L"remap", {L"3A", L"01"}, false, jptr, cap);
+                } else if (secondary) {
+                    languageAction(L"add-layout", {L"00000409"}, false, jptr,
+                                   cap);
+                } else {
+                    for (const auto& id : *ids) {
+                        std::wstring klid = id;
+                        if (klid.rfind(L"layout:", 0) == 0)
+                            klid = klid.substr(7);
+                        else continue;
+                        languageAction(L"remove-layout", {klid}, false, jptr,
+                                       cap);
+                    }
+                }
+                break;
+            case CK_EVENTLOG:
+                for (const auto& id : *ids) {
+                    std::wstring ch = id;
+                    if (ch.rfind(L"channel:", 0) == 0) ch = ch.substr(8);
+                    else continue;
+                    if (secondary) {
+                        eventLogAction(L"clear", {ch}, false, true, jptr, cap);
+                    } else {
+                        ensureDir(dataDir());
+                        std::wstring safe = ch;
+                        for (auto& c : safe)
+                            if (c == L'/' || c == L'\\') c = L'_';
+                        eventLogAction(
+                            L"export",
+                            {ch, dataDir() + L"\\" + safe + L"-" +
+                                     nowStamp() + L".evtx"},
+                            false, true, jptr, cap);
+                    }
+                }
+                break;
+            case CK_LATENCY:
+                if (secondary) {
+                    ensureDir(dataDir());
+                    std::wstring path = dataDir() + L"\\atlaskit-latency-" +
+                                        nowStamp() + L".html";
+                    latencyAction(g.m, L"export", {path}, false, true,
+                                  jptr, cap);
+                    ShellExecuteW(nullptr, L"open", path.c_str(), nullptr,
+                                  nullptr, SW_SHOWNORMAL);
+                } else {
+                    latencyAction(g.m, L"apply", *ids, extra, true, jptr,
+                                  cap);
+                }
+                break;
+            case CK_MAINT:
+                if (extra) maintenanceRunNow(cap);
+                else maintenanceAction(secondary ? L"off" : L"on", L"09:00",
+                                       false, jptr, cap);
+                break;
+            default: break;
+            }
+            j5->close();
+            if (!jp5.empty() && !dropEmptyJournal(jp5))
+                cap.info(L"journal: " + jp5);
+        }, [st]() { centreScan(st); });
+        return;
+    }
 
     // ---- 1.26 centres round 4 ----
     if (kind == CK_WU || kind == CK_POWER || kind == CK_NETWORK ||
@@ -4440,7 +4724,10 @@ static void applyPresetSelection(HWND dlg, const wchar_t* name, bool runNow) {
     auto desc = std::make_shared<std::wstring>();
     runWorker(dlg, [pname, red, sel, desc]() {
         HardwareInfo hw = scanHardware();
-        *sel = selectPreset(g.m, pname.c_str(), hw, red, *desc);
+        LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+        Engine eng(cap); std::wstring why;
+        *sel = selectPreset(g.m, pname.c_str(), hw, red, *desc,
+                            eng.winReAvailable(why));
     }, [dlg, pname, runNow, sel, desc]() {
         g.checkedOn.clear();
         g.checkedOff.clear();
@@ -4604,6 +4891,19 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         // Row 14 (1.26): shortcuts + welcome wizard re-open
         CreateWindowExW(0, L"BUTTON", L"Keyboard shortcuts (F1)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 12, 882, 386, 32, hwnd, (HMENU)TL_SHORTCUTS, nullptr, nullptr);
         CreateWindowExW(0, L"BUTTON", L"Welcome wizard (Simple/log/theme)...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 406, 882, 386, 32, hwnd, (HMENU)TL_WELCOME, nullptr, nullptr);
+        // Row 15 (1.27 centres): purge, deferred, driver store, component, accounts, language
+        CreateWindowExW(0, L"BUTTON", L"Purge disabled...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 12,  920, 124, 32, hwnd, (HMENU)TL_C_PURGE, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Deferred queue...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 142, 920, 124, 32, hwnd, (HMENU)TL_C_DEFERRED, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Driver store...",   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 272, 920, 124, 32, hwnd, (HMENU)TL_C_DRVSTORE, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Component store...",WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 402, 920, 130, 32, hwnd, (HMENU)TL_C_COMPONENT, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Accounts & UAC...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 538, 920, 124, 32, hwnd, (HMENU)TL_C_ACCOUNTS, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Language/kbd...",   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 668, 920, 124, 32, hwnd, (HMENU)TL_C_LANGUAGE, nullptr, nullptr);
+        // Row 16 (1.27): event log, maintenance, WIM, unattended write
+        CreateWindowExW(0, L"BUTTON", L"Event log...",      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 12,  958, 124, 32, hwnd, (HMENU)TL_C_EVENTLOG, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Maintenance...",    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 142, 958, 124, 32, hwnd, (HMENU)TL_C_MAINT, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"install.wim (DISM)...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 272, 958, 180, 32, hwnd, (HMENU)TL_C_WIM, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Write unattended file", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 458, 958, 160, 32, hwnd, (HMENU)TL_UNATTENDED, nullptr, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"Latency / lag...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 624, 958, 168, 32, hwnd, (HMENU)TL_C_LATENCY, nullptr, nullptr);
         SendMessageW(st->chkUpdate, BM_SETCHECK,
                      lower(settingGet(L"updateCheck", L"off")) == L"on" ? BST_CHECKED
                                                                         : BST_UNCHECKED, 0);
@@ -4751,6 +5051,35 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (id == TL_C_HEALTH)   { openCentreDialog(hwnd, CK_HEALTH); return 0; }
         if (id == TL_C_BUNDLES)  { openCentreDialog(hwnd, CK_BUNDLES); return 0; }
         if (id == TL_C_VERBS)    { openCentreDialog(hwnd, CK_VERBS); return 0; }
+        if (id == TL_C_PURGE)    { openCentreDialog(hwnd, CK_PURGE); return 0; }
+        if (id == TL_C_DEFERRED) { openCentreDialog(hwnd, CK_DEFERRED); return 0; }
+        if (id == TL_C_DRVSTORE) { openCentreDialog(hwnd, CK_DRVSTORE); return 0; }
+        if (id == TL_C_COMPONENT){ openCentreDialog(hwnd, CK_COMPONENT); return 0; }
+        if (id == TL_C_ACCOUNTS) { openCentreDialog(hwnd, CK_ACCOUNTS); return 0; }
+        if (id == TL_C_LANGUAGE) { openCentreDialog(hwnd, CK_LANGUAGE); return 0; }
+        if (id == TL_C_EVENTLOG) { openCentreDialog(hwnd, CK_EVENTLOG); return 0; }
+        if (id == TL_C_MAINT)    { openCentreDialog(hwnd, CK_MAINT); return 0; }
+        if (id == TL_C_WIM)      { openCentreDialog(hwnd, CK_WIM); return 0; }
+        if (id == TL_C_LATENCY)  { openCentreDialog(hwnd, CK_LATENCY); return 0; }
+        if (id == TL_UNATTENDED) {
+            std::vector<const Action*> sel = checkedActions();
+            if (sel.empty()) {
+                MessageBoxW(hwnd, L"Nothing ticked in the main window.",
+                            L"AtlasKit", MB_ICONINFORMATION);
+                return 0;
+            }
+            runWorker(hwnd, [sel]() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                ensureDir(dataDir());
+                std::wstring path = dataDir() + L"\\atlaskit-" + nowStamp() +
+                                    L".akunattend";
+                if (writeUnattended(path, sel, g.includeRed, true, L"never",
+                                    cap))
+                    ShellExecuteW(nullptr, L"open", dataDir().c_str(),
+                                  nullptr, nullptr, SW_SHOWNORMAL);
+            });
+            return 0;
+        }
         if (id == TL_SHORTCUTS)  { showShortcutsDialog(hwnd); return 0; }
         if (id == TL_WELCOME)    { openWelcomeWizard(hwnd); return 0; }
         if (id == TL_DIFF_EXPORT) {
@@ -5243,7 +5572,7 @@ static void openToolsDialog(HWND parent) {
     gTl = &st;
     RECT pr{};
     GetWindowRect(parent, &pr);
-    int w = 820, h = 982;
+    int w = 820, h = 1058;
     int x = pr.left + ((pr.right - pr.left) - w) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
     EnableWindow(parent, FALSE);

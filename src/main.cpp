@@ -4,6 +4,7 @@
 #include "runner.h"
 #include <cstdio>
 #include <cwchar>
+#include <map>
 
 namespace ak {
 int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log);
@@ -25,12 +26,18 @@ static void mergeManifest(ak::Manifest& into, const ak::Manifest& from) {
             if (ak::lower(ex.id) == ak::lower(g.id)) { found = true; break; }
         if (!found) into.groups.push_back(g);
     }
+    // Index once: per-action linear scan with lower() allocations made
+    // external-profile startup quadratic (26 profiles x 2,820 actions).
+    std::map<std::wstring, size_t> byId;
+    for (size_t i = 0; i < into.actions.size(); ++i)
+        byId[ak::lower(into.actions[i].id)] = i;
     for (const auto& a : from.actions) {
-        bool replaced = false;
-        for (auto& ex : into.actions) {
-            if (ak::lower(ex.id) == ak::lower(a.id)) { ex = a; replaced = true; break; }
+        auto it = byId.find(ak::lower(a.id));
+        if (it != byId.end()) into.actions[it->second] = a;
+        else {
+            byId[ak::lower(a.id)] = into.actions.size();
+            into.actions.push_back(a);
         }
-        if (!replaced) into.actions.push_back(a);
     }
 }
 

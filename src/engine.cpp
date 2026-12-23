@@ -75,6 +75,44 @@ bool Journal::load(const std::wstring& path, std::vector<JournalEntry>& out) {
     return true;
 }
 
+// CommandLineToArgvW quoting for the few undo paths that shell out to
+// schtasks/reg: journal fields are file-controlled, so a quote in a task
+// name or path must not break out of its argument (no shell is involved,
+// so metacharacters cannot become a second command either).
+static std::wstring quoteArg(const std::wstring& arg) {
+    if (!arg.empty() && arg.find_first_of(L" \t\"") == std::wstring::npos)
+        return arg;
+    std::wstring out = L"\"";
+    size_t slashes = 0;
+    for (wchar_t c : arg) {
+        if (c == L'\\') { ++slashes; continue; }
+        if (c == L'"') out.append(slashes * 2 + 1, L'\\');
+        else out.append(slashes, L'\\');
+        slashes = 0;
+        out += c;
+    }
+    out.append(slashes * 2, L'\\');
+    out += L'"';
+    return out;
+}
+static bool validSvcName(const std::wstring& name) {
+    if (name.empty() || name.size() > 256 || name == L"." || name == L"..")
+        return false;
+    for (wchar_t c : name)
+        if (c < 0x20 || c == L'\\' || c == L'/' || c == L'"' || c == L'\'')
+            return false;
+    return true;
+}
+// <name> from HKLM\SYSTEM\CurrentControlSet\Services\<name> (exact key only)
+static std::wstring serviceKeyName(const std::wstring& regPath) {
+    std::wstring p = lower(regPath);
+    const std::wstring marker = L"\\services\\";
+    size_t at = p.find(marker);
+    if (at == std::wstring::npos) return L"";
+    std::wstring rest = regPath.substr(at + marker.size());
+    return rest.find(L'\\') == std::wstring::npos ? rest : L"";
+}
+
 // Kinds that undo can put back. `run`, `task`, `appx` and `proc` are recorded for the audit
 // trail only, so a journal made of nothing else has nothing to restore.
 static bool restorableKind(const std::wstring& kind) {
@@ -290,6 +328,28 @@ bool Engine::apply(const Action& a, Journal& j, std::wstring& status) {
     bool suspended = isHkcuAction(a) && impersonatingTrustedInstaller();
     if (suspended) suspendTrustedInstaller();
 
+    // Journal-before-mutation: an intent entry (action, target, cheap old
+    // snapshot where one exists) is written and flushed BEFORE the executor
+    // touches anything, and a completion entry after. Several executors
+    // journal their restore data only after mutating (regWrite does), so a
+    // BSOD mid-action previously left no journal trace of what was in
+    // flight; now the intent at least names it. Additive kinds: undo
+    // ignores intent/done, latestPath's restorable check ignores them.
+    {
+        std::wstring snapshot;
+        if (a.kind == K_REG) {
+            bool present = false;
+            std::wstring old = regReadString(a.regPath, a.regValue, present);
+            snapshot = present ? L"was=" + old : L"was=absent";
+        } else if (a.kind == K_SVC) {
+            std::wstring start, state;
+            if (queryService(a.svcName, start, state))
+                snapshot = L"was=start:" + start + L",state:" + state;
+        }
+        j.add({L"intent", a.id, actionTarget(a), snapshot, L""});
+        j.flush();
+    }
+
     bool ok = false;
     switch (a.kind) {
     case K_REG:
@@ -309,6 +369,8 @@ bool Engine::apply(const Action& a, Journal& j, std::wstring& status) {
     case K_HOSTS: ok = execHosts(a, j, status); break;
     default: status = L"unsupported action kind"; break;
     }
+    j.add({L"done", a.id, ok ? L"ok" : L"fail", status, L""});
+    j.flush();
     if (suspended) resumeTrustedInstaller();
     return ok;
 }
@@ -496,7 +558,36 @@ bool Engine::undo(const std::wstring& journalPath, int& restored, int& failed, i
         yieldBetweenActions();
         const JournalEntry& e = *it;
         std::wstring st;
-        if (e.kind == L"reg") {
+        if (e.kind == L"intent" || e.kind == L"done") {
+            continue;  // journal-before-mutation bookkeeping, not a change
+        } else if (e.kind == L"reg") {
+            // Restoring a driver/filter Start value: stage the re-enable
+            // for reboot (registry Start + phase-2 verification) instead
+            // of a plain live registry write that bypasses the deferred
+            // bookkeeping. Nothing is started live either way.
+            std::wstring svc = lower(e.b) == L"start" ? serviceKeyName(e.a) : L"";
+            if (!svc.empty() && isDriverOrFilterService(svc)) {
+                std::wstring startName;
+                if (e.c == L"ABSENT") startName = L"absent";
+                else {
+                    size_t bar = e.c.find(L'|');
+                    std::wstring data = bar == std::wstring::npos ? e.c : e.c.substr(bar + 1);
+                    long v = wcstol(data.c_str(), nullptr, 0);
+                    const wchar_t* names[] = {L"boot", L"system", L"auto", L"manual", L"disabled"};
+                    if (v >= 0 && v <= 4) startName = names[v];
+                }
+                if (!startName.empty() &&
+                    stageServiceReenableForReboot(svc, startName, false, journalPath, st)) {
+                    restored++;
+                    log_.info(L"undo: " + st);
+                    continue;
+                }
+                if (!startName.empty()) {
+                    failed++;
+                    log_.warn(L"undo: staging re-enable of " + svc + L" failed: " + st);
+                    continue;
+                }
+            }
             if (e.c == L"ABSENT") {
                 if (regWrite(e.a, e.b, L"delete", L"", nullptr, st)) restored++;
                 else failed++;
@@ -508,14 +599,38 @@ bool Engine::undo(const std::wstring& journalPath, int& restored, int& failed, i
                 else failed++;
             }
         } else if (e.kind == L"svc") {
-            Action a;
-            a.kind = K_SVC;
-            a.svcName = e.a;
-            a.svcStart = e.b;
-            a.svcState = (e.c == L"running") ? L"running" : L"";
-            Journal scratch;
-            if (execSvc(a, scratch, st)) restored++;
-            else failed++;
+            if (!validSvcName(e.a)) {
+                failed++;
+                log_.warn(L"undo: invalid service name in journal: " + e.a);
+            } else if (isDriverOrFilterService(e.a)) {
+                // Two-phase symmetric undo: a driver/filter that was
+                // disabled is re-enabled by staging Start for reboot and
+                // (if it was running) a post-boot start via the phase-2
+                // task. execSvc would ChangeServiceConfig + StartService
+                // live, i.e. load a filter driver into the running system
+                // from the undo path - the mirror of the 0x7E class.
+                if (e.b == L"?" || e.b.empty()) {
+                    failed++;
+                    log_.warn(L"undo: no recorded start type for driver/filter " +
+                              e.a + L" - not re-enabled");
+                } else if (stageServiceReenableForReboot(
+                               e.a, e.b, e.c == L"running", journalPath, st)) {
+                    restored++;
+                    log_.info(L"undo: " + st);
+                } else {
+                    failed++;
+                    log_.warn(L"undo: staging re-enable of " + e.a + L" failed: " + st);
+                }
+            } else {
+                Action a;
+                a.kind = K_SVC;
+                a.svcName = e.a;
+                a.svcStart = e.b;
+                a.svcState = (e.c == L"running") ? L"running" : L"";
+                Journal scratch;
+                if (execSvc(a, scratch, st)) restored++;
+                else failed++;
+            }
         } else if (e.kind == L"hosts") {
             if (removeHostsEntry(e.b, e.c, st)) restored++;
             else {
@@ -528,7 +643,9 @@ bool Engine::undo(const std::wstring& journalPath, int& restored, int& failed, i
             else failed++;
         } else if (e.kind == L"deferred") {
             // Reboot-staged service Start: put the old value back before the
-            // reboot and it never takes effect.
+            // reboot and it never takes effect. Registry only - restoring
+            // Start does not start the driver/filter live.
+            if (!validSvcName(e.a)) { failed++; continue; }
             std::wstring key = L"HKLM\\SYSTEM\\CurrentControlSet\\Services\\" + e.a;
             if (e.b == L"absent") {
                 HKEY hk = nullptr;
@@ -582,7 +699,7 @@ bool Engine::undo(const std::wstring& journalPath, int& restored, int& failed, i
             else failed++;
         } else if (e.kind == L"taskstate") {
             // b = state to put back (enabled|disabled)
-            std::wstring cmd = L"schtasks.exe /change /tn \"" + e.a + L"\" " +
+            std::wstring cmd = L"schtasks.exe /change /tn " + quoteArg(e.a) + L" " +
                                (e.b == L"enabled" ? L"/enable" : L"/disable");
             std::vector<wchar_t> buf(cmd.begin(), cmd.end());
             buf.push_back(0);
@@ -597,7 +714,7 @@ bool Engine::undo(const std::wstring& journalPath, int& restored, int& failed, i
                 if (code == 0) restored++; else failed++;
             } else failed++;
         } else if (e.kind == L"taskdel") {
-            std::wstring cmd = L"schtasks.exe /delete /f /tn \"" + e.a + L"\"";
+            std::wstring cmd = L"schtasks.exe /delete /f /tn " + quoteArg(e.a);
             std::vector<wchar_t> buf(cmd.begin(), cmd.end());
             buf.push_back(0);
             STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW;
@@ -616,7 +733,7 @@ bool Engine::undo(const std::wstring& journalPath, int& restored, int& failed, i
             else failed++;
         } else if (e.kind == L"regorphan") {
             // a = .reg backup exported before deletion; importing restores the keys.
-            std::wstring cmd = L"reg.exe import \"" + e.a + L"\"";
+            std::wstring cmd = L"reg.exe import " + quoteArg(e.a);
             std::vector<wchar_t> buf(cmd.begin(), cmd.end());
             buf.push_back(0);
             STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW;

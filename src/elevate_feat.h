@@ -75,9 +75,11 @@ void printOptScore(const OptScore& sc, const LogFn& log);
 std::vector<Recommendation> buildRecommendations(const HardwareInfo& hw, const Manifest& m, Engine& e);
 
 // Preset names: "starter", "gaming", "privacy", "debloat"
+// winreOk: pass Engine::winReAvailable() - boot=risky actions only win
+// arbitration when Windows RE is proven, else a safe writer wins instead.
 std::vector<const Action*> selectPreset(const Manifest& m, const std::wstring& presetName,
                                         const HardwareInfo& hw, bool includeRed,
-                                        std::wstring& descOut);
+                                        std::wstring& descOut, bool winreOk);
 
 // Native NtSetSystemInformation(SystemMemoryListInformation, MemoryPurgeStandbyList)
 bool clearStandbyMemory(ULONGLONG& freedMB, std::wstring& status);

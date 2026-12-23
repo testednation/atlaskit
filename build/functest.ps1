@@ -213,6 +213,13 @@ try {
     Check "help lists 1.24.1 flags" ($h1241 -match "--log-file" -and $h1241 -match "--last-run" -and $h1241 -match "--resume-skip-last" -and $h1241 -match "--deferred")
     $defPlan = Run $exe @("--preset", "noscan", "--dry-run")
     Check "noscan dry-run shows reboot-deferred plan" ($defPlan -match "REBOOT-DEFERRED" -and $defPlan -match "NOT done live") $defPlan
+    $lat = Run $exe @("--latency", "suggest")
+    Check "latency suggest ranks fixes honestly" ($lat -match "latency" -and $lat -match "SUGGESTED|ok/info") $lat
+    $latDry = Run $exe @("--latency", "apply", "--dry-run")
+    Check "latency apply dry-run previews actions" ($latDry -match "latency apply") $latDry
+    $latHtml = Join-Path $env:TEMP "atlaskit-functest-latency.html"
+    $latExp = Run $exe @("--latency", "export", $latHtml)
+    Check "latency export writes HTML report" ((Test-Path $latHtml) -and ((Get-Content $latHtml -Raw) -match "latency report")) $latExp
     $defList = Run $exe @("--deferred", "list")
     Check "--deferred list runs" ($defList -match "deferred|Reboot pending") $defList
     $logFile = Join-Path $env:TEMP "atlaskit-functest-run.log"
@@ -250,7 +257,7 @@ try {
     $h125 = Run $exe @("--help")
     Check "help lists 1.25.0 flags" ($h125 -match "--drivers" -and $h125 -match "--crashes" -and $h125 -match "--reg-snapshot" -and $h125 -match "--search" -and $h125 -match "--save-custom" -and $h125 -match "--diff") $h125
     $ver125 = Run $exe @("--version")
-    Check "version is 1.26.0" ($ver125 -match "AtlasKit 1\.26\.0") $ver125
+    Check "version is 1.27.0" ($ver125 -match "AtlasKit 1\.27\.0") $ver125
     $winDry = Run $exe @("--apply", "--dry-run", "--group", "winaero-context")
     Check "winaero-context dry-runs default-off" ($winDry -match "winaero-context") $winDry
     $winDry2 = Run $exe @("--apply", "--dry-run", "--group", "winaero-boot-login")
@@ -348,6 +355,46 @@ try {
     Check "dr.removeservices dry-run shows two-phase deferred" ($drDry -match "REBOOT-DEFERRED|two-phase|deferred") $drDry
     $offAu = Run $exe @("--offline-autoruns", $env:TEMP)
     Check "offline-autoruns refuses non-image" ($offAu -match "not a Windows image|offline-autoruns") $offAu
+
+    # ---------------------------------------------------------------- 1f. 1.27.0 centres round 5
+    Step "1.27.0 gaming + centres round 5"
+    $h127 = Run $exe @("--help")
+    Check "help lists 1.27.0 flags" ($h127 -match "--latency" -and $h127 -match "--wim" -and $h127 -match "--driverstore" -and $h127 -match "--component" -and $h127 -match "--accounts" -and $h127 -match "--language" -and $h127 -match "--eventlog" -and $h127 -match "--unattended" -and $h127 -match "--maintenance") $h127
+    $gameDry = Run $exe @("--apply", "--dry-run", "--group", "gaming-gpu")
+    Check "gaming-gpu dry-runs default-off" ($gameDry -match "gaming-gpu") $gameDry
+    $wimList = Run $exe @("--wim", "list", (Join-Path $env:TEMP "no-such-install.wim"))
+    Check "wim list refuses missing file honestly" ($wimList -match "wim|DISM|not found") $wimList
+    $dsList = Run $exe @("--driverstore")
+    Check "driverstore lists packages" ($dsList -match "driverstore:") $dsList
+    $dsDry = Run $exe @("--driverstore", "delete-old", "oem999.inf", "--dry-run")
+    Check "driverstore delete-old dry-run" ($dsDry -match "dry-run") $dsDry
+    $comp = Run $exe @("--component")
+    Check "component store lists WinSxS" ($comp -match "WinSxS") $comp
+    $compDry = Run $exe @("--component", "resetbase", "--dry-run")
+    Check "component resetbase dry-run" ($compDry -match "dry-run") $compDry
+    $acct = Run $exe @("--accounts")
+    Check "accounts lists users/UAC" ($acct -match "UAC|user") $acct
+    $uacDry = Run $exe @("--accounts", "uac", "3", "--dry-run")
+    Check "accounts uac dry-run" ($uacDry -match "dry-run") $uacDry
+    $lang = Run $exe @("--language")
+    Check "language lists layouts/locale" ($lang -match "keyboard|locale") $lang
+    $remapDry = Run $exe @("--language", "remap", "3A", "01", "--dry-run")
+    Check "language remap dry-run" ($remapDry -match "dry-run") $remapDry
+    $ev = Run $exe @("--eventlog")
+    Check "eventlog lists channels" ($ev -match "channel|eventlog") $ev
+    $evSys = Run $exe @("--eventlog", "System")
+    Check "eventlog System recent errors runs" ($evSys -match "System|level|no errors") $evSys
+    $unFile = Join-Path $env:TEMP "atlaskit-functest.akunattend"
+    $unWrite = Run $exe @("--unattended-write", $unFile, "--group", "gaming-input")
+    Check "unattended-write writes answer file" ((Test-Path $unFile) -and ((Get-Content $unFile -Raw) -match "action=")) $unWrite
+    $unDry = Run $exe @("--unattended", $unFile, "--dry-run")
+    Check "unattended dry-run previews selection" ($unDry -match "unattended:") $unDry
+    $maint = Run $exe @("--maintenance", "status")
+    Check "maintenance status runs" ($maint -match "maintenance") $maint
+    $maintDry = Run $exe @("--maintenance", "on", "09:00", "--dry-run")
+    Check "maintenance on dry-run plans task" ($maintDry -match "dry-run") $maintDry
+    $defList = Run $exe @("--deferred", "list")
+    Check "deferred list shows queue phases" ($defList -match "deferred") $defList
 
     # ---------------------------------------------------------------- 2. release identity
     Step "release identity"

@@ -41,8 +41,9 @@ bool bsodRiskyAction(const Action& a, std::wstring* why = nullptr);
 int orderRiskyLast(std::vector<const Action*>& sel);
 
 // ---- Run-log options (GUI checkbox / CLI flags, one global) ----------------
-// logFile: -1 = auto (setting, default on; always on for red/risky/preset
-// runs), 0 = explicitly off (--no-log / checkbox unticked), 1 = on.
+// logFile: -1 = auto (setting, default on), 0 = explicitly off (--no-log /
+// checkbox unticked), 1 = on. Risky/preset runs force the log ON regardless
+// of 0: --no-log cannot override the BSOD trail for those runs.
 struct RunLogOptions {
     int logFile = -1;
     std::wstring explicitPath;  // --log-file PATH (file, or folder)

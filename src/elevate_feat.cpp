@@ -264,7 +264,7 @@ std::vector<Recommendation> buildRecommendations(const HardwareInfo& hw, const M
 
 std::vector<const Action*> selectPreset(const Manifest& m, const std::wstring& presetName,
                                         const HardwareInfo& hw, bool includeRed,
-                                        std::wstring& descOut) {
+                                        std::wstring& descOut, bool winreOk) {
     std::wstring p = lower(trim(presetName));
     std::set<std::wstring> groups;
 
@@ -305,7 +305,7 @@ std::vector<const Action*> selectPreset(const Manifest& m, const std::wstring& p
     RunGates gates;
     gates.redAllowed = includeRed;
     gates.assumeYes = false;
-    gates.winreOk = true;
+    gates.winreOk = winreOk;
     std::vector<HeldBack> held;
     return arbitrateByTarget(raw, held, gates);
 }

@@ -12,15 +12,71 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.26.0-x64.exe        # 64-bit
-build\AtlasKit-1.26.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.27.0-x64.exe        # 64-bit
+build\AtlasKit-1.27.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.26.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.26.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.27.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.27.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.27.0
+
+Gaming profile + centres round 5 + BSOD-audit mediums. Manifest:
+**26 profiles, 302 groups, 2,820 actions** (was 25/294/2,795):
+`profiles/gaming.conf` 25 new actions / 8 groups (capture, services,
+GPU/TDR, input curves, scheduling, power/core-parking, network,
+notifications), script-diffed against every existing profile target,
+0 duplicates, all `default=off`. Game Bar/DVR, Game Mode, FSO, HAGS,
+MPO, mouse-accel, MMCSS, Nagle, VBS/HVCI and BCD timer items already
+existed elsewhere and were diffed out, not duplicated. No
+CiPolicies/CodeIntegrity option.
+
+- **GUI purge-disabled tick-list** (Microsoft unticked, boot-critical
+  excluded and shown) + **deferred queue manager** (phases, cancel,
+  run phase 2 now with not-loaded verification, log folder).
+- **install.wim servicing** (`--wim list|mount|apply|unmount|export`):
+  DISM where available, profiles applied into the mounted image via
+  the offline engine, commit/discard explicit, dry-run first; honest
+  DISM-missing message under Wine/minimal images.
+- **Driver store** (`--driverstore`): pnputil inventory grouped by
+  original name/version, export all, delete-old ticked packages gated
+  (never `/force`, in-use refused). **Component store**
+  (`--component`): WinSxS size, DISM analyze/cleanup, ResetBase red
+  and gated.
+- **User accounts** (`--accounts`): local users/groups, enable/disable,
+  UAC level 0-4 journalled, autologon status/off (passwords never
+  read or stored). **Language/keyboard** (`--language`): layouts,
+  locale, Scancode Map remap builder (CapsLock->Esc etc., reboot).
+  **Event log viewer** (`--eventlog`): channels, recent
+  errors/warnings, export .evtx, clear gated.
+- **Unattended mode**: `--unattended-write` generates an
+  `.akunattend` answer file from the ticked selection;
+  `--unattended FILE [--dry-run] [--yes]` runs it headless with
+  write-ahead log, journal, restore-point policy, risky-last and
+  exit codes 0/2/3. AtlasKit never reboots for you.
+- **Latency centre** (`--latency scan|suggest|apply|export` + GUI):
+  configuration-state scan (timer resolution, BCD dynamic tick/HPET,
+  power plan/core parking/throttling, HAGS, Game Bar/DVR, FSO, mouse
+  accel, Nagle per adapter, MSI state, SysMain/search, Defender
+  state, startup load, RAM/pagefile) with ranked suggestions
+  (expected gain, risk, exact change), one-click apply of ticked
+  suggestions via journalled manifest actions (driver/MSI two-phase,
+  BCD next-boot labelled), HTML/txt export. Honest: no fake DPC
+  numbers - real DPC/ISR measurement needs xperf/WPR or LatencyMon.
+- **Weekly maintenance scheduler** (`--maintenance on|off|status|
+  run-now`, opt-in): cleanup scan + deferred verify + update check,
+  logged; scans only, deletes/installs nothing.
+- **Audit mediums**: deferred directory staging recursive,
+  pathBootCritical guard in staging, cleanup-task recreation +
+  script escaping, verify-after-reboot accuracy, undo re-enable
+  staged two-phase (no live filter restart), journal intent before
+  mutation, centre log step before mutation, `--no-log` cannot
+  override risky-run logging, boot=safe mislabels fixed (mpsdrv,
+  BCD testsigning/nointegritychecks/disableelamdrivers/hypervisor
+  security-lowering direction now boot=risky), preset WinRE audit.
 
 ### 1.26.0
 
@@ -1145,15 +1201,15 @@ itself; pre-existing journals are snapshotted and left alone. Trace:
 - No code signing, so SmartScreen may warn on first run.
 
 <!-- latest-release:start -->
-## Latest release: AtlasKit 1.26.0 — WinUtil + IO parity, centres round 4, two-phase removal, purge-disabled
+## Latest release: AtlasKit 1.25.0
 
-Released 2026-12-22. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.26.0)
+Released 2026-12-21. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.25.0)
 
 Downloads:
-- [AtlasKit-1.26.0-setup.exe](https://gitlab.com/-/project/90108178/uploads/f0a19efc3ccda8ac61d50a409b859a2d/AtlasKit-1.26.0-setup.exe)
-- [AtlasKit-1.26.0.zip](https://gitlab.com/-/project/90108178/uploads/54b3450a0966ebdc7669fd21aa13a313/AtlasKit-1.26.0.zip)
-- [AtlasKit-1.26.0-x64.exe](https://gitlab.com/-/project/90108178/uploads/088831086a10205ed9358e7683aec2d8/AtlasKit-1.26.0-x64.exe)
-- [AtlasKit-1.26.0-x86.exe](https://gitlab.com/-/project/90108178/uploads/132b47c90f0e576bd43805e6c43c0884/AtlasKit-1.26.0-x86.exe)
-- [screenshot-1.26.0.png](https://gitlab.com/-/project/90108178/uploads/b149f2735511b2359d7da8315dff0cea/screenshot-1.26.0.png)
+- [screenshot-1.25.0.png](https://gitlab.com/-/project/90108178/uploads/747ed0466bd23249806655cc677e489d/screenshot-1.25.0.png)
+- [AtlasKit-1.25.0-x86.exe](https://gitlab.com/-/project/90108178/uploads/7f8fa3fe42d7aacb41c2dfdfaf2a93b6/AtlasKit-1.25.0-x86.exe)
+- [AtlasKit-1.25.0-x64.exe](https://gitlab.com/-/project/90108178/uploads/bbaf9bd20f903e1dee7e9626b56c1031/AtlasKit-1.25.0-x64.exe)
+- [AtlasKit-1.25.0.zip](https://gitlab.com/-/project/90108178/uploads/8fcb8abecb9236393a6d3b8b45b17663/AtlasKit-1.25.0.zip)
+- [AtlasKit-1.25.0-setup.exe](https://gitlab.com/-/project/90108178/uploads/e09df636ee600621e3186ee07b0ff835/AtlasKit-1.25.0-setup.exe)
 
 <!-- latest-release:end -->

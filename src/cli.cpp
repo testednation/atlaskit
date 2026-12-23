@@ -14,6 +14,7 @@
 #include "centres2.h"
 #include "centres3.h"
 #include "centres4.h"
+#include "centres5.h"
 #include "i18n.h"
 
 namespace {
@@ -881,6 +882,8 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--include-dumps", L"--autoruns-live", L"--wu", L"--power", L"--network",
             L"--health", L"--bundles", L"--verb", L"--offline-autoruns",
             L"--purge-disabled", L"--drivers-only", L"--services-only", L"--include-microsoft",
+            L"--wim", L"--driverstore", L"--component", L"--accounts", L"--language",
+            L"--eventlog", L"--unattended", L"--unattended-write", L"--maintenance", L"--latency",
             L"--recursive",
             L"-h", L"-v", L"-y",
         };
@@ -919,6 +922,9 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--wu", L"--power", L"--network", L"--health", L"--bundles",
             L"--verb", L"--offline-autoruns", L"--offline-autorun-disable",
             L"--offline-autorun-enable", L"--health-report",
+            L"--wim", L"--driverstore", L"--component", L"--accounts", L"--language",
+            L"--eventlog", L"--unattended", L"--unattended-write", L"--reboot-policy",
+            L"--maintenance", L"--latency",
         };
         for (int i = 1; i < argc; ++i) {
             std::wstring t = argv[i];
@@ -1223,6 +1229,17 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"  --offline-autoruns DIR       autoruns report on a mounted Windows image");
         log.info(L"  --offline-autorun-disable ID with --offline-autoruns DIR [--dry-run]");
         log.info(L"  --offline-autorun-enable ID  re-enable an offline autorun entry [--dry-run]");
+        log.info(L"  --wim list WIM | mount WIM INDEX DIR | apply DIR [ids...] | unmount DIR commit|discard | export WIM INDEX OUT");
+        log.info(L"                               install.wim servicing via DISM + offline engine [--dry-run] [--yes]");
+        log.info(L"  --driverstore [list|export DIR|delete-old oemXX.inf ...]  driver store [--dry-run] [--yes]");
+        log.info(L"  --component [analyze|cleanup|resetbase]  component store / WinSxS [--dry-run] [--yes]");
+        log.info(L"  --accounts [list|enable NAME|disable NAME|uac 0-4|autologon-off] [--dry-run] [--yes]");
+        log.info(L"  --language [list|add-layout KLID|remove-layout KLID|locale NAME|remap FROM TO|remap-clear]");
+        log.info(L"  --eventlog [list|CHANNEL|export CHANNEL FILE|clear CHANNEL] [--dry-run] [--yes]");
+        log.info(L"  --unattended FILE.akunattend [--dry-run] [--yes]   headless answer-file run (exit 0/2/3)");
+        log.info(L"  --unattended-write FILE [--group G] [--reboot-policy never|if-needed|always]");
+        log.info(L"  --maintenance [on [HH:MM]|off|status|run-now]  weekly maintenance task (opt-in, scans only)");
+        log.info(L"  --latency [scan|suggest|apply [id...]|export FILE]  latency/lag suggestions [--dry-run] [--yes]");
         log.info(L"  --i18n-test                  UI string table evidence (EN/RU/HE, CLI stays EN)");
         return 0;
     }
@@ -1347,6 +1364,8 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--power-tune", L"--power-restore", L"--net-dns", L"--net-tcp",
             L"--autoruns-enable", L"--drivers-disable", L"--drivers-enable",
             L"--reg-snapshot", L"--save-custom", L"--import-custom",
+            L"--wim", L"--driverstore", L"--component", L"--accounts",
+            L"--language", L"--eventlog", L"--maintenance", L"--latency",
         };
         std::wstring mutating;
         for (const wchar_t* f : kMutating)
@@ -1442,7 +1461,7 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             RunGates gates;
             gates.redAllowed = true;
             gates.assumeYes = assumeYes;
-            gates.winreOk = true;
+            { std::wstring why; gates.winreOk = e.winReAvailable(why); }
             std::vector<HeldBack> held;
             auto sel = arbitrateByTarget(raw, held, gates);
             for (const auto& h : held) log.warn(conflictLine(h));
@@ -1468,7 +1487,9 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         }
         HardwareInfo hw = scanHardware();
         std::wstring desc;
-        auto sel = selectPreset(m, pname, hw, expert, desc);
+        std::wstring winreWhy;
+        auto sel = selectPreset(m, pname, hw, expert, desc,
+                                e.winReAvailable(winreWhy));
         if (desc.empty()) {
             log.err(L"unknown preset: " + pname + L" (use starter | gaming | privacy | debloat | noscan | motw)");
             return 2;
@@ -2589,6 +2610,137 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             int rc = setOfflineAutorun(dir, id, en, dry, dry ? nullptr : &j, log);
             if (!dry) { j.close(); dropEmptyJournal(jpath); }
             return rc;
+        }
+    }
+
+
+    // ---- 1.27.0 centres round 5 ----
+    {
+        auto printRows5 = [&](const std::vector<CentreRow>& rows) {
+            for (const auto& r : rows)
+                log.info(format(L"  [%s] [%-16s] %-34s %-30s %s",
+                                r.checked ? L"x" : L" ", r.c1.c_str(),
+                                r.c2.c_str(), r.c3.c_str(), r.c4.c_str()));
+        };
+        auto positional5 = [&](const wchar_t* flag) {
+            std::vector<std::wstring> out;
+            for (int i = 1; i < argc; ++i) {
+                if (_wcsicmp(argv[i], flag) != 0) continue;
+                for (int k = i + 1; k < argc; ++k) {
+                    std::wstring t = argv[k];
+                    if (t == L"--dry-run" || t == L"--yes" || t == L"-y" ||
+                        t == L"--verbose" || t == L"--log" || t == L"--no-log" ||
+                        t == L"--include-red" || t == L"--expert")
+                        continue;
+                    if (t.size() > 2 && t[0] == L'-' && t[1] == L'-') break;
+                    out.push_back(t);
+                }
+                break;
+            }
+            return out;
+        };
+        auto journal5 = [&](Journal& j, std::wstring& jpath) {
+            std::wstring jdir = dataDir() + L"\\journal";
+            ensureDir(jdir);
+            jpath = newJournalPath(jdir);
+            return j.open(jpath);
+        };
+        struct C5 { const wchar_t* flag; int which; };
+        const C5 c5flags[] = {
+            {L"--wim", 0}, {L"--driverstore", 1}, {L"--component", 2},
+            {L"--accounts", 3}, {L"--language", 4}, {L"--eventlog", 5},
+            {L"--maintenance", 6}, {L"--latency", 7},
+        };
+        for (auto cf : c5flags) {
+            if (!hasFlag(argc, argv, cf.flag)) continue;
+            auto args = positional5(cf.flag);
+            std::wstring mode = args.empty() ? L"" : lower(args[0]);
+            std::vector<std::wstring> rest(
+                args.begin() + (args.empty() ? 0 : 1), args.end());
+            bool listOnly = mode.empty() || mode == L"list" ||
+                            mode == L"status" ||
+                            (cf.which == 5 && mode != L"export" &&
+                             mode != L"clear") ||
+                            (cf.which == 7 && mode != L"apply" &&
+                             mode != L"export");
+            if (listOnly) {
+                switch (cf.which) {
+                case 0: {
+                    std::wstring wim = mode == L"list" && !rest.empty()
+                                           ? rest[0]
+                                           : (args.empty() ? L"" : args[0]);
+                    printRows5(scanWimCentre(wim, log));
+                    break;
+                }
+                case 1: printRows5(scanDriverStore(log)); break;
+                case 2: printRows5(scanComponentStore(log)); break;
+                case 3: printRows5(scanAccounts(log)); break;
+                case 4: printRows5(scanLanguage(log)); break;
+                case 5:
+                    printRows5(scanEventLog(mode == L"list" ? L"" : args[0],
+                                            log));
+                    break;
+                case 6: printRows5(scanMaintenance(log)); break;
+                case 7: printRows5(scanLatency(m, log)); break;
+                }
+                return 0;
+            }
+            Journal j; std::wstring jpath;
+            if (!dry && !journal5(j, jpath)) {
+                log.err(L"cannot create journal");
+                return 2;
+            }
+            Journal* jp = dry ? nullptr : &j;
+            int rc = 2;
+            switch (cf.which) {
+            case 0: rc = wimCentreAction(m, mode, rest, dry, assumeYes, jp, log); break;
+            case 1: rc = driverStoreAction(mode, rest, dry, assumeYes, jp, log); break;
+            case 2: rc = componentStoreAction(mode, dry, assumeYes, jp, log); break;
+            case 3:
+                rc = accountsAction(mode, rest.empty() ? L"" : rest[0], dry,
+                                    assumeYes, jp, log);
+                break;
+            case 4: rc = languageAction(mode, rest, dry, jp, log); break;
+            case 5: rc = eventLogAction(mode, rest, dry, assumeYes, jp, log); break;
+            case 6:
+                rc = maintenanceAction(mode, rest.empty() ? L"" : rest[0],
+                                       dry, jp, log);
+                break;
+            case 7:
+                rc = latencyAction(m, mode, rest, dry, assumeYes, jp, log);
+                break;
+            }
+            if (!dry) { j.close(); dropEmptyJournal(jpath); }
+            return rc;
+        }
+        if (hasFlag(argc, argv, L"--unattended-write")) {
+            std::wstring out = trim(flagValue(argc, argv, L"--unattended-write"));
+            if (out.empty()) {
+                log.err(L"--unattended-write requires a file path");
+                return 2;
+            }
+            auto sel = selectActions(m, groups,
+                                     applyAll || wantAll || !groups.empty());
+            if (sel.empty()) {
+                log.err(L"unattended-write: nothing selected (use --group G "
+                        L"or --all)");
+                return 2;
+            }
+            std::wstring reboot = lower(trim(
+                flagValue(argc, argv, L"--reboot-policy")));
+            if (reboot.empty()) reboot = L"never";
+            return writeUnattended(out, sel, expert,
+                                   !hasFlag(argc, argv, L"--no-restore-point"),
+                                   reboot, log)
+                       ? 0 : 3;
+        }
+        if (hasFlag(argc, argv, L"--unattended")) {
+            std::wstring path = trim(flagValue(argc, argv, L"--unattended"));
+            if (path.empty() || path[0] == L'-') {
+                log.err(L"--unattended requires an .akunattend file");
+                return 2;
+            }
+            return runUnattended(m, path, dry, assumeYes, log);
         }
     }
 

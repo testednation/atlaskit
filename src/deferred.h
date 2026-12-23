@@ -55,4 +55,16 @@ namespace ak {
 int runPurgeDisabled(bool dryRun, bool yes, bool driversOnly, bool servicesOnly,
                      bool includeMicrosoft, const LogFn& log);
 bool isBootCriticalService(const std::wstring& name);
+// True when the named service is a kernel/FS driver (Type 1/2) or a known
+// filter/security service: undo must not live re-enable/start these.
+bool isDriverOrFilterService(const std::wstring& name);
+// Two-phase symmetric undo: stage Start=<startName> (boot|system|auto|
+// manual|disabled|absent) in the registry now WITHOUT starting anything
+// live; when startAfterReboot, the phase-2 task starts it post-boot after
+// verifying the restored Start value. Cancel via --deferred cancel.
+bool stageServiceReenableForReboot(const std::wstring& name,
+                                   const std::wstring& startName,
+                                   bool startAfterReboot,
+                                   const std::wstring& journalPath,
+                                   std::wstring& status);
 } // namespace ak

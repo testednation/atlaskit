@@ -116,11 +116,14 @@ bool bsodRiskyAction(const Action& a, std::wstring* why) {
     if (iStartsWith(a.id, L"bcd.") || iStartsWith(a.id, L"bitlocker."))
         return hit(L"boot store / BitLocker");
     // Driver/filter service start-type or live stop: the 0x7E class.
+    // Keep in step with deferred.cpp kFilterSvc: mpsdrv was missing here, so a
+    // wfp run was neither ordered risky-last nor forced to keep a crash log.
     static const wchar_t* kFilterSvc[] = {
         L"wdfilter", L"wdboot", L"wdnisdrv", L"wdnis", L"windefend", L"sense",
-        L"securityhealthservice", L"bfe", L"mpssvc", L"eventlog", L"wfp",
-        L"ucpd", L"cldflt", L"bindflt", L"wcifs", L"wof", L"fileinfo",
-        L"storqosflt", L"bindflt", L"luafv", L"npsvctrig", L"trkwks",
+        L"mssecflt", L"mssecwfp", L"securityhealthservice", L"bfe", L"mpssvc",
+        L"mpsdrv", L"eventlog", L"wfp", L"ucpd", L"cldflt", L"bindflt",
+        L"wcifs", L"wof", L"fileinfo", L"storqosflt", L"luafv", L"npsvctrig",
+        L"trkwks", L"tdx", L"netbt", L"lltdio", L"rspndr", L"gpuenergydrv",
         L"rdyboost", L"usbstor", L"storahci", L"stornvme",
     };
     if (a.kind == K_SVC) {
@@ -207,9 +210,13 @@ RunLogOptions runLogOptions() { return g_opts; }
 std::wstring runLogDir() { return dataDir() + L"\\journal"; }
 
 bool runLogWanted(bool riskyRun) {
+    // Risky/preset runs FORCE the write-ahead log: --no-log / an unticked
+    // checkbox must not be able to remove the BSOD trail from exactly the
+    // runs that can blue-screen (audit-medium). The override is announced in
+    // the log header and on screen by VerboseRun::beginEx.
+    if (riskyRun || g_opts.presetRun) return true;
     if (g_opts.logFile == 0) return false;
     if (g_opts.logFile == 1 || !g_opts.explicitPath.empty()) return true;
-    if (riskyRun || g_opts.presetRun) return true;   // auto: always for risky
     // Auto otherwise follows the saved preference, default ON (the user asked
     // for the trail after a BSOD; unticking the checkbox saves logFile=off).
     return lower(settingGet(L"logFile", L"on")) != L"off";
@@ -377,6 +384,9 @@ void VerboseRun::beginEx(bool verbose, int total, const LogFn& log,
                  impersonatingTrustedInstaller() ? L"yes" : L"no"));
         fileLine(L"journal=" + (journalPath_.empty() ? L"(none yet)" : journalPath_));
         fileLine(L"log=" + teePath_);
+        if (g_opts.logFile == 0 && (riskyRun || g_opts.presetRun))
+            fileLine(L"NOTE log forced ON for this risky/preset run: --no-log / "
+                     L"unticked log checkbox does not override the BSOD trail");
         if (!headerExtra.empty()) fileLine(headerExtra);
         if (!selection.empty()) {
             std::wstring ids;
@@ -392,6 +402,10 @@ void VerboseRun::beginEx(bool verbose, int total, const LogFn& log,
                  L"full dump %SystemRoot%\\MEMORY.DMP");
     }
     g_active = this;
+    if (g_opts.logFile == 0 && (riskyRun || g_opts.presetRun) &&
+        tee_ != INVALID_HANDLE_VALUE)
+        log_.warn(L"log file forced ON for this risky/preset run (--no-log does "
+                  L"not override the BSOD trail): " + teePath_);
     if (verbose_ || tee_ != INVALID_HANDLE_VALUE)
         log_.info(format(L"%s run started: %d action(s)%s", what.c_str(), total_,
                   teePath_.empty() ? L" (log file OFF)"
