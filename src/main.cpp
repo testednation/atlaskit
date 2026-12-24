@@ -1,5 +1,6 @@
 // AtlasKit entry point. One binary: no args -> GUI, any args -> CLI.
 #include "atlas.h"
+#include "deferred.h"
 #include "engine.h"
 #include "runner.h"
 #include <cstdio>
@@ -85,6 +86,7 @@ int wmain(int argc, wchar_t** argv) {
         log.err(L"no actions loaded; refusing to run");
         return 2;
     }
+    ak::setDeferredManifest(&m);
 
     if (argc > 1) return ak::runCli(argc, argv, m, log);
 

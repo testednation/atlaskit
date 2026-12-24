@@ -1240,14 +1240,19 @@ int runUnattended(const Manifest& m, const std::wstring& path, bool dryRun,
         }
     }
     int applied = 0, failed = 0;
+    bool stage2CheckpointDone = false;
     bool checkpointDone = false;
     for (size_t i = 0; i < sel.size(); ++i) {
         if (cancelRequested()) break;
         const Action* a = sel[i];
-        if (risky > 0 && !checkpointDone &&
-            i >= sel.size() - (size_t)risky) {
-            run.checkpoint(L"BSOD-risky batch starts (driver/filter/boot "
-                           L"class, deferred two-phase where applicable)");
+        if (!stage2CheckpointDone && (deferClass(*a) != DEFER_LIVE || bsodRiskyAction(*a))) {
+            run.checkpoint(format(L"Stage 1 complete (%d non-BSOD live action(s) applied) - "
+                                  L"staging post-reboot Stage 2 batch", applied));
+            stage2CheckpointDone = true;
+        }
+        if (risky > 0 && !checkpointDone && bsodRiskyAction(*a)) {
+            run.checkpoint(L"post-reboot/driver-adjacent Stage 2 batch starts "
+                           L"(staged two-phase where applicable)");
             checkpointDone = true;
         }
         run.actionStart(*a, (int)i);

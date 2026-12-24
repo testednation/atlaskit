@@ -445,6 +445,7 @@ int runApply(const std::vector<const Action*>& selIn, bool dry, bool expert, boo
     int step = 0;
     int lastBand = -1;
     bool cancelled = false;
+    bool stage2CheckpointDone = false;
     bool riskyCheckpointDone = false;
     ULONGLONG runStart = GetTickCount64();
     DWORD cmode = 0;
@@ -517,12 +518,20 @@ int runApply(const std::vector<const Action*>& selIn, bool dry, bool expert, boo
                 continue;
             }
         }
+        if (!stage2CheckpointDone && (deferClass(*a) != DEFER_LIVE || bsodRiskyAction(*a))) {
+            stage2CheckpointDone = true;
+            j.flush();
+            vrun.checkpoint(format(
+                L"Stage 1 complete (%d non-BSOD live action(s) applied) - "
+                L"staging post-reboot Stage 2 batch (reboot finishes deferred removals/actions)",
+                okCount));
+        }
         if (!riskyCheckpointDone && bsodRiskyAction(*a)) {
             riskyCheckpointDone = true;
             j.flush();
             vrun.checkpoint(format(
-                L"entering BSOD-risk batch (%d driver/filter/boot action(s), "
-                L"0x7E class) - journal flushed, log flushed, restore point %s",
+                L"entering post-reboot/driver-adjacent Stage 2 batch (%d action(s)) "
+                L"- journal flushed, log flushed, restore point %s",
                 riskyCount, rpOk ? L"created" : L"NOT created"));
         }
         // Read the link state before the action runs: afterwards the path is gone.

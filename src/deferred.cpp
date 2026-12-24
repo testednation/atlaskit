@@ -156,7 +156,7 @@ void flushStateFile(FILE* f) {
     _commit(_fileno(f));  // FlushFileBuffers equivalent: survive BSOD/power loss
 }
 void writeEntryLine(FILE* f, const DeferredEntry& e) {
-    fwprintf(f, L"%s\t%s\t%s\t%s\t%s\t%s\t%lld\n", oneLine(e.stamp).c_str(),
+    fwprintf(f, L"%ls\t%ls\t%ls\t%ls\t%ls\t%ls\t%lld\n", oneLine(e.stamp).c_str(),
              oneLine(e.actionId).c_str(), oneLine(e.kind).c_str(),
              oneLine(e.target).c_str(), oneLine(e.detail).c_str(),
              oneLine(e.journalPath).c_str(), e.bootEpoch);
@@ -209,6 +209,7 @@ void writeState(const std::vector<DeferredEntry>& entries) {
 std::wstring cleanupScriptPath() { return dataDir() + L"\\deferred-cleanup.cmd"; }
 void appendDeferredReport(const std::wstring& line);
 const wchar_t* kCleanupTask = L"AtlasKit-DeferredCleanup";
+static const Manifest* g_deferredManifest = nullptr;
 
 // Phase-2 task: post-boot, delayed, SYSTEM. Runs AtlasKit itself
 // (--deferred run-now) so not-loaded verification + quarantine + logging
@@ -260,7 +261,8 @@ bool ensurePhase2Task(std::wstring& status) {
 void ensurePhase2TaskIfNeeded(const std::vector<DeferredEntry>& entries) {
     bool need = false;
     for (const auto& e : entries)
-        if (e.kind.rfind(L"remove-", 0) == 0 || e.kind == L"start-service") need = true;
+        if (e.kind.rfind(L"remove-", 0) == 0 || e.kind == L"start-service" ||
+            e.kind == L"stage2-action") need = true;
     if (!need || cleanupTaskExists()) return;
     std::wstring st;
     if (ensurePhase2Task(st))
@@ -297,11 +299,12 @@ std::wstring driverImagePath(const std::wstring& svcName) {
 }
 
 
-// ---- 1.26.0 audit fixes: classify by TARGET, boot-critical denylist ----
+// ---- 1.26.0/1.28.0 audit fixes: classify by TARGET, boot-critical denylist ----
 const wchar_t* kBootCritical[] = {
     L"disk", L"partmgr", L"volmgr", L"volmgrx", L"volsnap", L"storport",
     L"storahci", L"stornvme", L"pci", L"acpi", L"clfs", L"ksecdd", L"cng",
-    L"wdboot", L"elam", L"mountmgr", L"fvevol",
+    L"wdboot", L"wdfilter", L"wdnisdrv", L"mssecflt", L"mssecwfp",
+    L"elam", L"mountmgr", L"fvevol",
     L"wof", L"wcifs", L"bindflt", L"cldflt", L"luafv", L"storqosflt",
     L"ntfs", L"fastfat", L"exfat", L"refs", L"mup", L"dfsc", L"csc",
     L"tdx", L"tcpip", L"netio", L"fwpkclnt", L"wfplwfs", L"vmbus",
@@ -428,7 +431,16 @@ bool deleteTreePath(const std::wstring& path) {
     }
     if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
         SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
-        return DeleteFileW(path.c_str()) != FALSE;
+        if (DeleteFileW(path.c_str()) != FALSE) return true;
+        if (GetLastError() == ERROR_ACCESS_DENIED) {
+            std::wstring aclSt;
+            if (grantAdminFileAccess(path, aclSt)) {
+                SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+                return DeleteFileW(path.c_str()) != FALSE ||
+                       GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+            }
+        }
+        return false;
     }
     bool ok = true;
     WIN32_FIND_DATAW fd{};
@@ -445,7 +457,15 @@ bool deleteTreePath(const std::wstring& path) {
         ok = false;  // could not enumerate: do not claim the tree is gone
     }
     SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
-    return RemoveDirectoryW(path.c_str()) != FALSE && ok;
+    if (RemoveDirectoryW(path.c_str()) != FALSE) return ok;
+    if (GetLastError() == ERROR_ACCESS_DENIED) {
+        std::wstring aclSt;
+        if (grantAdminFileAccess(path, aclSt)) {
+            SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+            return RemoveDirectoryW(path.c_str()) != FALSE && ok;
+        }
+    }
+    return false;
 }
 // Collect a directory tree deepest-first (children before parents, root
 // last) for staging: phase 2 then deletes exactly what was queued, in an
@@ -524,19 +544,26 @@ bool stagedBeforeThisBoot(const DeferredEntry& e) {
 }
 bool deleteServiceKeyTree(const std::wstring& name) {
     std::wstring sub = L"SYSTEM\\CurrentControlSet\\Services\\" + name;
-    return RegDeleteTreeW(HKEY_LOCAL_MACHINE, sub.c_str()) == ERROR_SUCCESS ||
-           !serviceKeyExists(name);
+    LONG r = RegDeleteTreeW(HKEY_LOCAL_MACHINE, sub.c_str());
+    if (r == ERROR_ACCESS_DENIED) {
+        std::wstring aclSt;
+        if (grantAdminRegAccessTree(L"HKLM", sub, aclSt))
+            r = RegDeleteTreeW(HKEY_LOCAL_MACHINE, sub.c_str());
+    }
+    return r == ERROR_SUCCESS || !serviceKeyExists(name);
 }
 void appendDeferredReport(const std::wstring& line) {
     ensureDir(dataDir());
     FILE* f = _wfopen((dataDir() + L"\\deferred-report.txt").c_str(), L"a, ccs=UTF-8");
     if (!f) return;
-    fwprintf(f, L"%s %s\n", nowStamp().c_str(), oneLine(line).c_str());
+    fwprintf(f, L"%ls %ls\n", nowStamp().c_str(), oneLine(line).c_str());
     flushStateFile(f);
     fclose(f);
 }
 
 } // namespace
+
+void setDeferredManifest(const Manifest* m) { g_deferredManifest = m; }
 
 bool isBootCriticalService(const std::wstring& name) { return bootCriticalName(name); }
 bool isDriverOrFilterService(const std::wstring& name) {
@@ -606,10 +633,12 @@ DeferClass deferClass(const Action& a, std::wstring* effect) {
         std::wstring svc;
         bool exactKey = exactServiceKeyPath(a.regPath, svc);
         if (!exactKey) svc = serviceFromPath(a.regPath);
-        // Classify by TARGET: any exact service-key deletion is two-phase
-        // removal regardless of group name (dr.removeservices.* audit fix);
-        // Start writes defer for driver/filter targets (Type 1/2 or list).
-        if (a.kind == K_REGKEY && exactKey) {
+        bool isKeyDel = (a.kind == K_REGKEY) &&
+            (lower(a.regType) == L"delete" || lower(a.regData) == L"delete");
+        // Classify by TARGET: only an exact service-key DELETION (never a key
+        // create or subkey like EventLog\Application\Edge) is two-phase
+        // removal; Start writes defer for driver/filter targets (Type 1/2 or list).
+        if (a.kind == K_REGKEY && exactKey && isKeyDel) {
             set(format(L"two-phase removal of %s: phase 1 now sets Start=Disabled only "
                        L"(disabled now, removed after next boot once confirmed not loaded); "
                        L"phase 2 post-boot verifies not loaded, then deletes key + file "
@@ -638,7 +667,7 @@ DeferClass deferClass(const Action& a, std::wstring* effect) {
             return DEFER_REBOOT;
         }
         if (ci(a.regPath, L"wmi\\autologger") || ci(a.regPath, L"winevt\\channels") ||
-            ci(a.regPath, L"eventlog")) {
+            (ci(a.regPath, L"eventlog") && !(a.kind == K_REGKEY && !isKeyDel))) {
             set(L"ETW/EventLog change staged; fully effective after reboot");
             return DEFER_REBOOT;
         }
@@ -735,13 +764,21 @@ bool stageStartCore(const std::wstring& svc, int want, bool allowBootCritical,
     }
     DWORD old = 0;
     bool had = readDword(svcKey(svc), L"Start", old);
-    if (j) j->add({L"deferred", svc, had ? std::to_wstring(old) : L"absent",
-                   want < 0 ? L"absent" : std::to_wstring(want), actionId});
-    if (j) j->flush();
+    if (!allowBootCritical && want == 4 && had && (old == 0 || old == 1)) {
+        status = format(L"REFUSED: %s is %s-start (BSOD guard) - not staged, not touched",
+                        svc.c_str(), startNameOf(old));
+        runLogNote(L"DEFERRED-REBOOT REFUSED boot/system-start " + svc);
+        return false;
+    }
     std::wstring st;
     bool wrote = want < 0
         ? regWrite(svcKey(svc), L"Start", L"delete", L"", nullptr, st)
         : regWrite(svcKey(svc), L"Start", L"dword", std::to_wstring(want), nullptr, st);
+    if (wrote && j) {
+        j->add({L"deferred", svc, had ? std::to_wstring(old) : L"absent",
+                want < 0 ? L"absent" : std::to_wstring(want), actionId});
+        j->flush();
+    }
     e.kind = L"svc-start";
     e.target = svc;
     e.detail = format(L"Start %s -> %s at next boot (was %s) want=%s prev=%s",
@@ -824,6 +861,14 @@ bool stageDeferred(const Action& a, Journal& j, const std::wstring& journalPath,
     auto stageStart = [&](const std::wstring& svc, DWORD want) -> bool {
         return stageStartCore(svc, (int)want, false, &j, a.id, e, status);
     };
+    auto blockedByLiveFilter = [](const std::wstring& st) -> bool {
+        return st.find(L"0x000000B7") != std::wstring::npos ||
+               ci(st, L"key still present after deletion");
+    };
+
+    std::wstring exactSvc;
+    bool isKeyDel = (a.kind == K_REGKEY) &&
+        (lower(a.regType) == L"delete" || lower(a.regData) == L"delete");
 
     if (a.kind == K_SVC) {
         bool parsed = false;
@@ -831,44 +876,85 @@ bool stageDeferred(const Action& a, Journal& j, const std::wstring& journalPath,
         if (!parsed) {
             status = L"bad start type: " + a.svcStart;
             ok = false;
+        } else if (want == 4 && !bootCriticalName(a.svcName) && !serviceKeyExists(a.svcName)) {
+            status = L"absent (n/a) - service " + a.svcName + L" does not exist (no phantom key created)";
+            ok = true;
+            stateWritten = true;
         } else {
             ok = stageStart(a.svcName, want);
+            if (!ok && blockedByLiveFilter(status) && !bootCriticalName(a.svcName)) {
+                std::wstring st2;
+                if (stageActionForReboot(a, j, journalPath, L"live filter blocked Start write (0xB7)", st2)) {
+                    status = st2;
+                    return true;
+                }
+            }
             if (ok)
                 status = format(L"DEFERRED-REBOOT: %s start=%s staged; running driver "
                                 L"left alone until reboot", a.svcName.c_str(),
                                 startNameOf(want));
         }
-    } else if (a.kind == K_REGKEY && !serviceFromPath(a.regPath).empty()) {
+    } else if (a.kind == K_REGKEY && isKeyDel && exactServiceKeyPath(a.regPath, exactSvc)) {
         // Two-phase removal: phase 1 = Start=Disabled only. No pending-delete,
         // no boot-time key deletion. Phase 2 post-boot verifies not loaded.
-        std::wstring svc = serviceFromPath(a.regPath);
-        std::wstring svcDetail;
-        ok = stageStart(svc, 4);
-        svcDetail = e.detail;
-        if (ok) {
-            std::wstring st;
-            if (!ensurePhase2Task(st)) {
-                status = L"disabled staged but phase-2 task failed: " + st +
-                         L" (run --deferred run-now after reboot)";
-                ok = false;
-                // Keep the svc-start entry so verify/cancel still see it.
-                appendState(e);
-                stateWritten = true;
-            } else {
-                e.kind = L"remove-service";
-                e.target = svc;
-                // Carry want=/prev= so cancel can restore Start without the journal.
-                e.detail = L"phase1 done: Start=Disabled; phase2 post-boot verifies "
-                           L"not loaded, then deletes key + file (quarantine kept) " +
-                           svcDetail.substr(svcDetail.find(L"want="));
-                j.add({L"deferred-key", a.regPath, L"", L"", a.id});
-                j.flush();
+        if (bootCriticalName(exactSvc)) {
+            status = L"REFUSED: " + exactSvc + L" is boot-critical (denylist) - not staged, not touched";
+            runLogNote(L"DEFERRED-REBOOT REFUSED boot-critical " + exactSvc);
+            ok = false;
+        } else if (!serviceKeyExists(exactSvc)) {
+            status = L"absent (n/a) - service " + exactSvc + L" does not exist (no phantom key created)";
+            ok = true;
+            stateWritten = true;
+        } else {
+            std::wstring svcDetail;
+            ok = stageStart(exactSvc, 4);
+            svcDetail = e.detail;
+            if (!ok && blockedByLiveFilter(status)) {
+                std::wstring st2;
+                if (stageActionForReboot(a, j, journalPath, L"live filter blocked Start write (0xB7)", st2)) {
+                    status = st2;
+                    return true;
+                }
+            }
+            if (ok) {
+                std::wstring st;
+                if (!ensurePhase2Task(st)) {
+                    status = L"disabled staged but phase-2 task failed: " + st +
+                             L" (run --deferred run-now after reboot)";
+                    ok = false;
+                    // Keep the svc-start entry so verify/cancel still see it.
+                    appendState(e);
+                    stateWritten = true;
+                } else {
+                    e.kind = L"remove-service";
+                    e.target = exactSvc;
+                    // Carry want=/prev= so cancel can restore Start without the journal.
+                    e.detail = L"phase1 done: Start=Disabled; phase2 post-boot verifies "
+                               L"not loaded, then deletes key + file (quarantine kept) " +
+                               svcDetail.substr(svcDetail.find(L"want="));
+                    j.add({L"deferred-key", a.regPath, L"", L"", a.id});
+                    j.flush();
+                }
+            }
+            if (ok)
+                status = format(L"DEFERRED two-phase: %s disabled now; removed after "
+                                L"next boot once confirmed not loaded. Nothing deleted "
+                                L"live or at boot.", exactSvc.c_str());
+        }
+    } else if (a.kind == K_REGKEY) {
+        // Non-service-root regkey (key create or subkey delete): execute via
+        // execReg, never misclassify as remove-service of the parent service.
+        std::wstring st;
+        ok = execReg(a, j, st);
+        if (!ok && blockedByLiveFilter(st)) {
+            std::wstring st2;
+            if (stageActionForReboot(a, j, journalPath, L"running component held/recreated key", st2)) {
+                status = st2;
+                return true;
             }
         }
-        if (ok)
-            status = format(L"DEFERRED two-phase: %s disabled now; removed after "
-                            L"next boot once confirmed not loaded. Nothing deleted "
-                            L"live or at boot.", svc.c_str());
+        stateWritten = true;
+        status = ok ? (st.empty() ? L"key applied" : st) : st;
     } else if (a.kind == K_REG) {
         std::wstring svc = serviceFromPath(a.regPath);
         if (!svc.empty() && lower(a.regValue) == L"start") {
@@ -1094,10 +1180,16 @@ std::vector<DeferredEntry> phase2(const std::vector<DeferredEntry>& entries,
                 log.err(L"deferred phase2 REFUSED invalid service name: " + svc);
                 continue;
             }
-            if (!svc.empty() && bootCriticalName(svc)) {
-                log.err(L"deferred phase2 REFUSED boot-critical: " + svc);
+            if (!svc.empty() && (bootCriticalName(svc) || lower(svc) == L"eventlog")) {
+                log.err(L"deferred phase2 REFUSED boot-critical/protected: " + svc);
                 appendDeferredReport(L"REFUSED boot-critical " + svc);
                 continue;  // drop staging, never remove
+            }
+            if (e.kind == L"remove-service" && !serviceKeyExists(svc) &&
+                loaded(svc) != LOADED_YES) {
+                log.info(L"deferred phase2: " + svc + L" service key already absent - cleared");
+                appendDeferredReport(L"REMOVED-ALREADY " + svc);
+                continue;
             }
             // Loaded check: the service itself, a lone .sys file, or every
             // .sys inside an expanded directory tree.
@@ -1282,6 +1374,57 @@ std::vector<DeferredEntry> phase2(const std::vector<DeferredEntry>& entries,
             }
             continue;
         }
+        if (e.kind == L"stage2-action") {
+            if (!force && !afterReboot) { keep.push_back(e); continue; }
+            const Action* act = nullptr;
+            if (g_deferredManifest) {
+                for (const auto& ma : g_deferredManifest->actions) {
+                    if (lower(ma.id) == lower(e.target)) { act = &ma; break; }
+                }
+            }
+            if (!act) {
+                log.warn(L"deferred stage2-action: action '" + e.target +
+                         L"' no longer in manifest (removed as BSOD/obsolete) - cleared");
+                appendDeferredReport(L"STAGE2-DROPPED " + e.target);
+                continue;
+            }
+            if (act->boot == BOOT_NEVER ||
+                (act->kind == K_SVC && bootCriticalName(act->svcName)) ||
+                ((act->kind == K_FILE || act->kind == K_DIR) &&
+                 pathBootCritical(expandEnv(act->filePath)))) {
+                log.err(L"deferred stage2-action REFUSED boot-critical: " + act->id);
+                appendDeferredReport(L"STAGE2-REFUSED " + act->id);
+                continue;
+            }
+            std::wstring jdir = dataDir() + L"\\journal";
+            ensureDir(jdir);
+            std::wstring jpath = newJournalPath(jdir, L"stage2-");
+            Journal sj;
+            bool jOpen = sj.open(jpath);
+            Engine eng(log);
+            std::wstring st;
+            bool ok = false;
+            if (deferClass(*act) == DEFER_REBOOT &&
+                (act->kind == K_SVC || act->kind == K_REG || act->kind == K_REGKEY ||
+                 act->kind == K_FILE || act->kind == K_DIR)) {
+                ok = stageDeferred(*act, sj, jpath, st);
+            } else {
+                ok = eng.apply(*act, sj, st);
+            }
+            if (jOpen) { sj.close(); dropEmptyJournal(jpath); }
+            if (ok) {
+                log.info(L"deferred stage2 completed: " + act->id +
+                         (st.empty() ? L"" : L" - " + st));
+                appendDeferredReport(L"STAGE2-DONE " + act->id);
+            } else {
+                bool keepIt = bumpAttempts(e);
+                log.warn(L"deferred stage2 " + act->id + L" failed: " + st +
+                         (keepIt ? L" (kept, retry next boot)" : L" (giving up after 5 boots)"));
+                appendDeferredReport(L"STAGE2-FAIL " + act->id + L" " + st);
+                if (keepIt) keep.push_back(e);
+            }
+            continue;
+        }
         // svc-start / reg / next-boot / legacy kinds: verify after reboot.
         // run-now before reboot does not clear these: the reboot is the point.
         if (!afterReboot) { keep.push_back(e); continue; }
@@ -1402,7 +1545,8 @@ std::vector<DeferredEntry> phase2(const std::vector<DeferredEntry>& entries,
     writeState(keep);
     bool anyPhase2 = false;
     for (const auto& e : keep)
-        if (e.kind.rfind(L"remove-", 0) == 0 || e.kind == L"start-service")
+        if (e.kind.rfind(L"remove-", 0) == 0 || e.kind == L"start-service" ||
+            e.kind == L"stage2-action")
             anyPhase2 = true;
     if (anyPhase2) ensurePhase2TaskIfNeeded(keep);  // recreate if deleted
     else removeCleanupTask();
@@ -1421,8 +1565,9 @@ int runDeferredCommand(const std::wstring& mode, const LogFn& log) {
         for (const auto& e : entries) {
             bool after = stagedBeforeThisBoot(e);
             std::wstring phase = (e.kind.rfind(L"remove-", 0) == 0 ||
-                                  e.kind == L"start-service")
-                ? (after ? L"phase2 due (run-now or next launch)" : L"phase1 done, awaiting reboot")
+                                  e.kind == L"start-service" ||
+                                  e.kind == L"stage2-action")
+                ? (after ? L"stage2 due (run-now or next launch)" : L"stage1 done, awaiting reboot")
                 : (after ? L"verify due" : L"awaiting reboot");
             log.info(format(L"  [%s] %s (%s, %s) %s", e.stamp.c_str(), e.actionId.c_str(),
                             e.kind.c_str(), phase.c_str(), e.detail.c_str()));
@@ -1477,7 +1622,7 @@ int runDeferredCommand(const std::wstring& mode, const LogFn& log) {
                 }
             } else if (e.kind == L"start-service" || e.kind == L"remove-file" ||
                        e.kind == L"remove-dir" || e.kind == L"next-boot" ||
-                       e.kind == L"reg") {
+                       e.kind == L"reg" || e.kind == L"stage2-action") {
                 ++restored;  // dropping the staging is the whole cancel
             } else {
                 keep.push_back(e);
@@ -1517,7 +1662,8 @@ int runDeferredCommand(const std::wstring& mode, const LogFn& log) {
         writeState(finalKeep);
         bool anyPhase2 = false;
         for (const auto& e : finalKeep)
-            if (e.kind.rfind(L"remove-", 0) == 0 || e.kind == L"start-service")
+            if (e.kind.rfind(L"remove-", 0) == 0 || e.kind == L"start-service" ||
+                e.kind == L"stage2-action")
                 anyPhase2 = true;
         if (anyPhase2) ensurePhase2TaskIfNeeded(finalKeep);
         else removeCleanupTask();
@@ -1645,6 +1791,46 @@ int runPurgeDisabled(bool dryRun, bool yes, bool driversOnly, bool servicesOnly,
     return failed ? 3 : 0;
 }
 
+bool stageActionForReboot(const Action& a, Journal& j,
+                          const std::wstring& journalPath,
+                          const std::wstring& reason,
+                          std::wstring& status) {
+    if (a.boot == BOOT_NEVER) {
+        status = L"REFUSED: boot=never - not queued for stage2";
+        return false;
+    }
+    if (a.kind == K_SVC && bootCriticalName(a.svcName)) {
+        status = L"REFUSED: " + a.svcName + L" is boot-critical - not queued for stage2";
+        return false;
+    }
+    if ((a.kind == K_FILE || a.kind == K_DIR) && pathBootCritical(expandEnv(a.filePath))) {
+        status = L"REFUSED: boot-critical path - not queued for stage2";
+        return false;
+    }
+    std::wstring st;
+    if (!ensurePhase2Task(st)) {
+        status = L"stage2 task failed: " + st;
+        return false;
+    }
+    DeferredEntry e;
+    e.stamp = nowStamp();
+    e.actionId = a.id;
+    e.kind = L"stage2-action";
+    e.target = a.id;
+    e.detail = L"stage1 done: queued for post-reboot stage2 completion (" + oneLine(reason) + L")";
+    e.journalPath = journalPath;
+    e.bootEpoch = bootEpochSeconds();
+    if (!appendState(e)) {
+        status = L"cannot write stage2 deferred state";
+        return false;
+    }
+    status = L"DEFERRED stage2: queued to finish after reboot (" + oneLine(reason) + L")";
+    j.add({L"done", a.id, L"ok", status, L""});
+    j.flush();
+    runLogNote(L"DEFERRED-STAGE2 " + a.id + L" " + status);
+    return true;
+}
+
 bool applyOrStageDeferred(Engine& e, const Action& a, Journal& j,
                           const std::wstring& journalPath, std::wstring& status) {
     if (deferClass(a) == DEFER_REBOOT) {
@@ -1659,7 +1845,16 @@ bool applyOrStageDeferred(Engine& e, const Action& a, Journal& j,
         }
         return ok;
     }
-    return e.apply(a, j, status);
+    bool ok = e.apply(a, j, status);
+    if (!ok && (ci(status, L"key still present after deletion") ||
+                status.find(L"0x000000B7") != std::wstring::npos)) {
+        std::wstring st2;
+        if (stageActionForReboot(a, j, journalPath, L"blocked by running component in stage1", st2)) {
+            status = st2;
+            return true;
+        }
+    }
+    return ok;
 }
 
 } // namespace ak

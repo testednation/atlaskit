@@ -1,5 +1,6 @@
 // See runner.h. Clean-room implementation; no third-party code.
 #include "runner.h"
+#include "deferred.h"
 #include "engine.h"
 #include <algorithm>
 #include <cwchar>
@@ -138,10 +139,27 @@ bool bsodRiskyAction(const Action& a, std::wstring* why) {
     // Registry writes into a service/driver Start value or kernel policy.
     if (a.kind == K_REG || a.kind == K_REGKEY) {
         std::wstring path = lower(a.regPath), val = lower(a.regValue);
-        if (path.find(L"\\services\\") != std::wstring::npos &&
-            (val == L"start" || a.kind == K_REGKEY)) {
+        bool isKeyDel = (a.kind == K_REGKEY) &&
+            (lower(a.regType) == L"delete" || lower(a.regData) == L"delete");
+        // Only treat an exact \Services\<svc> key deletion (not a benign subkey
+        // create like \Services\EventLog\Application\Edge) as a service change.
+        size_t svcPos = path.find(L"\\services\\");
+        bool exactSvcDel = false;
+        std::wstring exactSvcName;
+        if (isKeyDel && svcPos != std::wstring::npos) {
+            std::wstring rest = path.substr(svcPos + 10);
+            if (!rest.empty() && rest.find(L'\\') == std::wstring::npos) {
+                exactSvcDel = true;
+                exactSvcName = rest;
+            }
+        }
+        if (svcPos != std::wstring::npos &&
+            ((a.kind == K_REG && val == L"start") || exactSvcDel)) {
+            std::wstring rest = path.substr(svcPos + 10);
+            size_t sl = rest.find(L'\\');
+            std::wstring svcNm = sl == std::wstring::npos ? rest : rest.substr(0, sl);
             for (const wchar_t* s : kFilterSvc)
-                if (path.find(std::wstring(L"\\services\\") + s) != std::wstring::npos)
+                if (svcNm == s)
                     return hit(L"driver/filter Start value (0x7E class)");
             if (containsCI(a.group, L"defender") || containsCI(a.id, L"defender"))
                 return hit(L"Defender driver/service Start value");
@@ -157,7 +175,7 @@ bool bsodRiskyAction(const Action& a, std::wstring* why) {
              val == L"largesystemcache" || containsCI(val, L"paging")))
             return hit(L"kernel memory-management value");
         if (containsCI(path, L"wmi\\autologger") || containsCI(path, L"winevt\\channels") ||
-            containsCI(path, L"eventlog"))
+            (containsCI(path, L"eventlog") && !(a.kind == K_REGKEY && !isKeyDel)))
             return hit(L"ETW/EventLog teardown");
         if (containsCI(path, L"windows defender") &&
             (containsCI(val, L"disable") || containsCI(path, L"real-time")))
@@ -194,12 +212,19 @@ bool bsodRiskyAction(const Action& a, std::wstring* why) {
 }
 
 int orderRiskyLast(std::vector<const Action*>& sel) {
-    std::vector<const Action*> normal, risky;
-    for (const Action* a : sel)
-        (bsodRiskyAction(*a) ? risky : normal).push_back(a);
-    sel = normal;
-    sel.insert(sel.end(), risky.begin(), risky.end());
-    return (int)risky.size();
+    // Stage 1: all non-BSOD live actions run first in original order.
+    // Stage 2: reboot-deferred staging and remaining BSOD-risky actions follow
+    // behind a flushed checkpoint so Stage 1 always completes cleanly first.
+    std::vector<const Action*> stage1, stage2Defer, stage2Risky;
+    for (const Action* a : sel) {
+        if (bsodRiskyAction(*a)) stage2Risky.push_back(a);
+        else if (deferClass(*a) != DEFER_LIVE) stage2Defer.push_back(a);
+        else stage1.push_back(a);
+    }
+    sel = stage1;
+    sel.insert(sel.end(), stage2Defer.begin(), stage2Defer.end());
+    sel.insert(sel.end(), stage2Risky.begin(), stage2Risky.end());
+    return (int)stage2Risky.size();
 }
 
 // ================= options / paths ==========================================
@@ -292,9 +317,14 @@ void VerboseRun::fileLine(const std::wstring& line) {
 }
 
 void VerboseRun::emit(const std::wstring& line, bool toScreen) {
-    std::lock_guard<std::mutex> lock(mu_);
+    // Write to the log file first, then release mu_ BEFORE calling log_.info():
+    // consoleLog() mirrors back through runLogMirror() -> note(), which locks
+    // mu_ on the same thread (holding mu_ across log_.info deadlocked CLI runs).
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        fileLine(line);
+    }
     if (toScreen) log_.info(line);
-    fileLine(line);
 }
 
 DWORD WINAPI verboseHeartbeat(void* p) {
@@ -572,8 +602,9 @@ std::wstring activeRunLogPath() { return g_active ? g_active->teePath() : L""; }
 
 void runLogMirror(int level, const std::wstring& msg) {
     if (!g_active || !g_active->logFileOn()) return;
-    if (startsWith(msg, L"[v]") || msg.find(L"run started:") != std::wstring::npos)
-        return;  // already in the file as START/DONE/header lines
+    if (startsWith(msg, L"[v]") || startsWith(msg, L"CHECKPOINT ") ||
+        msg.find(L"run started:") != std::wstring::npos)
+        return;  // already in the file as START/DONE/CHECKPOINT/header lines
     static thread_local bool inMirror = false;
     if (inMirror) return;
     inMirror = true;

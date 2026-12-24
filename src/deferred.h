@@ -42,6 +42,14 @@ int runDeferredCommand(const std::wstring& mode, const LogFn& log);
 // number still pending (for the GUI banner / CLI note).
 int verifyDeferredAfterReboot(const LogFn& log, bool quietIfNone = true);
 
+// Register the loaded manifest so post-boot Stage 2 (--deferred run-now /
+// verifyDeferredAfterReboot) can execute queued stage2-action items by id.
+void setDeferredManifest(const Manifest* m);
+// Queue an action for Stage 2 post-reboot completion (stage2-action kind).
+bool stageActionForReboot(const Action& a, Journal& j,
+                          const std::wstring& journalPath,
+                          const std::wstring& reason,
+                          std::wstring& status);
 // Apply-loop entry: stages DEFER_REBOOT filter/driver actions, executes
 // everything else live (next-boot-effect writes execute + record state).
 bool applyOrStageDeferred(Engine& e, const Action& a, Journal& j,

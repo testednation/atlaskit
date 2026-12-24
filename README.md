@@ -12,15 +12,57 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.27.0-x64.exe        # 64-bit
-build\AtlasKit-1.27.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.28.0-x64.exe        # 64-bit
+build\AtlasKit-1.28.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.27.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.27.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.28.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.28.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.28.0
+
+BSOD entry removal + Stage 1 / post-reboot Stage 2 engine + journal-audit bug fixes +
+desktop/power/SMB performance tweaks. Manifest: **26 profiles, 302 groups, 2,806 actions**
+(was 26/302/2,820 — **18 BSOD / boot-critical kernel-driver entries removed, 4 new tweaks
+added**):
+
+- **Desktop / Power / SMB tweaks**:
+  - `anc.kernel.largesyscache`: set `LargeSystemCache = 0` (desktop default, `default=on`, `verify=read:0`).
+  - `gaming.power.usb.suspend.off` & `gaming.power.pcie.aspm.dc.off`: disable USB Selective Suspend (AC & DC) and battery/AC PCIe ASPM on the active power plan.
+  - `io.smb.throttle.off` (`DisableBandwidthThrottling = 1`) and `io.smb.signing.relax` (`RequireSecuritySignature = 0`, tier=red, opt-in for trusted private LAN only).
+
+- **All BSOD / boot-critical kernel-driver entries removed** from shipped profiles
+  (`defender.driver.{wdboot,wdfilter,wdnisdrv}`, `dr.removeservices.{3,5,6,11,12}`,
+  `elev.defender.{1331,1332,1333,1335,1336,1360}`, `elev.user-account-control.1377`
+  (`luafv`), `elev.hyperv.{30,45}` (`vmbus`, `storqosflt`), `elev.services.650`
+  (`CldFlt`)) and added `wdfilter`, `wdnisdrv`, `mssecflt`, `mssecwfp` to the engine's
+  hard `kBootCritical` denylist alongside `SERVICE_BOOT_START`/`SERVICE_SYSTEM_START`
+  guards in `stageStartCore`.
+- **Two-stage execution (Stage 1 non-BSOD → reboot → Stage 2 finish)**: `orderRiskyLast`
+  now strictly partitions all live non-BSOD actions into Stage 1 first, flushes the
+  journal + write-ahead log at an explicit Stage 1 → Stage 2 checkpoint, and stages all
+  deferred / post-reboot work into `deferred.tsv` for `AtlasKit-DeferredCleanup`
+  (`--deferred run-now`) to finish automatically after reboot.
+- **`stage2-action` post-reboot continuation queue**: actions blocked live in Stage 1 by
+  running components (`0x000000B7` on `WinDefend`/`WdNisSvc` or recreated registry keys
+  such as `HKCR\WindowsDefender`) automatically defer to `stage2-action` instead of
+  failing in Stage 1, and finish cleanly after reboot under a Stage-2 journal.
+- **Critical `EventLog` misclassification fix**: `deferClass`, `stageDeferred`, and
+  `bsodRiskyAction` now require `type=delete` AND an exact `\Services\<name>` root key
+  before treating a `kind=regkey` action as `remove-service` — fixing the bug where
+  `elev.microsoft-edge.367..369` (harmless subkey creates under
+  `Services\EventLog\Application\*`) disabled and queued deletion of `EventLog`.
+- **Journal & phase-2 cleanup fixes**: `stageStartCore` only records `deferred` journal
+  entries after `regWrite` succeeds (no bogus journal rows on `0xB7` failures); deleting
+  an already-absent service key reports `absent (n/a)` instead of `FAIL`; phase-2
+  `deleteTreePath` / `deleteServiceKeyTree` now use ACL ownership fallback
+  (`grantAdminFileAccess` / `grantAdminRegAccessTree`) on `ERROR_ACCESS_DENIED`, and
+  clear `remove-service` entries when the service key is already gone; fixed `%ls`
+  wide-printf formatting in `deferred.tsv` under UCRT and fixed a same-thread mutex
+  deadlock in `VerboseRun::emit` during CLI checkpoints.
 
 ### 1.27.0
 

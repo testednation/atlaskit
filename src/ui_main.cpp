@@ -1101,6 +1101,7 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& selIn,
         }
         bool ti = tiBegin();
         g.applied = g.failed = g.notUndoable = 0;
+        bool stage2CheckpointDone = false;
         bool riskyCheckpointDone = false;
         setProgress(0, runTotal, L"applying");
         bool cancelled = false;
@@ -1127,13 +1128,20 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& selIn,
                 ++skipped;
                 continue;
             }
+            if (!stage2CheckpointDone && (deferClass(*a) != DEFER_LIVE || bsodRiskyAction(*a))) {
+                stage2CheckpointDone = true;
+                g.journal.flush();
+                vrun.checkpoint(format(
+                    L"Stage 1 complete (%d non-BSOD live action(s) applied) - "
+                    L"staging post-reboot Stage 2 batch (reboot finishes deferred removals/actions)",
+                    g.applied));
+            }
             if (!riskyCheckpointDone && bsodRiskyAction(*a)) {
                 riskyCheckpointDone = true;
                 g.journal.flush();
                 vrun.checkpoint(format(
-                    L"entering BSOD-risk batch (%d driver/filter/boot "
-                    L"action(s), 0x7E class) - journal + log flushed, "
-                    L"restore point %s", riskyCount,
+                    L"entering post-reboot/driver-adjacent Stage 2 batch (%d action(s)) "
+                    L"- journal + log flushed, restore point %s", riskyCount,
                     rpOk ? L"created" : L"NOT created"));
             }
             bool linkTarget = targetIsLink(*a);

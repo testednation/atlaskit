@@ -12,8 +12,8 @@ $exe32 = Join-Path $root "build\AtlasKit32.exe"
 # The shipped manifest, asserted exactly so a half-parsed profile cannot slip through. Counted
 # before any test profile is written: this used to expect 232/1770, which only matched when a
 # leftover throwaway profile from an interrupted run was still in the build profiles folder.
-$ExpectGroups = 274
-$ExpectActions = 2628
+$ExpectGroups = 302
+$ExpectActions = 2806
 $prof = Join-Path $root "build\profiles"
 
 # ProgramData is normally in the environment, but a stripped service shell can leave it
@@ -257,7 +257,7 @@ try {
     $h125 = Run $exe @("--help")
     Check "help lists 1.25.0 flags" ($h125 -match "--drivers" -and $h125 -match "--crashes" -and $h125 -match "--reg-snapshot" -and $h125 -match "--search" -and $h125 -match "--save-custom" -and $h125 -match "--diff") $h125
     $ver125 = Run $exe @("--version")
-    Check "version is 1.27.0" ($ver125 -match "AtlasKit 1\.27\.0") $ver125
+    Check "version is 1.28.0" ($ver125 -match "AtlasKit 1\.28\.0") $ver125
     $winDry = Run $exe @("--apply", "--dry-run", "--group", "winaero-context")
     Check "winaero-context dry-runs default-off" ($winDry -match "winaero-context") $winDry
     $winDry2 = Run $exe @("--apply", "--dry-run", "--group", "winaero-boot-login")
@@ -395,6 +395,28 @@ try {
     Check "maintenance on dry-run plans task" ($maintDry -match "dry-run") $maintDry
     $defList = Run $exe @("--deferred", "list")
     Check "deferred list shows queue phases" ($defList -match "deferred") $defList
+
+    # ---------------------------------------------------------------- 1g. 1.28.0 BSOD removal & Stage 1/2
+    Step "1.28.0 BSOD removal and Stage 1 / Stage 2 fixes"
+    $listAll = Run $exe @("--list")
+    Check "1.28.0 shipped manifest has zero boot=never / BSOD kernel-driver entries" (
+        $listAll -notmatch "defender\.driver\.(wdboot|wdfilter|wdnisdrv)" -and
+        $listAll -notmatch "dr\.removeservices\.(3|5|6|11|12)\b" -and
+        $listAll -notmatch "elev\.defender\.(1331|1332|1333|1335|1336|1360)\b" -and
+        $listAll -notmatch "elev\.user-account-control\.1377\b" -and
+        $listAll -notmatch "elev\.hyperv\.(30|45)\b" -and
+        $listAll -notmatch "elev\.services\.650\b"
+    ) "checked BSOD driver IDs absent"
+    $edgeEvDry = Run $exe @("--apply", "--dry-run", "--include-red", "--group", "elev.microsoft-edge.367")
+    Check "1.28.0 elev.microsoft-edge.367 subkey create is NOT misclassified as remove-service EventLog" (
+        $edgeEvDry -notmatch "two-phase removal of EventLog" -and $edgeEvDry -notmatch "REBOOT-DEFERRED"
+    ) $edgeEvDry
+    $newTwDry = Run $exe @("--apply", "--dry-run", "--include-red", "--group", "anc.kernel.largesyscache,gaming.power.usb.suspend.off,gaming.power.pcie.aspm.dc.off,io.smb.throttle.off,io.smb.signing.relax")
+    Check "1.28.0 desktop/power/SMB tweaks preview cleanly" (
+        $newTwDry -match "anc\.kernel\.largesyscache" -and $newTwDry -match "dword=0" -and
+        $newTwDry -match "gaming\.power\.usb\.suspend\.off" -and $newTwDry -match "gaming\.power\.pcie\.aspm\.dc\.off" -and
+        $newTwDry -match "io\.smb\.throttle\.off" -and $newTwDry -match "io\.smb\.signing\.relax"
+    ) $newTwDry
 
     # ---------------------------------------------------------------- 2. release identity
     Step "release identity"
@@ -1301,7 +1323,7 @@ boot=safe
     Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
     $ep = Run $exe @("--extract-profiles", $epDir)
     $epCnt = @(Get-ChildItem (Join-Path $epDir "*.conf") -ErrorAction SilentlyContinue).Count
-    Check "extract-profiles dumps all embedded .conf files" ($ep -match "extracted 20 profile" -and $epCnt -eq 20) $ep
+    Check "extract-profiles dumps all embedded .conf files" ($ep -match "extracted 26 profile" -and $epCnt -eq 26) $ep
     Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
 
     # ------------------------------------------------- 12c. Windows.old scan / fix-acl / extract / Soldier Mode restore
