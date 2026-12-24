@@ -43,7 +43,7 @@ static const int ID_RUN_ALL = 1105, ID_CLEANUP = 1106, ID_RUN_RED = 1107;
 static const int ID_CHK_FORCE = 1108, ID_CHK_OWNED = 1109, ID_CHK_VERBOSE = 1110;
 static const int ID_CHK_ALLUSERS = 1114;
 static const int ID_CHK_LOGFILE = 1115, ID_LOG_FOLDER = 1116;
-static const int ID_CHK_SIMPLE = 1117, ID_THEME = 1118, ID_CHIP = 1119;
+static const int ID_CHK_SIMPLE = 1117, ID_THEME = 1118, ID_CHIP = 1119, ID_OPTS_TOGGLE = 1120;
 static const int ID_WINOLD = 1111, ID_TOOLS = 1112, ID_STANDBY = 1113;
 static const int ID_STATUS = 1201, ID_CHK_RESTORE = 1202, ID_CHK_RESTORE_DISABLE = 1203;
 static const int ID_CHK_TI = 1204, ID_CHK_RED = 1205, ID_PROGRESS = 1206, ID_CANCEL = 1207;
@@ -71,8 +71,9 @@ struct UiState {
     HWND chkForce = nullptr, chkOwned = nullptr, chkAllUsers = nullptr;
     HWND progress = nullptr, chkVerbose = nullptr, bCancel = nullptr;
     HWND chkLogFile = nullptr, bLogFolder = nullptr;
-    HWND chkSimple = nullptr, bTheme = nullptr, bChip = nullptr;
+    HWND chkSimple = nullptr, bTheme = nullptr, bChip = nullptr, bOptions = nullptr;
     bool simpleMode = false;
+    bool showOptions = false;         // collapsible advanced options drawer (default collapsed)
     std::wstring themeMode = L"dark"; // dark|light|system (1.25)
     std::wstring chip;                // filter chip (1.25)
     HWND mainHwnd = nullptr;
@@ -180,7 +181,8 @@ struct UiJob {
 static void setRunControlsEnabled(bool enabled) {
     for (HWND c : {g.bPreview, g.bApply, g.bUndo, g.bReport, g.bRunAll, g.bCleanup,
                    g.bRunRed, g.bWinOld, g.bTools, g.bStandby, g.chkRestore, g.chkTi,
-                   g.chkRed, g.chkForce, g.chkOwned, g.chkAllUsers, g.groups, g.list, g.filter})
+                   g.chkRed, g.chkForce, g.chkOwned, g.chkAllUsers, g.groups, g.list, g.filter,
+                   g.bChip, g.chkSimple})
         if (c) EnableWindow(c, enabled ? TRUE : FALSE);
     if (g.bCancel) EnableWindow(g.bCancel, enabled ? FALSE : TRUE);
 }
@@ -346,6 +348,15 @@ static void showTipText(const std::wstring& text, POINT screenPt) {
     SetTimer(GetParent(g.groups), TIMER_TIP, 4000, nullptr);
 }
 
+static const wchar_t* stageBootLabel(const Action& a) {
+    if (a.boot == BOOT_NEVER) return L"boot=never";
+    DeferClass dc = deferClass(a);
+    if (dc == DEFER_REBOOT) return a.boot == BOOT_RISKY ? L"Stage 2 (risky)" : L"Stage 2 (reboot)";
+    if (dc == DEFER_CANNOT) return L"live only";
+    if (a.boot == BOOT_RISKY) return L"boot=risky";
+    return L"";
+}
+
 // What a row changes, in the words the user will check against afterwards.
 static std::wstring rowTipText(const Action& a) {
     std::wstring s = a.id + L"\n" + a.title;
@@ -355,8 +366,13 @@ static std::wstring rowTipText(const Action& a) {
     if (!a.verify.empty())   // "read:1" already reads as a check, so do not prefix it twice
         s += a.verify.find(L':') == std::wstring::npos ? L"\ncheck: " + a.verify
                                                       : L"\n" + a.verify;
-    s += format(L"\ntier=%s  boot=%s  undo=%s", tierName(a.tier), bootName(a.boot),
-                isUndoable(a) ? L"yes" : L"NO (logged only)");
+    DeferClass dc = deferClass(a);
+    const wchar_t* stageNote =
+        dc == DEFER_REBOOT ? L"2-stage (Stage 1 stages safely now -> Stage 2 finishes after reboot)"
+      : dc == DEFER_CANNOT ? L"live only (cannot defer to reboot)"
+                           : L"Stage 1 (applies immediately)";
+    s += format(L"\nstage: %s\ntier=%s  boot=%s  undo=%s", stageNote, tierName(a.tier),
+                bootName(a.boot), isUndoable(a) ? L"yes" : L"NO (logged only)");
     return s;
 }
 
@@ -497,6 +513,33 @@ static std::vector<const Action*> checkedActions() {
     return out;
 }
 
+static void updateCheckedStatus(int shownCount) {
+    auto checked = checkedActions();
+    int stage2 = 0;
+    for (const Action* a : checked)
+        if (deferClass(*a) == DEFER_REBOOT) ++stage2;
+    int stage1 = (int)checked.size() - stage2;
+    std::wstring chkPart = stage2 > 0
+        ? format(L"%d checked (%d Stage 1 now, %d Stage 2 after reboot)",
+                 (int)checked.size(), stage1, stage2)
+        : format(L"%d checked (Stage 1 live)", (int)checked.size());
+    setStatus(format(L"%d action(s) shown - %s - %s", shownCount, chkPart.c_str(),
+                     isAdmin() ? L"administrator" : L"NOT elevated (apply will be refused)"));
+}
+
+static void updateOptionsButtonLabel() {
+    if (!g.bOptions) return;
+    const wchar_t* arrow = g.showOptions ? L"\u25B4" : L"\u25BE";
+    std::wstring badge;
+    if (!g.showOptions) {
+        if (g.includeRed && g.useTi) badge = L" (Red+TI)";
+        else if (g.includeRed) badge = L" (Red ON)";
+        else if (g.useTi) badge = L" (TI)";
+        else if (g.simpleMode) badge = L" (Simple)";
+    }
+    SetWindowTextW(g.bOptions, format(L"Options%s %s", badge.c_str(), arrow).c_str());
+}
+
 static void populate() {
     ListView_DeleteAllItems(g.list);
     g.visible.clear();
@@ -549,7 +592,7 @@ static void populate() {
             std::wstring shown = (favs.count(lower(a->id)) ? L"\u2605 " : L"") + a->title;
             ListView_SetItemText(g.list, row, 1, &shown[0]);
         }
-        ListView_SetItemText(g.list, row, 2, const_cast<wchar_t*>(a->boot == BOOT_SAFE ? L"" : bootName(a->boot)));
+        ListView_SetItemText(g.list, row, 2, const_cast<wchar_t*>(stageBootLabel(*a)));
         ListView_SetCheckState(g.list, row, rowChecked(*a) ? TRUE : FALSE);
         // store pointer so commands can map row -> action
         LVITEMW data{};
@@ -560,9 +603,7 @@ static void populate() {
         ++row;
     }
     g.populating = false;
-    setStatus(format(L"%d action(s) shown - %d in profile - %d checked - %s", (int)items.size(),
-                     (int)g.m.actions.size(), (int)checkedActions().size(),
-                     isAdmin() ? L"administrator" : L"NOT elevated (apply will be refused)"));
+    updateCheckedStatus((int)items.size());
 }
 
 static bool rowAction(int row, const Action** out) {
@@ -631,66 +672,84 @@ static void layout(HWND hwnd) {
     RECT rc;
     GetClientRect(hwnd, &rc);
     int W = rc.right, H = rc.bottom;
-    const int pad = 10, statusH = 24, progH = 14, leftW = 190;
-    int rightW = W >= 1180 ? 380 : (W >= 980 ? 300 : (W >= 860 ? 240 : 0));
-    // The bottom strip is the status line plus the progress bar, so the working area stops
-    // above both of them.
-    int contentH = H - statusH - progH - 4;
+    const int pad = 10, statusH = 24, progH = 18, leftW = 190;
+    int rightW = W >= 1180 ? 360 : (W >= 980 ? 290 : (W >= 860 ? 230 : 0));
+    int contentH = H - statusH - progH - 12;
 
     MoveWindow(g.groups, pad, pad, leftW, contentH - 2 * pad, TRUE);
 
     int cx = pad + leftW + pad;
     int cw = W - cx - (rightW > 0 ? rightW + pad : 0) - pad;
-    if (cw < 300) cw = 300;
+    if (cw < 320) cw = 320;
 
-    const int filterH = 26, chkH = 24, btnH = 30;
+    const int filterH = 26, chkH = 22, btnH = 30;
+    int optW = (!g.showOptions && (g.includeRed || g.useTi || g.simpleMode)) ? 142 : 96;
+    int chipW = 96;
+    int filterW = cw - chipW - optW - 12;
+    if (filterW < 120) filterW = 120;
+    MoveWindow(g.filter, cx, pad, filterW, filterH, TRUE);
+    if (g.bChip) MoveWindow(g.bChip, cx + filterW + 6, pad, chipW, filterH, TRUE);
+    if (g.bOptions) MoveWindow(g.bOptions, cx + filterW + chipW + 12, pad, optW, filterH, TRUE);
+
     int listY = pad + filterH + 6;
-    // Three checkbox rows and three button rows sit between the list and the progress strip.
-    int listH = contentH - listY - pad - 6 - 3 * (chkH + 4) - (btnH + 6) * 3;
+    int drawerH = g.showOptions ? (3 * (chkH + 4) + (btnH + 6) + 10) : 0;
+    int listH = contentH - listY - pad - 6 - btnH - drawerH;
     if (listH < 100) listH = 100;
 
-    MoveWindow(g.filter, cx, pad, cw, filterH, TRUE);
     MoveWindow(g.list, cx, listY, cw, listH, TRUE);
 
-    int tierW = 72, bootW = 96;
+    int tierW = 64, bootW = 116;
     int actionW = cw - tierW - bootW - 26;
-    if (actionW < 220) actionW = 220;
+    if (actionW < 200) actionW = 200;
     ListView_SetColumnWidth(g.list, 0, tierW);
     ListView_SetColumnWidth(g.list, 1, actionW);
     ListView_SetColumnWidth(g.list, 2, bootW);
 
-    int by = listY + listH + 6;
-    int halfW = (cw - 6) / 2;
-    int rightHalf = cw - halfW - 6;    MoveWindow(g.chkRestore, cx, by, halfW, chkH, TRUE);
-    MoveWindow(g.chkTi, cx + halfW + 6, by, rightHalf, chkH, TRUE);
-    by += chkH + 4;
-    // The red opt-in gets its own row: it is the switch that decides whether "Run everything"
-    // includes the high-impact actions, so it has to be readable, not squeezed into a third column.
-    MoveWindow(g.chkRed, cx, by, cw, chkH, TRUE);
-    by += chkH + 4;
-    // The cleanup switches live with the cleanup button's row: both decide what "delete the
-    // disabled ones" is allowed to touch.
-    int thirdW = (cw - 12) / 3;
-    MoveWindow(g.chkForce, cx, by, thirdW, chkH, TRUE);
-    MoveWindow(g.chkOwned, cx + thirdW + 6, by, thirdW, chkH, TRUE);
-    if (g.chkAllUsers) MoveWindow(g.chkAllUsers, cx + 2 * (thirdW + 6), by, cw - 2 * (thirdW + 6), chkH, TRUE);
-    by += chkH + 4;
-    int bw = (cw - 3 * 6) / 4;
-    MoveWindow(g.bPreview, cx, by, bw, btnH, TRUE);
-    MoveWindow(g.bApply, cx + bw + 6, by, bw, btnH, TRUE);
-    MoveWindow(g.bRunAll, cx + 2 * (bw + 6), by, bw, btnH, TRUE);
-    MoveWindow(g.bCleanup, cx + 3 * (bw + 6), by, bw, btnH, TRUE);
-    by += btnH + 6;
-    // Second row: undo, report, and the one-click red pass (three equal buttons).
-    int bw3 = (cw - 2 * 6) / 3;
-    MoveWindow(g.bUndo, cx, by, bw3, btnH, TRUE);
-    MoveWindow(g.bReport, cx + bw3 + 6, by, bw3, btnH, TRUE);
-    MoveWindow(g.bRunRed, cx + 2 * (bw3 + 6), by, cw - 2 * (bw3 + 6), btnH, TRUE);
-    by += btnH + 6;
-    // Third row: Windows.old extract/fix/Soldier Mode, Tools & Presets, and instant Standby RAM flush.
-    MoveWindow(g.bWinOld, cx, by, bw3, btnH, TRUE);
-    MoveWindow(g.bTools, cx + bw3 + 6, by, bw3, btnH, TRUE);
-    MoveWindow(g.bStandby, cx + 2 * (bw3 + 6), by, cw - 2 * (bw3 + 6), btnH, TRUE);
+    // Primary action row (always visible: 5 clean buttons)
+    int by = listY + listH + 8;
+    int bw5 = (cw - 4 * 6) / 5;
+    MoveWindow(g.bPreview, cx, by, bw5, btnH, TRUE);
+    MoveWindow(g.bApply,   cx + 1 * (bw5 + 6), by, bw5, btnH, TRUE);
+    MoveWindow(g.bRunAll,  cx + 2 * (bw5 + 6), by, bw5, btnH, TRUE);
+    MoveWindow(g.bUndo,    cx + 3 * (bw5 + 6), by, bw5, btnH, TRUE);
+    MoveWindow(g.bTools,   cx + 4 * (bw5 + 6), by, cw - 4 * (bw5 + 6), btnH, TRUE);
+
+    // Collapsible Options & Utilities drawer (collapsed by default to keep the UI clean)
+    int showDrawer = g.showOptions ? SW_SHOW : SW_HIDE;
+    HWND drawerCtls[] = {
+        g.chkRestore, g.chkTi, g.chkRed, g.chkForce, g.chkOwned, g.chkAllUsers,
+        g.chkSimple, g.chkLogFile, g.chkVerbose, g.bLogFolder, g.bTheme,
+        g.bRunRed, g.bCleanup, g.bReport, g.bWinOld, g.bStandby
+    };
+    for (HWND c : drawerCtls) if (c) ShowWindow(c, showDrawer);
+    if (g.showOptions) {
+        by += btnH + 8;
+        int thirdW = (cw - 12) / 3;
+        MoveWindow(g.chkRestore, cx, by, thirdW, chkH, TRUE);
+        MoveWindow(g.chkTi,      cx + thirdW + 6, by, thirdW, chkH, TRUE);
+        MoveWindow(g.chkRed,     cx + 2 * (thirdW + 6), by, cw - 2 * (thirdW + 6), chkH, TRUE);
+        by += chkH + 4;
+        MoveWindow(g.chkForce,   cx, by, thirdW, chkH, TRUE);
+        MoveWindow(g.chkOwned,   cx + thirdW + 6, by, thirdW, chkH, TRUE);
+        if (g.chkAllUsers)
+            MoveWindow(g.chkAllUsers, cx + 2 * (thirdW + 6), by, cw - 2 * (thirdW + 6), chkH, TRUE);
+        by += chkH + 4;
+        int logBtnW = 112, themeW = 104;
+        int chkZone = cw - logBtnW - themeW - 18;
+        if (chkZone < 180) chkZone = 180;
+        int c3 = (chkZone - 12) / 3;
+        if (g.chkSimple)  MoveWindow(g.chkSimple,  cx, by, c3, chkH, TRUE);
+        if (g.chkLogFile) MoveWindow(g.chkLogFile, cx + c3 + 6, by, c3, chkH, TRUE);
+        if (g.chkVerbose) MoveWindow(g.chkVerbose, cx + 2 * (c3 + 6), by, chkZone - 2 * (c3 + 6), chkH, TRUE);
+        if (g.bLogFolder) MoveWindow(g.bLogFolder, cx + chkZone + 6, by - 1, logBtnW, chkH + 2, TRUE);
+        if (g.bTheme)     MoveWindow(g.bTheme,     cx + chkZone + logBtnW + 12, by - 1, cw - chkZone - logBtnW - 12, chkH + 2, TRUE);
+        by += chkH + 6;
+        MoveWindow(g.bRunRed,  cx, by, bw5, btnH, TRUE);
+        MoveWindow(g.bCleanup, cx + 1 * (bw5 + 6), by, bw5, btnH, TRUE);
+        MoveWindow(g.bReport,  cx + 2 * (bw5 + 6), by, bw5, btnH, TRUE);
+        MoveWindow(g.bWinOld,  cx + 3 * (bw5 + 6), by, bw5, btnH, TRUE);
+        MoveWindow(g.bStandby, cx + 4 * (bw5 + 6), by, cw - 4 * (bw5 + 6), btnH, TRUE);
+    }
 
     if (rightW > 0) {
         MoveWindow(g.logView, W - rightW - pad, pad, rightW, contentH - 2 * pad, TRUE);
@@ -698,21 +757,11 @@ static void layout(HWND hwnd) {
     } else {
         ShowWindow(g.logView, SW_HIDE);
     }
-    MoveWindow(g.progress, pad, H - statusH - progH - 2, W - 2 * pad - 760, progH, TRUE);
-    if (g.chkSimple)
-        MoveWindow(g.chkSimple, W - pad - 754, H - statusH - progH - 6, 76, 20, TRUE);
-    if (g.bTheme)
-        MoveWindow(g.bTheme, W - pad - 674, H - statusH - progH - 7, 104, 22, TRUE);
-    if (g.bChip)
-        MoveWindow(g.bChip, W - pad - 566, H - statusH - progH - 7, 96, 22, TRUE);
+    int cancelW = 96;
+    int progY = H - statusH - progH - 5;
+    MoveWindow(g.progress, pad, progY + 2, W - 2 * pad - cancelW - 8, progH - 4, TRUE);
     if (g.bCancel)
-        MoveWindow(g.bCancel, W - pad - 464, H - statusH - progH - 7, 90, 22, TRUE);
-    if (g.chkLogFile)
-        MoveWindow(g.chkLogFile, W - pad - 368, H - statusH - progH - 6, 86, 20, TRUE);
-    if (g.bLogFolder)
-        MoveWindow(g.bLogFolder, W - pad - 278, H - statusH - progH - 7, 128, 22, TRUE);
-    if (g.chkVerbose)
-        MoveWindow(g.chkVerbose, W - pad - 144, H - statusH - progH - 6, 144, 20, TRUE);
+        MoveWindow(g.bCancel, W - pad - cancelW, progY - 2, cancelW, progH + 4, TRUE);
     MoveWindow(g.status, 0, H - statusH, W, statusH, TRUE);
 }
 static void previewSelected() {
@@ -733,6 +782,259 @@ static void previewSelected() {
         setStatus(format(L"exact diff preview: %d action(s) checked - nothing changed",
                          (int)sel.size()));
     });
+}
+
+// Resizable, scrollable modal dialog for long warnings, 2-stage run plans, and
+// post-run notifications. Never stretches across the whole monitor like MessageBoxW.
+static std::wstring toCrLf(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size() + 64);
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == L'\n' && (i == 0 || s[i - 1] != L'\r')) out.push_back(L'\r');
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+struct ScrollDlgState {
+    std::wstring heading, body;
+    const wchar_t* okLabel = L"OK";
+    const wchar_t* cancelLabel = nullptr;
+    bool warningTone = false;
+    bool defaultCancel = false;
+    int result = IDCANCEL;
+    bool closed = false;
+    HFONT boldFont = nullptr;
+    HWND lblHead = nullptr, edBody = nullptr, lblHint = nullptr;
+    HWND bOk = nullptr, bCancel = nullptr;
+};
+static ScrollDlgState* gScrollDlg = nullptr;
+
+static void layoutScrollDlg(HWND hwnd, ScrollDlgState* st) {
+    if (!st) return;
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int W = rc.right, H = rc.bottom;
+    const int pad = 14, headH = 26, footH = 34;
+    if (st->lblHead) MoveWindow(st->lblHead, pad, 12, W - 2 * pad, headH, TRUE);
+    int edY = 12 + headH + 8;
+    int edH = H - edY - footH - 20;
+    if (edH < 80) edH = 80;
+    if (st->edBody) MoveWindow(st->edBody, pad, edY, W - 2 * pad, edH, TRUE);
+
+    int btnY = H - footH - 10;
+    int okW = 132, cancelW = 104;
+    if (st->cancelLabel && st->bCancel) {
+        MoveWindow(st->bCancel, W - pad - cancelW, btnY, cancelW, 30, TRUE);
+        MoveWindow(st->bOk, W - pad - cancelW - 8 - okW, btnY, okW, 30, TRUE);
+        int hintW = W - 2 * pad - cancelW - okW - 20;
+        if (st->lblHint) MoveWindow(st->lblHint, pad, btnY + 6, hintW > 40 ? hintW : 0, 20, TRUE);
+    } else {
+        int singleW = 160;
+        if (st->bOk) MoveWindow(st->bOk, W - pad - singleW, btnY, singleW, 30, TRUE);
+        int hintW = W - 2 * pad - singleW - 14;
+        if (st->lblHint) MoveWindow(st->lblHint, pad, btnY + 6, hintW > 40 ? hintW : 0, 20, TRUE);
+    }
+}
+
+static LRESULT CALLBACK ScrollDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = gScrollDlg;
+    switch (msg) {
+    case WM_CREATE: {
+        BOOL dark = g.dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+        st->boldFont = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        st->lblHead = CreateWindowExW(0, L"STATIC", st->heading.c_str(),
+                                      WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS,
+                                      0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
+        std::wstring bodyCrLf = toCrLf(st->body);
+        st->edBody = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", bodyCrLf.c_str(),
+                                     WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP |
+                                         ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+                                     0, 0, 0, 0, hwnd, (HMENU)101, nullptr, nullptr);
+        st->lblHint = CreateWindowExW(0, L"STATIC",
+                                      L"Drag edges to resize  |  Scroll to read full details",
+                                      WS_CHILD | WS_VISIBLE,
+                                      0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
+        st->bOk = CreateWindowExW(0, L"BUTTON", st->okLabel,
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+                                      (st->defaultCancel ? BS_PUSHBUTTON : BS_DEFPUSHBUTTON),
+                                  0, 0, 0, 0, hwnd, (HMENU)IDOK, nullptr, nullptr);
+        if (st->cancelLabel) {
+            st->bCancel = CreateWindowExW(0, L"BUTTON", st->cancelLabel,
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+                                              (st->defaultCancel ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON),
+                                          0, 0, 0, 0, hwnd, (HMENU)IDCANCEL, nullptr, nullptr);
+        }
+        SendMessageW(st->lblHead, WM_SETFONT, (WPARAM)(st->boldFont ? st->boldFont : g.font), TRUE);
+        SendMessageW(st->edBody, WM_SETFONT, (WPARAM)g.font, TRUE);
+        SendMessageW(st->lblHint, WM_SETFONT, (WPARAM)g.font, TRUE);
+        SendMessageW(st->bOk, WM_SETFONT, (WPARAM)g.font, TRUE);
+        if (st->bCancel) SendMessageW(st->bCancel, WM_SETFONT, (WPARAM)g.font, TRUE);
+        if (g.dark) SetWindowTheme(st->edBody, L"DarkMode_Explorer", nullptr);
+        themeButtons(hwnd);
+        layoutScrollDlg(hwnd, st);
+        SendMessageW(st->edBody, EM_SETSEL, 0, 0);
+        SetFocus(st->defaultCancel && st->bCancel ? st->bCancel : st->bOk);
+        return 0;
+    }
+    case WM_SIZE:
+        layoutScrollDlg(hwnd, st);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        auto* mm = (MINMAXINFO*)lp;
+        mm->ptMinTrackSize.x = 460;
+        mm->ptMinTrackSize.y = 280;
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id == IDOK) {
+            if (st) st->result = IDOK;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (id == IDCANCEL) {
+            if (st) st->result = IDCANCEL;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wp;
+        HWND ctl = (HWND)lp;
+        if (st && ctl == st->edBody) {
+            SetTextColor(dc, g.dark ? C_TEXT : GetSysColor(COLOR_WINDOWTEXT));
+            SetBkColor(dc, g.dark ? C_PANEL : GetSysColor(COLOR_WINDOW));
+            return (LRESULT)(g.dark ? g.bgPanel : GetSysColorBrush(COLOR_WINDOW));
+        }
+        if (st && ctl == st->lblHead && st->warningTone) {
+            SetTextColor(dc, g.dark ? C_AMBER : RGB(165, 70, 0));
+        } else if (st && ctl == st->lblHint) {
+            SetTextColor(dc, g.dark ? C_DIM : GetSysColor(COLOR_GRAYTEXT));
+        } else {
+            SetTextColor(dc, g.dark ? C_TEXT : GetSysColor(COLOR_WINDOWTEXT));
+        }
+        SetBkColor(dc, g.dark ? C_BG : GetSysColor(COLOR_WINDOW));
+        return (LRESULT)(g.dark ? g.bg : GetSysColorBrush(COLOR_WINDOW));
+    }
+    case WM_DRAWITEM:
+        return g.mainHwnd ? SendMessageW(g.mainHwnd, WM_DRAWITEM, wp, lp) : 0;
+    case WM_CLOSE:
+        if (st) st->result = st->cancelLabel ? IDCANCEL : IDOK;
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (st) {
+            if (st->boldFont) { DeleteObject(st->boldFont); st->boldFont = nullptr; }
+            st->closed = true;
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static int showScrollDialog(HWND parent, const std::wstring& title,
+                            const std::wstring& heading, const std::wstring& body,
+                            const wchar_t* okLabel = L"OK",
+                            const wchar_t* cancelLabel = L"Cancel",
+                            bool warningTone = false, bool defaultCancel = false) {
+    static bool regged = false;
+    if (!regged) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = ScrollDlgProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = g.bg;
+        wc.lpszClassName = L"AtlasKitScrollDlg";
+        RegisterClassExW(&wc);
+        regged = true;
+    }
+    RECT wa{0, 0, 1280, 800};
+    HMONITOR mon = parent ? MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST) : nullptr;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) wa = mi.rcWork;
+    else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int availW = wa.right - wa.left, availH = wa.bottom - wa.top;
+
+    int estLines = 2;
+    int col = 0;
+    for (wchar_t ch : body) {
+        if (ch == L'\n') { ++estLines; col = 0; }
+        else if (++col >= 78) { ++estLines; col = 0; }
+    }
+    int maxW = (availW * 68) / 100;
+    if (maxW > 700) maxW = 700;
+    if (maxW < 480) maxW = 480;
+    int w = maxW;
+    int maxH = (availH * 68) / 100;
+    if (maxH > 540) maxH = 540;
+    if (maxH < 300) maxH = 300;
+    int h = 150 + estLines * 19;
+    if (h < 300) h = 300;
+    if (h > maxH) h = maxH;
+
+    RECT pr = wa;
+    if (parent && IsWindow(parent)) GetWindowRect(parent, &pr);
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    if (x < wa.left + 12) x = wa.left + 12;
+    if (y < wa.top + 12) y = wa.top + 12;
+    if (x + w > wa.right - 12) x = wa.right - w - 12;
+    if (y + h > wa.bottom - 12) y = wa.bottom - h - 12;
+
+    ScrollDlgState st;
+    st.heading = heading;
+    st.body = body;
+    st.okLabel = okLabel ? okLabel : L"OK";
+    st.cancelLabel = cancelLabel;
+    st.warningTone = warningTone;
+    st.defaultCancel = defaultCancel;
+    st.result = cancelLabel ? IDCANCEL : IDOK;
+
+    ScrollDlgState* prev = gScrollDlg;
+    gScrollDlg = &st;
+    if (parent && IsWindow(parent)) EnableWindow(parent, FALSE);
+    HWND dlg = CreateWindowExW(
+        0, L"AtlasKitScrollDlg", title.c_str(),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_VISIBLE,
+        x, y, w, h, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!dlg) {
+        gScrollDlg = prev;
+        if (parent && IsWindow(parent)) EnableWindow(parent, TRUE);
+        return cancelLabel ? IDCANCEL : IDOK;
+    }
+    MSG msg;
+    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN) {
+            if (msg.wParam == VK_ESCAPE) {
+                st.result = st.cancelLabel ? IDCANCEL : IDOK;
+                DestroyWindow(dlg);
+                continue;
+            }
+            if ((GetKeyState(VK_CONTROL) & 0x8000) && msg.wParam == 'A' &&
+                GetFocus() == st.edBody) {
+                SendMessageW(st.edBody, EM_SETSEL, 0, -1);
+                continue;
+            }
+        }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    gScrollDlg = prev;
+    if (parent && IsWindow(parent)) {
+        EnableWindow(parent, TRUE);
+        SetForegroundWindow(parent);
+    }
+    return st.result;
 }
 
 // A red-tier action is the same class of change that makes people reinstall Windows,
@@ -939,8 +1241,9 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& selIn,
                                 L"somewhere else, the data is unreachable for good.\n\n"
                                 L"Run it anyway?",
                                 bitlockerList.c_str());
-        if (MessageBoxW(hwnd, m.c_str(), L"BitLocker - confirm",
-                        MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) {
+        if (showScrollDialog(hwnd, L"BitLocker - confirm",
+                             L"Warning: This run modifies BitLocker", m,
+                             L"Run anyway", L"Cancel", true, true) != IDOK) {
             uiLog(2, L"apply cancelled at the BitLocker warning");
             return;
         }
@@ -957,8 +1260,9 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& selIn,
                                 L"rescue disk.\n\n"
                                 L"Run it anyway?",
                                 bootList.c_str());
-        if (MessageBoxW(hwnd, m.c_str(), L"Boot configuration - confirm",
-                        MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) {
+        if (showScrollDialog(hwnd, L"Boot configuration - confirm",
+                             L"Warning: Boot configuration (BCD) change", m,
+                             L"Run anyway", L"Cancel", true, true) != IDOK) {
             uiLog(2, L"apply cancelled at the boot-configuration warning");
             return;
         }
@@ -972,24 +1276,47 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& selIn,
     // launch, and a non-elevated click has already stopped above. Count only the actions that
     // would otherwise run - one held back by the red opt-in is already named as such.
     bool winreOk = winReGate();
-    int risky = 0;
-    for (const Action* a : sel)
-        if (a->boot == BOOT_RISKY && !winreOk && !(a->tier == TIER_RED && !g.includeRed))
-            ++risky;
-    std::wstring msg = format(L"%s\n\n%d action(s): %d green, %d amber, %d red", what.c_str(),
-                              (int)sel.size(), green, amber, red);
-    if (never > 0) msg += format(L"\n%d will be skipped (boot=never).", never);
+    int risky = 0, stage1Count = 0, stage2Count = 0, cannotCount = 0;
+    for (const Action* a : sel) {
+        if (a->boot == BOOT_NEVER) continue;
+        if (a->tier == TIER_RED && !g.includeRed) continue;
+        if (a->boot == BOOT_RISKY && !winreOk) { ++risky; continue; }
+        DeferClass dc = deferClass(*a);
+        if (dc == DEFER_REBOOT) ++stage2Count;
+        else if (dc == DEFER_CANNOT) ++cannotCount;
+        else ++stage1Count;
+    }
+    std::wstring msg = format(L"%s\n\nSelection: %d action(s) (%d green, %d amber, %d red)",
+                              what.c_str(), (int)sel.size(), green, amber, red);
+    if (never > 0) msg += format(L"\n  - %d skipped (boot=never).", never);
     if (risky > 0)
-        msg += format(L"\n%d will be skipped (boot=risky: Windows RE is unavailable).", risky);
+        msg += format(L"\n  - %d skipped (boot=risky: Windows RE is unavailable).", risky);
+
+    // Clear 2-stage explanation right at the top so the user knows what runs now vs after reboot.
+    if (stage2Count > 0) {
+        msg += format(
+            L"\n\nHOW THIS RUN WORKS (2 STAGES):\n"
+            L"  1. Stage 1 (Now):     %d safe tweak(s) apply immediately while Windows is running.\n"
+            L"  2. Stage 2 (Reboot):  %d driver / filter / locked-service removal(s) are staged safely now\n"
+            L"                        and finished automatically after your next reboot.\n"
+            L"                        Running drivers are NOT unloaded live (avoids BSODs).\n"
+            L"                        Any live tweak blocked by a running component also auto-defers to Stage 2.",
+            stage1Count, stage2Count);
+    } else {
+        msg += format(
+            L"\n\nHOW THIS RUN WORKS:\n"
+            L"  - Stage 1 (Now): %d tweak(s) apply immediately while Windows is running.\n"
+            L"  - If any action is blocked live by a running service/key, it automatically queues for Stage 2 after reboot.",
+            stage1Count);
+    }
+
     if (plain > 4) plainList += format(L" and %d more", plain - 4);
-    msg += L"\n\nA restore point and a journal are created first, so every reversible change can be "
-           L"undone.";
+    msg += L"\n\nSafety: A System Restore point (if enabled) and an undo journal are created first, "
+           L"so every reversible change can be undone.";
     if (riskyCount > 0)
-        msg += format(L"\n\nBSOD-RISK: %d action(s) change driver/filter service "
-                      L"start types or boot/kernel settings (0x7E "
-                      L"SYSTEM_THREAD_EXCEPTION_NOT_HANDLED class). They run LAST, "
-                      L"after a flushed log checkpoint. If the restore point "
-                      L"cannot be created, the run stops before them.",
+        msg += format(L"\n\nDriver / filter notice: %d action(s) touch driver/filter services or "
+                      L"kernel settings. They are processed LAST after a flushed Stage 1 checkpoint "
+                      L"and staged for reboot where applicable.",
                       riskyCount);
     {
         RunLogOptions lo;
@@ -1000,24 +1327,29 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& selIn,
     {
         std::wstring plan = deferredPlanText(sel);
         if (!plan.empty()) msg += L"\n\n" + plan;
-        int cannot = cannotDeferCount(sel);
-        if (cannot > 0)
+        if (cannotCount > 0)
             msg += format(L"\n%d action(s) CANNOT be deferred to reboot (live "
                           L"driver/memory commands) and will run LIVE - you "
-                          L"will be asked separately.", cannot);
+                          L"will be asked separately.", cannotCount);
     }
     msg += g.logFile
-        ? (L"\n\nLog file (write-ahead, flushed before each action):\n" +
+        ? (L"\n\nWrite-ahead log file (flushed before each action):\n  " +
            plannedRunLogPath())
         : L"\n\nLog file is OFF - no crash trail if this run blue-screens. "
-          L"Tick 'Log file' to record one.";
+          L"Open Options and tick 'Log file' to record one.";
     if (plain > 0)
-        msg += format(L"\n\n%d of these cannot be fully undone:\n  %s\n\n"
+        msg += format(L"\n\nNon-undoable items (%d):\n  %s\n"
                       L"They run a command or delete something the journal can only log; a removed "
-                      L"folder comes back empty. AtlasKit will do them anyway and mark each one in "
-                      L"the log.",
+                      L"folder comes back empty. AtlasKit logs each one.",
                       plain, plainList.c_str());
-    if (MessageBoxW(hwnd, msg.c_str(), L"AtlasKit", MB_ICONQUESTION | MB_OKCANCEL) != IDOK) return;
+    std::wstring dlgHeading = stage2Count > 0
+        ? format(L"2-Stage Run: %d apply now (Stage 1), %d finish after reboot (Stage 2)",
+                 stage1Count, stage2Count)
+        : format(L"Review Run: %d action(s) ready to apply", stage1Count + cannotCount);
+    if (showScrollDialog(hwnd, L"AtlasKit - Review & Confirm Run", dlgHeading, msg,
+                         L"Apply Now", L"Cancel", stage2Count > 0 || riskyCount > 0 || red > 0,
+                         false) != IDOK)
+        return;
     if (cannotDeferCount(sel) > 0) {
         std::wstring list;
         for (const Action* a : sel) {
@@ -1028,8 +1360,9 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& selIn,
         std::wstring q = L"These actions CANNOT be deferred to reboot and will "
                          L"run LIVE against running drivers/memory:\n\n" + list +
                          L"\nThis is the 0x7E BSOD class. Run them live anyway?";
-        if (MessageBoxW(hwnd, q.c_str(), L"AtlasKit - cannot defer",
-                        MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) {
+        if (showScrollDialog(hwnd, L"AtlasKit - Cannot Defer Warning",
+                             L"Warning: Live driver/memory actions cannot defer to reboot", q,
+                             L"Run live anyway", L"Cancel", true, true) != IDOK) {
             uiLog(2, L"apply cancelled at the cannot-defer warning");
             return;
         }
@@ -1041,9 +1374,15 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& selIn,
     std::vector<const Action*> runSel = sel;
     bool snapRed = g.includeRed, snapVerbose = g.verbose, snapAllUsers = g.allUsers;
     bool snapRestore = g.makeRestorePoint, snapLogFile = g.logFile;
+    struct PostStage2Info {
+        int applied = 0, failed = 0, skipped = 0;
+        bool cancelled = false;
+        std::vector<DeferredEntry> pending;
+    };
+    auto postInfo = std::make_shared<PostStage2Info>();
     g_suppressWorkerLog.store(true);
     runWorker(hwnd, [runSel, winreOk, snapRed, snapVerbose, snapRestore, snapAllUsers,
-                     snapLogFile, riskyCount]() {
+                     snapLogFile, riskyCount, postInfo]() {
         std::wstring jdir = dataDir() + L"\\journal";
         ensureDir(jdir);
         g.journalPath = newJournalPath(jdir);
@@ -1202,10 +1541,15 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& selIn,
         setProgress(runTotal, runTotal, cancelled ? L"cancelled" : L"done");
         {
             auto pending = deferredEntries();
+            postInfo->applied = g.applied;
+            postInfo->failed = g.failed;
+            postInfo->skipped = skipped;
+            postInfo->cancelled = cancelled;
+            postInfo->pending = pending;
             if (!pending.empty())
-                uiLog(2, format(L"Reboot pending: %d deferred change(s) staged - "
-                                L"reboot to finish them; running drivers/filters "
-                                L"untouched until then (Undo cancels staging "
+                uiLog(2, format(L"Stage 1 done - Reboot pending: %d Stage 2 change(s) staged - "
+                                L"reboot to finish removing drivers/services/locked items; "
+                                L"running drivers untouched until then (Undo cancels staging "
                                 L"before reboot)", (int)pending.size()));
         }
         uiLog(1, format(L"done: applied=%d failed=%d skipped=%d verified=%d verifyFailed=%d%s",
@@ -1214,9 +1558,44 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& selIn,
         if (g.notUndoable)
             uiLog(2, format(L"%d applied change(s) cannot be fully undone - the journal logs them, undo "
                             L"restores what it can (folders come back empty, links are gone)", g.notUndoable));
-        setStatus(format(L"applied %d, failed %d%s - journal: %s", g.applied, g.failed,
+        setStatus(format(L"Stage 1 done: applied %d, failed %d%s%s - journal: %s", g.applied, g.failed,
                          cancelled ? L" (cancelled, partial)" : L"",
+                         postInfo->pending.empty()
+                             ? L""
+                             : format(L" | %d queued for Stage 2 after reboot", (int)postInfo->pending.size()).c_str(),
                          g.journalPath.empty() ? L"none (nothing changed)" : g.journalPath.c_str()));
+    }, [hwnd, postInfo]() {
+        if (!postInfo->cancelled && !postInfo->pending.empty()) {
+            std::wstring body = format(
+                L"Stage 1 (Live) finished:\n"
+                L"  - %d action(s) applied/staged now, %d failed, %d skipped.\n\n"
+                L"Stage 2 (After Reboot) queued (%d item(s)):\n"
+                L"  Drivers, kernel filters, and locked services/keys were NOT unloaded live to keep "
+                L"Windows stable and prevent BSODs.\n"
+                L"  On your next reboot, AtlasKit's post-boot Stage 2 task (AtlasKit-DeferredCleanup) "
+                L"will automatically finish removing/completing these items:\n\n",
+                postInfo->applied, postInfo->failed, postInfo->skipped,
+                (int)postInfo->pending.size());
+            int shown = 0;
+            for (const auto& pe : postInfo->pending) {
+                if (++shown <= 25) {
+                    body += format(L"  - [%s] %s (%s)\n", pe.kind.c_str(),
+                                   pe.target.empty() ? pe.actionId.c_str() : pe.target.c_str(),
+                                   pe.actionId.c_str());
+                }
+            }
+            if ((int)postInfo->pending.size() > 25)
+                body += format(L"  ...and %d more (see Tools -> Deferred queue or --deferred list)\n",
+                               (int)postInfo->pending.size() - 25);
+            body += L"\nWhat to do next:\n"
+                    L"  - Reboot when convenient to complete Stage 2 automatically.\n"
+                    L"  - Or click 'Undo last run' before rebooting if you want to cancel Stage 2.";
+            showScrollDialog(hwnd,
+                L"AtlasKit - Stage 1 Complete (Reboot for Stage 2)",
+                format(L"Stage 1 complete (%d applied) - Reboot to finish %d Stage 2 item(s)",
+                       postInfo->applied, (int)postInfo->pending.size()),
+                body, L"OK (Reboot Later)", nullptr, false, false);
+        }
     });
 }
 
@@ -1249,14 +1628,16 @@ static void doRunRed(HWND hwnd) {
                                 L"where it can be.\n\n"
                                 L"Turn the opt-in on and run them?",
                                 (int)red.size());
-        if (MessageBoxW(hwnd, m.c_str(), L"Run the red tier?",
-                        MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) {
+        if (showScrollDialog(hwnd, L"Run the red tier?",
+                             format(L"Enable opt-in and run %d red-tier action(s)?", (int)red.size()),
+                             m, L"Enable & Run", L"Cancel", true, true) != IDOK) {
             uiLog(2, L"run red tier cancelled at the opt-in question");
             return;
         }
         SendMessageW(g.chkRed, BM_SETCHECK, BST_CHECKED, 0);
         g.includeRed = true;
         settingPut(L"includeRed", L"on");
+        updateOptionsButtonLabel();
         uiLog(2, L"red tier: opt-in turned ON by the Run red tier button (saved as a preference)");
     }
     if (refused)
@@ -1371,7 +1752,10 @@ static void doCleanup(HWND hwnd) {
                 (int)items.size(), fileCount, list.c_str(), lockText.c_str(), held,
                 snapOwned ? L"" : L" unless \"Also delete Windows-owned binaries\" is ticked",
                 permWarn.c_str());
-            if (MessageBoxW(hwnd, msg.c_str(), L"AtlasKit - cleanup", MB_ICONWARNING | MB_OKCANCEL) != IDOK)
+            if (showScrollDialog(hwnd, L"AtlasKit - Cleanup Disabled Services",
+                                 format(L"Delete %d disabled service(s) and %d binary file(s)?",
+                                        (int)items.size(), fileCount),
+                                 msg, L"Delete Now", L"Cancel", true, false) != IDOK)
                 return;
             if (!isAdmin()) {
                 MessageBoxW(hwnd, L"Cleanup needs administrator rights.\nStart AtlasKit elevated.",
@@ -1435,7 +1819,9 @@ static void doUndo(HWND hwnd) {
     }
     std::wstring msg = L"Undo the changes recorded in:\n" + jp + L"\n\nIrreversible items (appx, tasks, "
                        L"deletions) are reported, not re-created.";
-    if (MessageBoxW(hwnd, msg.c_str(), L"AtlasKit", MB_ICONQUESTION | MB_OKCANCEL) != IDOK) return;
+    if (showScrollDialog(hwnd, L"AtlasKit - Undo Last Run",
+                         L"Revert changes from the latest journal?", msg,
+                         L"Undo Run", L"Cancel", false, false) != IDOK) return;
     bool snapVerboseU = g.verbose;
     g_suppressWorkerLog.store(true);
     runWorker(hwnd, [jp, snapVerboseU]() {
@@ -1955,7 +2341,7 @@ static const int TL_SHORTCUTS = 2168, TL_WELCOME = 2169;
 static const int TL_C_PURGE = 2170, TL_C_DEFERRED = 2171, TL_C_DRVSTORE = 2172;
 static const int TL_C_COMPONENT = 2173, TL_C_ACCOUNTS = 2174, TL_C_LANGUAGE = 2175;
 static const int TL_C_EVENTLOG = 2176, TL_C_MAINT = 2177, TL_C_WIM = 2178;
-static const int TL_UNATTENDED = 2179, TL_C_LATENCY = 2180;
+static const int TL_UNATTENDED = 2179, TL_C_LATENCY = 2180, TL_TAB = 2181, TL_PNOTHROTTLE = 2182;
 
 // ---- AtlasKit 1.18.0 Suites modal dialog (Latency, Autoruns, Power, Caches, Network, GPU, Export/Import, Backup) ----
 static const int ST_LOG = 2401, ST_LAT = 2402, ST_AUTO = 2403, ST_PWR = 2404, ST_UNPARK = 2405, ST_PWR_RST = 2406;
@@ -3121,6 +3507,15 @@ static LRESULT CALLBACK AddStartupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         } else if (LOWORD(wp) == IDCANCEL) DestroyWindow(hwnd);
         return 0;
     }
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, g.dark ? C_TEXT : GetSysColor(COLOR_WINDOWTEXT));
+        SetBkColor(dc, g.dark ? C_BG : GetSysColor(COLOR_WINDOW));
+        return (LRESULT)(g.dark ? g.bg : GetSysColorBrush(COLOR_WINDOW));
+    }
+    case WM_DRAWITEM:
+        return g.mainHwnd ? SendMessageW(g.mainHwnd, WM_DRAWITEM, wp, lp) : 0;
     case WM_CLOSE: DestroyWindow(hwnd); return 0;
     case WM_DESTROY: if (gAddSu) gAddSu->closed = true; return 0;
     }
@@ -3223,6 +3618,15 @@ static LRESULT CALLBACK AddVerbProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (LOWORD(wp) == IDCANCEL) DestroyWindow(hwnd);
         return 0;
     }
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, g.dark ? C_TEXT : GetSysColor(COLOR_WINDOWTEXT));
+        SetBkColor(dc, g.dark ? C_BG : GetSysColor(COLOR_WINDOW));
+        return (LRESULT)(g.dark ? g.bg : GetSysColorBrush(COLOR_WINDOW));
+    }
+    case WM_DRAWITEM:
+        return g.mainHwnd ? SendMessageW(g.mainHwnd, WM_DRAWITEM, wp, lp) : 0;
     case WM_CLOSE: DestroyWindow(hwnd); return 0;
     case WM_DESTROY: if (gAddVerb) gAddVerb->closed = true; return 0;
     }
@@ -3260,19 +3664,23 @@ static bool promptAddVerb(HWND parent, AddVerbState& st) {
 }
 
 static void showShortcutsDialog(HWND parent) {
-    MessageBoxW(parent,
-        L"Keyboard shortcuts\n\n"
+    showScrollDialog(parent,
+        L"AtlasKit - Keyboard shortcuts",
+        L"Keyboard shortcuts & accessibility",
         L"F1 - this list\n"
         L"Ctrl+F - jump to the filter box\n"
         L"Ctrl+P - Preview ticked (exact diff, changes nothing)\n"
-        L"Esc - close Tools / centre dialogs (when no run is in flight)\n"
+        L"Esc - close dialogs (when no run is in flight)\n"
         L"Tab / Shift+Tab - move between controls\n"
         L"Space - tick/untick the focused list row\n"
         L"Arrow keys - move in groups, checklist and centre lists\n\n"
+        L"2-Stage Execution:\n"
+        L"  - Stage 1 (Now): safe tweaks apply immediately.\n"
+        L"  - Stage 2 (Reboot): drivers, filters & locked services finish automatically after reboot.\n\n"
         L"Accessibility: every button and checkbox has a text label and a "
-        L"tooltip; Simple mode hides advanced actions; dark/light/system "
-        L"theme and high-contrast palettes are in the main window / Tools.",
-        L"AtlasKit - Keyboard shortcuts", MB_ICONINFORMATION);
+        L"tooltip; Options hides advanced switches until needed; dark/light/system "
+        L"theme and high-contrast palettes are available in Options / Tools.",
+        L"Close", nullptr, false, false);
 }
 
 // First-run welcome wizard: Simple/Advanced, log file, restore point, theme.
@@ -3287,11 +3695,13 @@ static LRESULT CALLBACK WelcomeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
         auto* st = gWelcome;
+        BOOL dark = g.dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         CreateWindowExW(0, L"STATIC",
-            L"Welcome to AtlasKit. Nothing is changed until you tick actions, "
-            L"Preview them, and Apply. Driver/filter changes are always "
-            L"staged for reboot, never done live.",
-            WS_CHILD | WS_VISIBLE, 12, 12, 514, 44, hwnd, nullptr, nullptr, nullptr);
+            L"Welcome to AtlasKit. Nothing changes until you Preview and Apply.\n"
+            L"2-Stage safety: safe tweaks run in Stage 1 now; drivers, filters & "
+            L"locked removals finish automatically in Stage 2 after reboot.",
+            WS_CHILD | WS_VISIBLE, 12, 10, 514, 48, hwnd, nullptr, nullptr, nullptr);
         st->chkSimple = CreateWindowExW(0, L"BUTTON",
             L"Simple mode (big safe actions only; advanced stay in Tools)",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
@@ -3359,6 +3769,15 @@ static LRESULT CALLBACK WelcomeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, g.dark ? C_TEXT : GetSysColor(COLOR_WINDOWTEXT));
+        SetBkColor(dc, g.dark ? C_BG : GetSysColor(COLOR_WINDOW));
+        return (LRESULT)(g.dark ? g.bg : GetSysColorBrush(COLOR_WINDOW));
+    }
+    case WM_DRAWITEM:
+        return g.mainHwnd ? SendMessageW(g.mainHwnd, WM_DRAWITEM, wp, lp) : 0;
     case WM_CLOSE: DestroyWindow(hwnd); return 0;
     case WM_DESTROY:
         if (gWelcome) gWelcome->closed = true;
@@ -4674,14 +5093,43 @@ static void openAboutDialog(HWND parent) {
 
 struct ToolsDlgState {
     HWND mainHwnd = nullptr, dlgHwnd = nullptr;
-    HWND edText = nullptr, chkApplyNow = nullptr, edDriftTime = nullptr;
+    HWND edText = nullptr, tab = nullptr, bRefresh = nullptr, bClose = nullptr;
+    HWND chkApplyNow = nullptr, edDriftTime = nullptr;
     HWND chkKeepFiles = nullptr, chkNoReboot = nullptr, cbHist = nullptr;
     HWND cbLang = nullptr, chkUpdate = nullptr;
+    std::vector<HWND> tabCtls[4];
+    int activeTab = 0;
     std::vector<HistoryItem> history;
     bool applyAfterClose = false;
     bool closed = false;
 };
 static ToolsDlgState* gTl = nullptr;
+
+static void toolsSwitchTab(ToolsDlgState* st, int idx) {
+    if (!st || idx < 0 || idx >= 4) return;
+    st->activeTab = idx;
+    for (int t = 0; t < 4; ++t) {
+        int sw = (t == idx) ? SW_SHOW : SW_HIDE;
+        for (HWND c : st->tabCtls[t])
+            if (c) ShowWindow(c, sw);
+    }
+}
+
+static void layoutToolsDlg(HWND hwnd, ToolsDlgState* st) {
+    if (!st) return;
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int W = rc.right, H = rc.bottom;
+    const int pad = 12, sumH = 156;
+    if (st->edText) MoveWindow(st->edText, pad, pad, W - 2 * pad, sumH, TRUE);
+    int tabY = pad + sumH + 8;
+    int tabH = H - tabY - 48;
+    if (tabH < 280) tabH = 280;
+    if (st->tab) MoveWindow(st->tab, pad, tabY, W - 2 * pad, tabH, TRUE);
+    int footY = H - 38;
+    if (st->bRefresh) MoveWindow(st->bRefresh, pad, footY, 168, 28, TRUE);
+    if (st->bClose) MoveWindow(st->bClose, W - pad - 120, footY, 120, 28, TRUE);
+}
 
 static void refreshToolsSummary(ToolsDlgState* st) {
     auto txt = std::make_shared<std::wstring>();
@@ -4768,159 +5216,215 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
         st->edText = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                      WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
-                                     12, 12, 780, 228, hwnd, (HMENU)TL_TEXT, nullptr, nullptr);
+                                     12, 12, 780, 170, hwnd, (HMENU)TL_TEXT, nullptr, nullptr);
 
-        // Row 1: Presets + apply-now checkbox + Refresh
-        st->chkApplyNow = CreateWindowExW(0, L"BUTTON", L"Apply preset immediately (otherwise load into checklist)",
-                                          WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 12, 248, 430, 22,
-                                          hwnd, (HMENU)TL_APPLY_NOW, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Refresh HW / Score", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                        632, 244, 160, 26, hwnd, (HMENU)TL_REFRESH, nullptr, nullptr);
+        st->tab = CreateWindowExW(0, WC_TABCONTROLW, L"",
+                                  WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_TABS,
+                                  12, 190, 780, 360, hwnd, (HMENU)TL_TAB, nullptr, nullptr);
+        const wchar_t* tabNames[4] = {
+            L"Presets & Quick Actions", L"System Centres",
+            L"Maintenance & History", L"Profiles & Settings"
+        };
+        for (int i = 0; i < 4; ++i) {
+            TCITEMW ti{};
+            ti.mask = TCIF_TEXT;
+            ti.pszText = const_cast<wchar_t*>(tabNames[i]);
+            TabCtrl_InsertItem(st->tab, i, &ti);
+        }
 
-        CreateWindowExW(0, L"BUTTON", L"Preset: Starter",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  276, 188, 30, hwnd, (HMENU)TL_PSTARTER, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Preset: Gaming/FPS",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 208, 276, 188, 30, hwnd, (HMENU)TL_PGAMING,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Preset: Privacy/AI",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 404, 276, 188, 30, hwnd, (HMENU)TL_PPRIV,    nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Preset: Debloat",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 600, 276, 192, 30, hwnd, (HMENU)TL_PDEBLOAT, nullptr, nullptr);
+        auto add = [&](int tabIdx, HWND h) -> HWND {
+            if (h && tabIdx >= 0 && tabIdx < 4) st->tabCtls[tabIdx].push_back(h);
+            return h;
+        };
+        const int tx = 24, ty = 212;
 
-        // Row 2: Quick Actions & Diagnostics (UCPD, Diagnose, Snapshot, Dead Records)
-        CreateWindowExW(0, L"BUTTON", L"Remove UCPD.sys",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  314, 188, 30, hwnd, (HMENU)TL_UCPD,    nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Diagnose System",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 208, 314, 188, 30, hwnd, (HMENU)TL_DIAG,    nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Snapshot Verify",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 404, 314, 188, 30, hwnd, (HMENU)TL_SNAP,    nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Cleanup Dead Records", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 600, 314, 192, 30, hwnd, (HMENU)TL_DEADREC, nullptr, nullptr);
+        // ---- Tab 0: Presets & Quick Actions ----
+        st->chkApplyNow = add(0, CreateWindowExW(0, L"BUTTON",
+            L"Apply preset immediately (otherwise load into checklist)",
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, tx, ty, 440, 22,
+            hwnd, (HMENU)TL_APPLY_NOW, nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Preset: Starter",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx,       ty + 30, 146, 30, hwnd, (HMENU)TL_PSTARTER,     nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Preset: Gaming/FPS",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 152, ty + 30, 146, 30, hwnd, (HMENU)TL_PGAMING,      nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Preset: Privacy/AI",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 304, ty + 30, 146, 30, hwnd, (HMENU)TL_PPRIV,        nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Preset: Debloat",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 456, ty + 30, 146, 30, hwnd, (HMENU)TL_PDEBLOAT,     nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Preset: No Throttle", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 608, ty + 30, 148, 30, hwnd, (HMENU)TL_PNOTHROTTLE,  nullptr, nullptr));
 
-        // Row 2b: WRP / WFP / Windows Firewall quick selectors (red tier, journalled)
-        CreateWindowExW(0, L"BUTTON", L"Disable WRP",              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  352, 188, 30, hwnd, (HMENU)TL_WRP,      nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Disable WFP",              WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 208, 352, 188, 30, hwnd, (HMENU)TL_WFP,      nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Disable Firewall",         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 404, 352, 188, 30, hwnd, (HMENU)TL_FW,       nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Disable WRP + WFP + FW",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 600, 352, 192, 30, hwnd, (HMENU)TL_ALL_PROT, nullptr, nullptr);
+        add(0, CreateWindowExW(0, L"BUTTON", L"Remove UCPD.sys",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx,       ty + 72, 184, 30, hwnd, (HMENU)TL_UCPD,    nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Diagnose System",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 190, ty + 72, 184, 30, hwnd, (HMENU)TL_DIAG,    nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Snapshot Verify",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 380, ty + 72, 184, 30, hwnd, (HMENU)TL_SNAP,    nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Cleanup Dead Records", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 570, ty + 72, 186, 30, hwnd, (HMENU)TL_DEADREC, nullptr, nullptr));
 
-        // Row 3: Daily Drift Check + System Restore Policy
-        CreateWindowExW(0, L"STATIC", L"Daily Drift Check:", WS_CHILD | WS_VISIBLE, 12, 396, 118, 22, hwnd, nullptr, nullptr, nullptr);
-        st->edDriftTime = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"07:30",
-                                          WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 134, 392, 66, 26,
-                                          hwnd, (HMENU)TL_DRIFT_TIME, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Enable",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 206, 392, 88, 26, hwnd, (HMENU)TL_DRIFT_ON,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Disable", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 300, 392, 88, 26, hwnd, (HMENU)TL_DRIFT_OFF, nullptr, nullptr);
+        add(0, CreateWindowExW(0, L"BUTTON", L"Disable WRP",            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx,       ty + 112, 184, 30, hwnd, (HMENU)TL_WRP,      nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Disable WFP",            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 190, ty + 112, 184, 30, hwnd, (HMENU)TL_WFP,      nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Disable Firewall",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 380, ty + 112, 184, 30, hwnd, (HMENU)TL_FW,       nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Disable WRP + WFP + FW", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 570, ty + 112, 186, 30, hwnd, (HMENU)TL_ALL_PROT, nullptr, nullptr));
 
-        CreateWindowExW(0, L"STATIC", L"System Restore Policy:", WS_CHILD | WS_VISIBLE, 412, 396, 148, 22, hwnd, nullptr, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Disable SR", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 566, 392, 110, 26, hwnd, (HMENU)TL_SR_OFF, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Enable SR",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 682, 392, 110, 26, hwnd, (HMENU)TL_SR_ON,  nullptr, nullptr);
+        add(0, CreateWindowExW(0, L"BUTTON",
+            L"Remove all scanning & logging (Windows + browsers) - tick full set",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx, ty + 154, 756, 30, hwnd,
+            (HMENU)TL_NOSCAN, nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON",
+            L"Disable Mark of the Web blocking (Winaero-style) - tick set",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx, ty + 194, 374, 30, hwnd,
+            (HMENU)TL_MOTW, nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON",
+            L"Strip Mark of the Web from a folder...",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 382, ty + 194, 374, 30, hwnd,
+            (HMENU)TL_STRIPMOTW, nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"STATIC",
+            L"Tip: Safe tweaks apply immediately in Stage 1. Drivers, filters & locked removals finish automatically in Stage 2 after reboot.",
+            WS_CHILD | WS_VISIBLE, tx, ty + 236, 756, 22, hwnd, nullptr, nullptr, nullptr));
 
-        // Row 4: Cleanup advanced options (saved to settings.conf)
-        st->chkKeepFiles = CreateWindowExW(0, L"BUTTON", L"Cleanup: keep service binaries (--keep-service-files)",
-                                           WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 12, 428, 380, 22,
-                                           hwnd, (HMENU)TL_KEEP_FILES, nullptr, nullptr);
+        // ---- Tab 1: System Centres (compact 5-row x 6-col grid) ----
+        const int cw1 = 121, ch1 = 30, cgx = 6, cgy = 38;
+        auto cbtn = [&](int col, int row, const wchar_t* label, int cid) {
+            add(1, CreateWindowExW(0, L"BUTTON", label,
+                WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+                tx + col * (cw1 + cgx), ty + 4 + row * cgy, cw1, ch1,
+                hwnd, (HMENU)(INT_PTR)cid, nullptr, nullptr));
+        };
+        cbtn(0, 0, L"Startup Manager...",    TL_C_STARTUP);
+        cbtn(1, 0, L"Cleanup Centre...",     TL_C_CLEANUP);
+        cbtn(2, 0, L"App Restore...",        TL_C_APPS);
+        cbtn(3, 0, L"Registry Orphans...",   TL_C_REG);
+        cbtn(4, 0, L"Context Menu...",       TL_C_CTX);
+        cbtn(5, 0, L"Services Auto...",      TL_C_SVC);
+
+        cbtn(0, 1, tr(L"restore_points").c_str(), TL_C_RESTORE);
+        cbtn(1, 1, tr(L"tasks_centre").c_str(),   TL_C_TASKS);
+        cbtn(2, 1, tr(L"firewall_hosts").c_str(), TL_C_FW);
+        cbtn(3, 1, tr(L"disk_analyzer").c_str(),  TL_C_DISK);
+        cbtn(4, 1, tr(L"privacy_dash").c_str(),   TL_C_PRIV);
+        cbtn(5, 1, tr(L"offline_image").c_str(),  TL_OFFLINE);
+
+        cbtn(0, 2, L"Autoruns (live)...",    TL_C_AUTORUNS);
+        cbtn(1, 2, L"Drivers & filters...",  TL_C_DRIVERS);
+        cbtn(2, 2, L"Crash centre...",       TL_C_CRASHES);
+        cbtn(3, 2, L"Registry snapshots...", TL_C_REGSNAP);
+        cbtn(4, 2, L"Deferred queue...",     TL_C_DEFERRED);
+        cbtn(5, 2, L"Latency / lag...",      TL_C_LATENCY);
+
+        cbtn(0, 3, L"Windows Update...",     TL_C_WU);
+        cbtn(1, 3, L"Power centre...",       TL_C_POWER);
+        cbtn(2, 3, L"Network centre...",     TL_C_NETWORK);
+        cbtn(3, 3, L"Health centre...",      TL_C_HEALTH);
+        cbtn(4, 3, L"App bundles...",        TL_C_BUNDLES);
+        cbtn(5, 3, L"Verb builder...",       TL_C_VERBS);
+
+        cbtn(0, 4, L"Purge disabled...",     TL_C_PURGE);
+        cbtn(1, 4, L"Driver store...",       TL_C_DRVSTORE);
+        cbtn(2, 4, L"Component store...",    TL_C_COMPONENT);
+        cbtn(3, 4, L"Accounts & UAC...",     TL_C_ACCOUNTS);
+        cbtn(4, 4, L"Language/kbd...",       TL_C_LANGUAGE);
+        cbtn(5, 4, L"Event log...",          TL_C_EVENTLOG);
+
+        cbtn(0, 5, L"Maintenance...",        TL_C_MAINT);
+        cbtn(1, 5, L"install.wim (DISM)...", TL_C_WIM);
+        cbtn(2, 5, L"Search / favourites...",TL_C_SEARCH);
+        cbtn(3, 5, L"Direct I/O Opt...",     TL_DIRECTIO);
+        cbtn(4, 5, L"System Suites...",      TL_SUITES);
+        cbtn(5, 5, L"Optimization...",       TL_C_OPT);
+
+        // ---- Tab 2: Maintenance & History ----
+        add(2, CreateWindowExW(0, L"STATIC", L"Daily Drift Check:", WS_CHILD, tx, ty + 8, 118, 22, hwnd, nullptr, nullptr, nullptr));
+        st->edDriftTime = add(2, CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"07:30",
+                                          WS_CHILD | ES_AUTOHSCROLL, tx + 122, ty + 4, 66, 26,
+                                          hwnd, (HMENU)TL_DRIFT_TIME, nullptr, nullptr));
+        add(2, CreateWindowExW(0, L"BUTTON", L"Enable",  WS_CHILD | BS_PUSHBUTTON, tx + 194, ty + 4, 88, 26, hwnd, (HMENU)TL_DRIFT_ON,  nullptr, nullptr));
+        add(2, CreateWindowExW(0, L"BUTTON", L"Disable", WS_CHILD | BS_PUSHBUTTON, tx + 288, ty + 4, 88, 26, hwnd, (HMENU)TL_DRIFT_OFF, nullptr, nullptr));
+
+        add(2, CreateWindowExW(0, L"STATIC", L"System Restore Policy:", WS_CHILD, tx + 392, ty + 8, 144, 22, hwnd, nullptr, nullptr, nullptr));
+        add(2, CreateWindowExW(0, L"BUTTON", L"Disable SR", WS_CHILD | BS_PUSHBUTTON, tx + 540, ty + 4, 104, 26, hwnd, (HMENU)TL_SR_OFF, nullptr, nullptr));
+        add(2, CreateWindowExW(0, L"BUTTON", L"Enable SR",  WS_CHILD | BS_PUSHBUTTON, tx + 650, ty + 4, 106, 26, hwnd, (HMENU)TL_SR_ON,  nullptr, nullptr));
+
+        st->chkKeepFiles = add(2, CreateWindowExW(0, L"BUTTON", L"Cleanup: keep service binaries (--keep-service-files)",
+                                           WS_CHILD | BS_AUTOCHECKBOX, tx, ty + 46, 374, 22,
+                                           hwnd, (HMENU)TL_KEEP_FILES, nullptr, nullptr));
         SendMessageW(st->chkKeepFiles, BM_SETCHECK, g.keepFiles ? BST_CHECKED : BST_UNCHECKED, 0);
-        st->chkNoReboot = CreateWindowExW(0, L"BUTTON", L"Cleanup: do not queue locked files for reboot (--no-reboot-delete)",
-                                          WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 404, 428, 390, 22,
-                                          hwnd, (HMENU)TL_NO_REBOOT, nullptr, nullptr);
+        st->chkNoReboot = add(2, CreateWindowExW(0, L"BUTTON", L"Cleanup: do not queue locked files for reboot (--no-reboot-delete)",
+                                          WS_CHILD | BS_AUTOCHECKBOX, tx + 380, ty + 46, 380, 22,
+                                          hwnd, (HMENU)TL_NO_REBOOT, nullptr, nullptr));
         SendMessageW(st->chkNoReboot, BM_SETCHECK, g.noRebootDelete ? BST_CHECKED : BST_UNCHECKED, 0);
 
-        // Row 5: Change History selector + Undo Selected Journal
-        CreateWindowExW(0, L"STATIC", L"History:", WS_CHILD | WS_VISIBLE, 12, 464, 56, 22, hwnd, nullptr, nullptr, nullptr);
-        st->cbHist = CreateWindowExW(0, L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                     72, 460, 430, 200, hwnd, (HMENU)TL_HIST_CB, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Undo Selected",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 508, 460, 140, 26, hwnd, (HMENU)TL_HIST_UNDO, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Refresh History", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 654, 460, 138, 26, hwnd, (HMENU)TL_HIST_REF,  nullptr, nullptr);
+        add(2, CreateWindowExW(0, L"STATIC", L"Journal History:", WS_CHILD, tx, ty + 88, 102, 22, hwnd, nullptr, nullptr, nullptr));
+        st->cbHist = add(2, CreateWindowExW(0, L"COMBOBOX", nullptr, WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                     tx + 106, ty + 84, 370, 200, hwnd, (HMENU)TL_HIST_CB, nullptr, nullptr));
+        add(2, CreateWindowExW(0, L"BUTTON", L"Undo Selected",   WS_CHILD | BS_PUSHBUTTON, tx + 482, ty + 84, 134, 26, hwnd, (HMENU)TL_HIST_UNDO, nullptr, nullptr));
+        add(2, CreateWindowExW(0, L"BUTTON", L"Refresh History", WS_CHILD | BS_PUSHBUTTON, tx + 622, ty + 84, 134, 26, hwnd, (HMENU)TL_HIST_REF,  nullptr, nullptr));
 
-        // Row 6: Direct I/O Optimizer, 1.18 Suites, Extract Profiles, Clear Standby RAM, Close
-        CreateWindowExW(0, L"BUTTON", L"Direct I/O Optimizer...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  500, 164, 32, hwnd, (HMENU)TL_DIRECTIO, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"System Suites...",        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 182, 500, 150, 32, hwnd, (HMENU)TL_SUITES,   nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Extract Profiles...",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 338, 500, 156, 32, hwnd, (HMENU)TL_EXTPROF,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", tr(L"standby").c_str(),       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 500, 500, 156, 32, hwnd, (HMENU)TL_STANDBY,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Close",                   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 662, 500, 130, 32, hwnd, (HMENU)TL_CLOSE,    nullptr, nullptr);
+        add(2, CreateWindowExW(0, L"BUTTON", tr(L"standby").c_str(), WS_CHILD | BS_PUSHBUTTON, tx,       ty + 132, 184, 30, hwnd, (HMENU)TL_STANDBY,    nullptr, nullptr));
+        add(2, CreateWindowExW(0, L"BUTTON", L"Deferred queue...",   WS_CHILD | BS_PUSHBUTTON, tx + 190, ty + 132, 184, 30, hwnd, (HMENU)TL_C_DEFERRED, nullptr, nullptr));
+        add(2, CreateWindowExW(0, L"BUTTON", L"Direct I/O Opt...",   WS_CHILD | BS_PUSHBUTTON, tx + 380, ty + 132, 184, 30, hwnd, (HMENU)TL_DIRECTIO,   nullptr, nullptr));
+        add(2, CreateWindowExW(0, L"BUTTON", L"System Suites...",    WS_CHILD | BS_PUSHBUTTON, tx + 570, ty + 132, 186, 30, hwnd, (HMENU)TL_SUITES,     nullptr, nullptr));
 
-        // Row 7 (1.23 centres): startup, cleanup, apps, registry, context, services
-        CreateWindowExW(0, L"BUTTON", L"Startup Manager...",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  540, 124, 32, hwnd, (HMENU)TL_C_STARTUP, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Cleanup Centre...",    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 142, 540, 124, 32, hwnd, (HMENU)TL_C_CLEANUP, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"App Restore...",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 272, 540, 124, 32, hwnd, (HMENU)TL_C_APPS,    nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Registry Orphans...",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 402, 540, 130, 32, hwnd, (HMENU)TL_C_REG,     nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Context Menu...",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 538, 540, 124, 32, hwnd, (HMENU)TL_C_CTX,     nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Services Auto...",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 668, 540, 124, 32, hwnd, (HMENU)TL_C_SVC,     nullptr, nullptr);
-        // Row 8 (1.23): optimization dialog, settings export/import, about
-        CreateWindowExW(0, L"BUTTON", L"Optimization...",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  578, 164, 32, hwnd, (HMENU)TL_C_OPT,   nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Export Settings...",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 182, 578, 164, 32, hwnd, (HMENU)TL_EXP_SET, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Import Settings...",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 352, 578, 164, 32, hwnd, (HMENU)TL_IMP_SET, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"About AtlasKit",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 522, 578, 164, 32, hwnd, (HMENU)TL_ABOUT,   nullptr, nullptr);
-        CreateWindowExW(0, L"STATIC", L"Shternware by Merkosoft - Software that shines.",
-                        WS_CHILD | WS_VISIBLE, 692, 586, 100, 28, hwnd, nullptr, nullptr, nullptr);
-        // Row 9 (1.24 centres): restore points, tasks, firewall+hosts, disk, privacy, offline
-        CreateWindowExW(0, L"BUTTON", tr(L"restore_points").c_str(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  616, 124, 32, hwnd, (HMENU)TL_C_RESTORE, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", tr(L"tasks_centre").c_str(),   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 142, 616, 124, 32, hwnd, (HMENU)TL_C_TASKS,   nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", tr(L"firewall_hosts").c_str(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 272, 616, 124, 32, hwnd, (HMENU)TL_C_FW,      nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", tr(L"disk_analyzer").c_str(),  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 402, 616, 130, 32, hwnd, (HMENU)TL_C_DISK,    nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", tr(L"privacy_dash").c_str(),   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 538, 616, 124, 32, hwnd, (HMENU)TL_C_PRIV,    nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", tr(L"offline_image").c_str(),  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 668, 616, 124, 32, hwnd, (HMENU)TL_OFFLINE,   nullptr, nullptr);
-        // Row 10 (1.24): update check, HTML report, language picker, startup update opt-in
-        CreateWindowExW(0, L"BUTTON", tr(L"check_update").c_str(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12, 654, 164, 32, hwnd, (HMENU)TL_UPDATE, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"HTML Report", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 182, 654, 130, 32, hwnd, (HMENU)TL_HTML, nullptr, nullptr);
-        CreateWindowExW(0, L"STATIC", tr(L"language").c_str(), WS_CHILD | WS_VISIBLE, 322, 662, 70, 20, hwnd, nullptr, nullptr, nullptr);
-        st->cbLang = CreateWindowExW(0, L"COMBOBOX", nullptr,
-                                     WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                     396, 656, 150, 120, hwnd, (HMENU)TL_LANG_CB, nullptr, nullptr);
+        // ---- Tab 3: Profiles & Settings ----
+        add(3, CreateWindowExW(0, L"BUTTON", L"Save checked as custom profile (+ bundle)",     WS_CHILD | BS_PUSHBUTTON, tx,       ty + 4,  374, 30, hwnd, (HMENU)TL_SAVE_CUSTOM,   nullptr, nullptr));
+        add(3, CreateWindowExW(0, L"BUTTON", L"Import custom profile (.akprofile / .conf)...", WS_CHILD | BS_PUSHBUTTON, tx + 382, ty + 4,  374, 30, hwnd, (HMENU)TL_IMPORT_CUSTOM, nullptr, nullptr));
+
+        add(3, CreateWindowExW(0, L"BUTTON", L"Extract Profiles...",    WS_CHILD | BS_PUSHBUTTON, tx,       ty + 44, 184, 30, hwnd, (HMENU)TL_EXTPROF,     nullptr, nullptr));
+        add(3, CreateWindowExW(0, L"BUTTON", L"Exact diff export",      WS_CHILD | BS_PUSHBUTTON, tx + 190, ty + 44, 184, 30, hwnd, (HMENU)TL_DIFF_EXPORT, nullptr, nullptr));
+        add(3, CreateWindowExW(0, L"BUTTON", L"HTML Report",            WS_CHILD | BS_PUSHBUTTON, tx + 380, ty + 44, 184, 30, hwnd, (HMENU)TL_HTML,        nullptr, nullptr));
+        add(3, CreateWindowExW(0, L"BUTTON", L"Write unattended file",  WS_CHILD | BS_PUSHBUTTON, tx + 570, ty + 44, 186, 30, hwnd, (HMENU)TL_UNATTENDED,  nullptr, nullptr));
+
+        add(3, CreateWindowExW(0, L"BUTTON", L"Export Settings...",     WS_CHILD | BS_PUSHBUTTON, tx,       ty + 84, 184, 30, hwnd, (HMENU)TL_EXP_SET,     nullptr, nullptr));
+        add(3, CreateWindowExW(0, L"BUTTON", L"Import Settings...",     WS_CHILD | BS_PUSHBUTTON, tx + 190, ty + 84, 184, 30, hwnd, (HMENU)TL_IMP_SET,     nullptr, nullptr));
+        add(3, CreateWindowExW(0, L"BUTTON", tr(L"check_update").c_str(), WS_CHILD | BS_PUSHBUTTON, tx + 380, ty + 84, 184, 30, hwnd, (HMENU)TL_UPDATE,    nullptr, nullptr));
+        add(3, CreateWindowExW(0, L"BUTTON", L"About AtlasKit",         WS_CHILD | BS_PUSHBUTTON, tx + 570, ty + 84, 186, 30, hwnd, (HMENU)TL_ABOUT,       nullptr, nullptr));
+
+        add(3, CreateWindowExW(0, L"STATIC", tr(L"language").c_str(), WS_CHILD, tx, ty + 130, 76, 20, hwnd, nullptr, nullptr, nullptr));
+        st->cbLang = add(3, CreateWindowExW(0, L"COMBOBOX", nullptr,
+                                     WS_CHILD | CBS_DROPDOWNLIST,
+                                     tx + 80, ty + 126, 160, 120, hwnd, (HMENU)TL_LANG_CB, nullptr, nullptr));
         SendMessageW(st->cbLang, CB_ADDSTRING, 0, (LPARAM)L"English");
         SendMessageW(st->cbLang, CB_ADDSTRING, 0, (LPARAM)L"Русский");
         SendMessageW(st->cbLang, CB_ADDSTRING, 0, (LPARAM)L"עברית");
         SendMessageW(st->cbLang, CB_SETCURSEL, (WPARAM)currentLanguage(), 0);
-        st->chkUpdate = CreateWindowExW(0, L"BUTTON",
+        st->chkUpdate = add(3, CreateWindowExW(0, L"BUTTON",
                                         L"Check for updates at startup (off by default)",
-                                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                        556, 660, 240, 22, hwnd, (HMENU)TL_CHK_UPDATE,
-                                        nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON",
-                        L"Remove all scanning & logging (Windows + browsers) - tick full set",
-                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12, 692, 780, 32, hwnd,
-                        (HMENU)TL_NOSCAN, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON",
-                        L"Disable Mark of the Web blocking (Winaero-style) - tick set",
-                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12, 730, 386, 32, hwnd,
-                        (HMENU)TL_MOTW, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON",
-                        L"Strip Mark of the Web from a folder...",
-                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 406, 730, 386, 32, hwnd,
-                        (HMENU)TL_STRIPMOTW, nullptr, nullptr);
-        // Row 11 (1.25 centres): autoruns, drivers, crashes, snapshots, search
-        CreateWindowExW(0, L"BUTTON", L"Autoruns (live)...",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12,  768, 124, 32, hwnd, (HMENU)TL_C_AUTORUNS, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Drivers & filters...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 142, 768, 124, 32, hwnd, (HMENU)TL_C_DRIVERS,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Crash centre...",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 272, 768, 124, 32, hwnd, (HMENU)TL_C_CRASHES,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Registry snapshots...",WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 402, 768, 130, 32, hwnd, (HMENU)TL_C_REGSNAP,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Search / favourites...",WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 538, 768, 124, 32, hwnd, (HMENU)TL_C_SEARCH,   nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Exact diff export",    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 668, 768, 124, 32, hwnd, (HMENU)TL_DIFF_EXPORT, nullptr, nullptr);
-        // Row 12 (1.25): custom profile builder
-        CreateWindowExW(0, L"BUTTON", L"Save checked as custom profile (+ bundle)", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 12, 806, 386, 32, hwnd, (HMENU)TL_SAVE_CUSTOM, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Import custom profile (.akprofile / .conf)...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 406, 806, 386, 32, hwnd, (HMENU)TL_IMPORT_CUSTOM, nullptr, nullptr);
-        // Row 13 (1.26 centres): update, power, network, health, bundles, verbs
-        CreateWindowExW(0, L"BUTTON", L"Windows Update...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 12,  844, 124, 32, hwnd, (HMENU)TL_C_WU,      nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Power centre...",   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 142, 844, 124, 32, hwnd, (HMENU)TL_C_POWER,   nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Network centre...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 272, 844, 124, 32, hwnd, (HMENU)TL_C_NETWORK, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Health centre...",  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 402, 844, 130, 32, hwnd, (HMENU)TL_C_HEALTH,  nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"App bundles...",    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 538, 844, 124, 32, hwnd, (HMENU)TL_C_BUNDLES, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Verb builder...",   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 668, 844, 124, 32, hwnd, (HMENU)TL_C_VERBS,   nullptr, nullptr);
-        // Row 14 (1.26): shortcuts + welcome wizard re-open
-        CreateWindowExW(0, L"BUTTON", L"Keyboard shortcuts (F1)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 12, 882, 386, 32, hwnd, (HMENU)TL_SHORTCUTS, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Welcome wizard (Simple/log/theme)...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 406, 882, 386, 32, hwnd, (HMENU)TL_WELCOME, nullptr, nullptr);
-        // Row 15 (1.27 centres): purge, deferred, driver store, component, accounts, language
-        CreateWindowExW(0, L"BUTTON", L"Purge disabled...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 12,  920, 124, 32, hwnd, (HMENU)TL_C_PURGE, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Deferred queue...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 142, 920, 124, 32, hwnd, (HMENU)TL_C_DEFERRED, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Driver store...",   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 272, 920, 124, 32, hwnd, (HMENU)TL_C_DRVSTORE, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Component store...",WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 402, 920, 130, 32, hwnd, (HMENU)TL_C_COMPONENT, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Accounts & UAC...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 538, 920, 124, 32, hwnd, (HMENU)TL_C_ACCOUNTS, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Language/kbd...",   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 668, 920, 124, 32, hwnd, (HMENU)TL_C_LANGUAGE, nullptr, nullptr);
-        // Row 16 (1.27): event log, maintenance, WIM, unattended write
-        CreateWindowExW(0, L"BUTTON", L"Event log...",      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 12,  958, 124, 32, hwnd, (HMENU)TL_C_EVENTLOG, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Maintenance...",    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 142, 958, 124, 32, hwnd, (HMENU)TL_C_MAINT, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"install.wim (DISM)...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 272, 958, 180, 32, hwnd, (HMENU)TL_C_WIM, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Write unattended file", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 458, 958, 160, 32, hwnd, (HMENU)TL_UNATTENDED, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Latency / lag...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 624, 958, 168, 32, hwnd, (HMENU)TL_C_LATENCY, nullptr, nullptr);
+                                        WS_CHILD | BS_AUTOCHECKBOX,
+                                        tx + 260, ty + 128, 320, 22, hwnd, (HMENU)TL_CHK_UPDATE,
+                                        nullptr, nullptr));
         SendMessageW(st->chkUpdate, BM_SETCHECK,
                      lower(settingGet(L"updateCheck", L"off")) == L"on" ? BST_CHECKED
                                                                         : BST_UNCHECKED, 0);
 
+        add(3, CreateWindowExW(0, L"BUTTON", L"Keyboard shortcuts (F1)", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, tx, ty + 168, 374, 30, hwnd, (HMENU)TL_SHORTCUTS, nullptr, nullptr));
+        add(3, CreateWindowExW(0, L"BUTTON", L"Welcome wizard (Simple/log/theme)...", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, tx + 382, ty + 168, 374, 30, hwnd, (HMENU)TL_WELCOME, nullptr, nullptr));
+        add(3, CreateWindowExW(0, L"STATIC", L"Shternware by Merkosoft - Software that shines.",
+                               WS_CHILD, tx, ty + 210, 420, 22, hwnd, nullptr, nullptr, nullptr));
+
+        // Footer buttons (always visible)
+        st->bRefresh = CreateWindowExW(0, L"BUTTON", L"Refresh HW / Score", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                       12, 560, 168, 28, hwnd, (HMENU)TL_REFRESH, nullptr, nullptr);
+        st->bClose = CreateWindowExW(0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                     672, 560, 120, 28, hwnd, (HMENU)TL_CLOSE, nullptr, nullptr);
+
         for (HWND c = GetWindow(hwnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
             SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
+        if (g.dark) SetWindowTheme(st->edText, L"DarkMode_Explorer", nullptr);
         themeButtons(hwnd);
+        toolsSwitchTab(st, 0);
+        layoutToolsDlg(hwnd, st);
         refreshToolsSummary(st);
         refreshToolsHistory(st);
+        return 0;
+    }
+    case WM_SIZE:
+        layoutToolsDlg(hwnd, gTl);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        auto* mm = (MINMAXINFO*)lp;
+        mm->ptMinTrackSize.x = 816;
+        mm->ptMinTrackSize.y = 540;
+        return 0;
+    }
+    case WM_NOTIFY: {
+        auto* nm = (LPNMHDR)lp;
+        if (gTl && nm->idFrom == TL_TAB && nm->code == TCN_SELCHANGE) {
+            int sel = TabCtrl_GetCurSel(gTl->tab);
+            toolsSwitchTab(gTl, sel);
+            return 0;
+        }
         return 0;
     }
     case WM_COMMAND: {
@@ -4929,10 +5433,11 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         bool runNow = SendMessageW(st->chkApplyNow, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (id == TL_CLOSE)   { if (blockCloseWhileBusy(hwnd)) return 0; DestroyWindow(hwnd); return 0; }
         if (id == TL_REFRESH) { refreshToolsSummary(st); return 0; }
-        if (id == TL_PSTARTER) { applyPresetSelection(hwnd, L"starter", runNow); return 0; }
-        if (id == TL_PGAMING)  { applyPresetSelection(hwnd, L"gaming",  runNow); return 0; }
-        if (id == TL_PPRIV)    { applyPresetSelection(hwnd, L"privacy", runNow); return 0; }
-        if (id == TL_PDEBLOAT) { applyPresetSelection(hwnd, L"debloat", runNow); return 0; }
+        if (id == TL_PSTARTER)    { applyPresetSelection(hwnd, L"starter",    runNow); return 0; }
+        if (id == TL_PGAMING)     { applyPresetSelection(hwnd, L"gaming",     runNow); return 0; }
+        if (id == TL_PPRIV)       { applyPresetSelection(hwnd, L"privacy",    runNow); return 0; }
+        if (id == TL_PDEBLOAT)    { applyPresetSelection(hwnd, L"debloat",    runNow); return 0; }
+        if (id == TL_PNOTHROTTLE) { applyPresetSelection(hwnd, L"nothrottle", runNow); return 0; }
         if (id == TL_STANDBY)  { doStandbyFlush(hwnd); return 0; }
         if (id == TL_DIRECTIO) { openDirectIoDialog(hwnd); refreshToolsSummary(st); return 0; }
         if (id == TL_SUITES)   { openSuitesDialog(hwnd); refreshToolsSummary(st); return 0; }
@@ -4945,15 +5450,17 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (id == TL_C_OPT)     { openOptimizationDialog(hwnd); return 0; }
         if (id == TL_ABOUT)     { openAboutDialog(hwnd); return 0; }
         if (id == TL_NOSCAN) {
-            if (MessageBoxW(hwnd,
+            if (showScrollDialog(hwnd,
+                    L"AtlasKit - Remove all scanning & logging",
+                    L"Warning: Disables malware & phishing scanning (RED tier)",
                     L"Tick the full scanning/logging removal set?\n\n"
                     L"This includes RED-tier actions: Defender real-time/cloud/"
                     L"behaviour scanning, SmartScreen and browser Safe Browsing "
                     L"are turned OFF. You lose malware/phishing protection until "
-                    L"you Undo. Nothing runs until you Apply checked in the main "
-                    L"window (Preview first).",
-                    L"AtlasKit - Remove all scanning & logging",
-                    MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                    L"you Undo.\n\n"
+                    L"Nothing runs until you Preview and Apply checked in the main "
+                    L"window. Drivers and locked removals finish in Stage 2 after reboot.",
+                    L"Tick Set", L"Cancel", true, true) != IDOK)
                 return 0;
             int ticked = 0;
             for (const auto& a : g.m.actions) {
@@ -5578,15 +6085,25 @@ static void openToolsDialog(HWND parent) {
     ToolsDlgState st;
     st.mainHwnd = parent;
     gTl = &st;
-    RECT pr{};
+    RECT pr{}, wa{0, 0, 1280, 800};
     GetWindowRect(parent, &pr);
-    int w = 820, h = 1058;
+    HMONITOR mon = MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) wa = mi.rcWork;
+    else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int w = 824, h = 640;
+    if (w > (wa.right - wa.left) - 24) w = (wa.right - wa.left) - 24;
+    if (h > (wa.bottom - wa.top) - 24) h = (wa.bottom - wa.top) - 24;
     int x = pr.left + ((pr.right - pr.left) - w) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    if (x < wa.left + 12) x = wa.left + 12;
+    if (y < wa.top + 12) y = wa.top + 12;
+    if (x + w > wa.right - 12) x = wa.right - w - 12;
+    if (y + h > wa.bottom - 12) y = wa.bottom - h - 12;
     EnableWindow(parent, FALSE);
-    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AtlasKitTools",
-                               L"AtlasKit - Hardware Scan, Score, Presets, Diagnostics & Options",
-                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+    HWND dlg = CreateWindowExW(0, L"AtlasKitTools",
+                               L"AtlasKit - Tools, Presets, Centres & Settings",
+                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_VISIBLE,
                                x, y, w, h, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
     MSG msg;
     while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
@@ -5619,6 +6136,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.filter = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr,
                                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
                                    (HMENU)ID_FILTER, nullptr, nullptr);
+        SendMessageW(g.filter, EM_SETCUEBANNER, TRUE,
+                     (LPARAM)L"Search tweaks (e.g. defender, throttle, telemetry, usb)...");
         g.list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, nullptr,
                                  WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS | WS_BORDER,
                                  0, 0, 0, 0, hwnd, (HMENU)ID_LIST, nullptr, nullptr);
@@ -5654,7 +6173,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.makeRestorePoint = lower(settingGet(L"restorePoint", L"on")) != L"off";
         g.useTi = lower(settingGet(L"trustedInstaller", L"off")) == L"on";
         g.includeRed = lower(settingGet(L"includeRed", L"off")) == L"on";
-        g.chkRestore = CreateWindowExW(0, L"BUTTON", L"Create a restore point before applying",
+        g.chkRestore = CreateWindowExW(0, L"BUTTON", L"Create restore point",
                                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
                                        (HMENU)ID_CHK_RESTORE, nullptr, nullptr);
         SendMessageW(g.chkRestore, BM_SETCHECK, g.makeRestorePoint ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -5663,7 +6182,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                   (HMENU)ID_CHK_TI, nullptr, nullptr);
         SendMessageW(g.chkTi, BM_SETCHECK, g.useTi ? BST_CHECKED : BST_UNCHECKED, 0);
         g.chkRed = CreateWindowExW(0, L"BUTTON",
-                                   L"Run red-tier actions too (opt-in for Apply checked and Run everything)",
+                                   L"Run red-tier actions",
                                    WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
                                    (HMENU)ID_CHK_RED, nullptr, nullptr);
         SendMessageW(g.chkRed, BM_SETCHECK, g.includeRed ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -5671,11 +6190,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.ownedFiles = lower(settingGet(L"ownedFiles", L"off")) == L"on";
         g.keepFiles = lower(settingGet(L"keepFiles", L"off")) == L"on";
         g.noRebootDelete = lower(settingGet(L"noRebootDelete", L"off")) == L"on";
-        g.chkForce = CreateWindowExW(0, L"BUTTON", L"Force-close apps holding the files",
+        g.chkForce = CreateWindowExW(0, L"BUTTON", L"Force-close lockers",
                                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
                                      (HMENU)ID_CHK_FORCE, nullptr, nullptr);
         SendMessageW(g.chkForce, BM_SETCHECK, g.forceClose ? BST_CHECKED : BST_UNCHECKED, 0);
-        g.chkOwned = CreateWindowExW(0, L"BUTTON", L"Also delete Windows-owned binaries",
+        g.chkOwned = CreateWindowExW(0, L"BUTTON", L"Delete Windows binaries",
                                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
                                      (HMENU)ID_CHK_OWNED, nullptr, nullptr);
         SendMessageW(g.chkOwned, BM_SETCHECK, g.ownedFiles ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -5713,6 +6232,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.bChip = CreateWindowExW(0, L"BUTTON", L"Filter: all",
                                   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0,
                                   hwnd, (HMENU)ID_CHIP, nullptr, nullptr);
+        g.showOptions = lower(settingGet(L"showOptions", L"off")) == L"on";
+        g.bOptions = CreateWindowExW(0, L"BUTTON", L"Options \u25BE",
+                                     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0,
+                                     hwnd, (HMENU)ID_OPTS_TOGGLE, nullptr, nullptr);
+        updateOptionsButtonLabel();
         {
             RunLogOptions lo;
             lo.logFile = g.logFile ? 1 : 0;
@@ -5736,7 +6260,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (HWND c : {g.groups, g.filter, g.list, g.logView, g.status, g.bPreview, g.bApply, g.bUndo,
                        g.bReport, g.bRunAll, g.bCleanup, g.bRunRed, g.bWinOld, g.bTools, g.bStandby,
                        g.chkRestore, g.chkTi, g.chkRed, g.chkForce, g.chkOwned, g.chkVerbose, g.chkAllUsers,
-                       g.chkLogFile, g.bLogFolder, g.chkSimple, g.bTheme, g.bChip,
+                       g.chkLogFile, g.bLogFolder, g.chkSimple, g.bTheme, g.bChip, g.bOptions,
                        g.bCancel})
             SendMessageW(c, WM_SETFONT, (WPARAM)g.font, TRUE);
 
@@ -5806,6 +6330,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                          L"applies to the main window and centres.");
         addTip(g.bChip, L"Filter chip: all / red / amber / green / boot / deferred / "
                         L"default-on / favourites (starred).");
+        addTip(g.bOptions, L"Show or hide advanced run switches (Restore point, TrustedInstaller, "
+                           L"Red opt-in, Cleanup, Logging, Theme, Windows.old, Standby RAM).");
         addTip(g.bStandby, L"Immediately flush the Windows standby memory list (NtSetSystemInformation)\n"
                            L"to reclaim cached RAM without rebooting.");
 
@@ -5837,8 +6363,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         col.pszText = const_cast<wchar_t*>(L"Action");
         col.cx = 520;
         ListView_InsertColumn(g.list, 1, &col);
-        col.pszText = const_cast<wchar_t*>(L"Boot");
-        col.cx = 70;
+        col.pszText = const_cast<wchar_t*>(L"Stage / Boot");
+        col.cx = 116;
         ListView_InsertColumn(g.list, 2, &col);
         ListView_SetExtendedListViewStyle(g.list,
                                           LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -5865,6 +6391,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         uiLog(1, tr(L"ready"));
+        uiLog(1, L"2-stage execution: safe tweaks apply now (Stage 1); drivers, filters & "
+                 L"locked removals finish automatically after reboot (Stage 2).");
         if (lower(settingGet(L"welcomeDone", L"off")) != L"on")
             PostMessageW(hwnd, WM_COMMAND, (WPARAM)2169, 0);
         if (runningInWinPE()) {
@@ -5957,6 +6485,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == ID_CHK_TI) {
             g.useTi = SendMessageW(g.chkTi, BM_GETCHECK, 0, 0) == BST_CHECKED;
             settingPut(L"trustedInstaller", g.useTi ? L"on" : L"off");
+            updateOptionsButtonLabel();
             uiLog(1, g.useTi ? L"TrustedInstaller: on (borrows the service token for the run)"
                              : L"TrustedInstaller: off - saved as a preference");
             return 0;
@@ -5964,6 +6493,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == ID_CHK_RED) {
             g.includeRed = SendMessageW(g.chkRed, BM_GETCHECK, 0, 0) == BST_CHECKED;
             settingPut(L"includeRed", g.includeRed ? L"on" : L"off");
+            updateOptionsButtonLabel();
             uiLog(1, g.includeRed
                           ? L"red tier: opt-in ON - red actions run (no RED typing needed), and Run everything includes them"
                           : L"red tier: opt-in OFF - red actions are skipped - saved as a preference");
@@ -6018,11 +6548,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == ID_CHK_SIMPLE) {
             g.simpleMode = SendMessageW(g.chkSimple, BM_GETCHECK, 0, 0) == BST_CHECKED;
             settingPut(L"simpleMode", g.simpleMode ? L"on" : L"off");
+            updateOptionsButtonLabel();
             populate();
             uiLog(1, g.simpleMode
                          ? L"Simple mode ON: big safe actions only - presets and "
                            L"centres are in Tools & Presets (saved as a preference)"
                          : L"Simple mode off: full advanced list (saved as a preference)");
+            return 0;
+        }
+        if (id == ID_OPTS_TOGGLE) {
+            g.showOptions = !g.showOptions;
+            settingPut(L"showOptions", g.showOptions ? L"on" : L"off");
+            updateOptionsButtonLabel();
+            layout(hwnd);
+            InvalidateRect(hwnd, nullptr, TRUE);
             return 0;
         }
         if (id == ID_THEME) {
@@ -6089,11 +6628,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT r = di->rcItem;
         bool pressed = (di->itemState & ODS_SELECTED) != 0;
         bool disabled = (di->itemState & ODS_DISABLED) != 0;
-        COLORREF face = pressed ? RGB(22, 22, 22) : RGB(60, 60, 60);
+        bool isPrimary = (di->hwndItem == g.bApply);
+        COLORREF face;
+        COLORREF border;
+        COLORREF txt;
+        if (g.dark) {
+            face = pressed ? RGB(22, 22, 22) : (isPrimary ? RGB(42, 82, 56) : RGB(56, 56, 56));
+            border = pressed ? RGB(120, 160, 220) : (isPrimary ? RGB(92, 168, 114) : RGB(88, 88, 88));
+            txt = disabled ? C_DIM : C_TEXT;
+        } else {
+            face = pressed ? RGB(205, 220, 238) : (isPrimary ? RGB(218, 240, 224) : RGB(238, 238, 238));
+            border = pressed ? RGB(60, 120, 200) : (isPrimary ? RGB(60, 140, 84) : RGB(170, 170, 170));
+            txt = disabled ? GetSysColor(COLOR_GRAYTEXT) : GetSysColor(COLOR_WINDOWTEXT);
+        }
         HBRUSH fill = CreateSolidBrush(face);
         FillRect(di->hDC, &r, fill);
         DeleteObject(fill);
-        HPEN pen = CreatePen(PS_SOLID, 1, pressed ? RGB(120, 160, 220) : RGB(90, 90, 90));
+        HPEN pen = CreatePen(PS_SOLID, 1, border);
         HGDIOBJ oldPen = SelectObject(di->hDC, pen);
         HGDIOBJ oldBrush = SelectObject(di->hDC, GetStockObject(NULL_BRUSH));
         Rectangle(di->hDC, r.left, r.top, r.right, r.bottom);
@@ -6104,7 +6655,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         wchar_t label[128] = {0};
         GetWindowTextW(di->hwndItem, label, 128);
         SetBkMode(di->hDC, TRANSPARENT);
-        SetTextColor(di->hDC, disabled ? C_DIM : C_TEXT);
+        SetTextColor(di->hDC, txt);
         HGDIOBJ oldFont = SelectObject(di->hDC, g.font);
         DrawTextW(di->hDC, label, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(di->hDC, oldFont);
@@ -6128,6 +6679,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     bool on = ListView_GetCheckState(g.list, nv->iItem) != 0;
                     if (on) { g.checkedOn.insert(a->id); g.checkedOff.erase(a->id); }
                     else { g.checkedOff.insert(a->id); g.checkedOn.erase(a->id); }
+                    if (((nv->uNewState ^ nv->uOldState) & LVIS_STATEIMAGEMASK) != 0)
+                        updateCheckedStatus((int)g.visible.size());
+                    else if ((nv->uNewState & LVIS_SELECTED) && !a->why.empty())
+                        setStatus(a->id + L" - " + a->why);
                 }
             }
             return 0;

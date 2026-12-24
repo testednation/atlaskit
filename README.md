@@ -12,15 +12,45 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.29.0-x64.exe        # 64-bit
-build\AtlasKit-1.29.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.30.0-x64.exe        # 64-bit
+build\AtlasKit-1.30.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.29.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.29.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.30.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.30.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.30.0
+
+Cleaner, decluttered GUI + clear 2-stage (Stage 1 now → Stage 2 after reboot) notifications
++ resizable, scrollable warning & confirmation dialogs:
+
+- **Decluttered main window**: advanced switches (`Restore point`, `TrustedInstaller`,
+  `Run red-tier actions`, cleanup switches, `Simple`, `Log file`, `Verbose`, `Theme`, and
+  secondary utilities) now collapse cleanly behind a top-bar **`Options ▾`** drawer
+  (collapsed by default, with live badges like `Options (Red ON) ▾` when safety flags are
+  enabled). The main view keeps a spacious checklist, one clean 5-button primary action row
+  (`Preview`, `Apply checked`, `Run everything`, `Undo last run`, `Tools & Presets`), and a
+  wide progress bar + `Cancel` button.
+- **Tabbed, resizable `Tools & Presets` dialog**: reorganized from an overflowing 1,058 px
+  fixed window into a work-area-fitted, resizable 4-tab dialog (*Presets & Quick Actions*,
+  *System Centres*, *Maintenance & History*, *Profiles & Settings*) and added the one-click
+  **`Preset: No Throttle`** button.
+- **Resizable & scrollable warning / confirmation screens (`showScrollDialog`)**: replaced
+  giant fixed `MessageBoxW` walls of text (pre-apply review, BitLocker, BCD, cannot-defer,
+  red-tier, cleanup, undo, noscan, shortcuts) with a themed, resizable
+  (`WS_THICKFRAME | WS_MAXIMIZEBOX`) modal dialog capped to ~68% of monitor height with a
+  word-wrapped scrollable body (`Ctrl+A` copyable).
+- **Clear 2-stage (Stage 1 now → Stage 2 reboot) visibility**:
+  - Checklist column 2 (`Stage / Boot`) labels reboot-deferred driver/filter/service items as
+    `Stage 2 (reboot)` and row hover tooltips explain Stage 1 vs Stage 2 execution.
+  - Status bar live-tracks Stage 1 vs Stage 2 checked counts.
+  - Pre-apply dialog opens with a **HOW THIS RUN WORKS (2 STAGES)** summary showing exact
+    Stage 1 (now) vs Stage 2 (after reboot) counts.
+  - Post-run **Stage 1 Complete — Reboot to Finish Stage 2** scrollable dialog lists all
+    queued post-reboot driver/service/locked removals so reboot requirements are never missed.
 
 ### 1.29.0
 
