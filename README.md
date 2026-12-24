@@ -1267,13 +1267,13 @@ itself; pre-existing journals are snapshotted and left alone. Trace:
 - No code signing, so SmartScreen may warn on first run.
 
 <!-- latest-release:start -->
-## Latest release: AtlasKit 1.28.0 — BSOD entry removal, Stage 1 -> post-reboot Stage 2, EventLog/UCRT/deadlock fixes, desktop/power/SMB tweaks
+## Latest release: AtlasKit 1.29.0 — Disable all throttling of any kind (`nothrottle.conf` + `--preset nothrottle`)
 
-Released 2026-12-23. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.28.0)
+Released 2026-12-23. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.29.0)
 
 Downloads:
-- [AtlasKit-1.28.0.zip](https://gitlab.com/ibay770/atlaskit/uploads/17ce54b358ed5c713aea795533997a69/AtlasKit-1.28.0.zip)
-- [AtlasKit-1.28.0-x64.exe](https://gitlab.com/ibay770/atlaskit/uploads/d57cb3b587148e41808e5abc02a56004/AtlasKit-1.28.0-x64.exe)
-- [AtlasKit-1.28.0-x86.exe](https://gitlab.com/ibay770/atlaskit/uploads/81d0696017dd21b9d6634e5bcf340f75/AtlasKit-1.28.0-x86.exe)
+- [AtlasKit-1.29.0.zip](https://gitlab.com/ibay770/atlaskit/uploads/ce7fb2505f70bf4131d8a78db1362055/AtlasKit-1.29.0.zip)
+- [AtlasKit-1.29.0-x64.exe](https://gitlab.com/ibay770/atlaskit/uploads/e2583012c641c1f1ada15fe07d09799d/AtlasKit-1.29.0-x64.exe)
+- [AtlasKit-1.29.0-x86.exe](https://gitlab.com/ibay770/atlaskit/uploads/31551d373ee497499ec10cf6ae85e8be/AtlasKit-1.29.0-x86.exe)
 
 <!-- latest-release:end -->
