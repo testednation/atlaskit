@@ -1297,13 +1297,13 @@ itself; pre-existing journals are snapshotted and left alone. Trace:
 - No code signing, so SmartScreen may warn on first run.
 
 <!-- latest-release:start -->
-## Latest release: AtlasKit 1.29.0 — Disable all throttling of any kind (`nothrottle.conf` + `--preset nothrottle`)
+## Latest release: AtlasKit 1.30.0 — Decluttered GUI, 4-tab Tools, resizable scrollable warnings & 2-stage notifications
 
-Released 2026-12-23. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.29.0)
+Released 2026-12-23. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.30.0)
 
 Downloads:
-- [AtlasKit-1.29.0.zip](https://gitlab.com/ibay770/atlaskit/uploads/ce7fb2505f70bf4131d8a78db1362055/AtlasKit-1.29.0.zip)
-- [AtlasKit-1.29.0-x64.exe](https://gitlab.com/ibay770/atlaskit/uploads/e2583012c641c1f1ada15fe07d09799d/AtlasKit-1.29.0-x64.exe)
-- [AtlasKit-1.29.0-x86.exe](https://gitlab.com/ibay770/atlaskit/uploads/31551d373ee497499ec10cf6ae85e8be/AtlasKit-1.29.0-x86.exe)
+- [AtlasKit-1.30.0.zip](https://gitlab.com/-/project/90108178/uploads/ec18a02d0f89e7892b4a8b181135c53f/AtlasKit-1.30.0.zip)
+- [AtlasKit-1.30.0-x64.exe](https://gitlab.com/-/project/90108178/uploads/e4d8f9d99f81b54045c6a52ca1ff6a5f/AtlasKit-1.30.0-x64.exe)
+- [AtlasKit-1.30.0-x86.exe](https://gitlab.com/-/project/90108178/uploads/7cf55ccf52e7df9702f1bb47f0f575e1/AtlasKit-1.30.0-x86.exe)
 
 <!-- latest-release:end -->
