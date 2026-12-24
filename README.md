@@ -12,15 +12,39 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.28.0-x64.exe        # 64-bit
-build\AtlasKit-1.28.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.29.0-x64.exe        # 64-bit
+build\AtlasKit-1.29.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.28.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.28.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.29.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.29.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.29.0
+
+Complete throttling-removal profile (`profiles/nothrottle.conf`) + `--preset nothrottle`.
+Manifest: **27 profiles, 305 groups, 2,824 actions** (was 26/302/2,806 — **18 new
+no-throttling actions across 3 groups**, 0 duplicate curated targets):
+
+- **`nothrottle-cpu`** (5 actions): processor min/max state 100% on AC & DC (P+E cores) +
+  DC Aggressive boost, Energy Performance Preference (`PERFEPP`/`PERFEPP1 = 0`), Active
+  cooling policy (`SYSCOOLPOL = 1` AC & DC), disable ACPI processor throttle states
+  (`THROTTLING = 0` AC & DC), and Explorer BAM background window throttling off
+  (`DisableWindowHinting = 1`).
+- **`nothrottle-io`** (6 actions): remove QoS 20% reserved bandwidth cap
+  (`NonBestEffortLimit = 0`), disable NVMe DST I/O throttling (`DisableDSTThrottle = 1`),
+  disable NVMe idle power-state throttling (AC & DC), unlimited Delivery Optimization
+  foreground/background bandwidth (`DOMaxForegroundDownloadBandwidth = 0`,
+  `DOMaxBackgroundDownloadBandwidth = 0`), and disable BITS bandwidth throttling
+  (`EnableBITSMaxBandwidth = 0`).
+- **`nothrottle-apps`** (7 actions): disable raw mouse input throttling
+  (`RawMouseThrottleEnabled = 0`, `RawMouseThrottleForced = 0`), disable Microsoft Edge
+  Efficiency Mode, Sleeping Tabs, and intensive wake-up timer throttling, and disable
+  Google Chrome Memory Saver / High Efficiency and intensive wake-up timer throttling.
+- **`--preset nothrottle`**: combines `nothrottle-cpu`, `nothrottle-io`, `nothrottle-apps`,
+  `gaming-power`, `anc-latency`, `anc-network`, and `io-smb` into a single arbitrated preset.
 
 ### 1.28.0
 

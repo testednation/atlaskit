@@ -1072,7 +1072,7 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"  --hwscan                     hardware & OS snapshot (CPU, RAM, GPU, SSD, VBS/HAGS/UCPD)");
         log.info(L"  --score                      0-100 optimization score across 5 categories");
         log.info(L"  --recommend                  hardware-aware tweak recommendations");
-        log.info(L"  --preset NAME                starter | gaming | privacy | debloat | noscan | motw");
+        log.info(L"  --preset NAME                starter | gaming | privacy | debloat | nothrottle | noscan | motw");
         log.info(L"                               noscan = Remove all scanning & logging (Windows + browsers),");
         log.info(L"                               motw = Disable Mark of the Web blocking (Winaero-style);");
         log.info(L"                               both dry-run unless --apply --include-red --yes");

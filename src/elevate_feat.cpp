@@ -289,6 +289,10 @@ std::vector<const Action*> selectPreset(const Manifest& m, const std::wstring& p
     } else if (p == L"debloat") {
         descOut = L"Debloat & Cleanup preset (Preinstalled bloatware AppX + temp/update cache)";
         groups = {L"ai-apps", L"system", L"elev.core.debloat"};
+    } else if (p == L"nothrottle" || p == L"no-throttle") {
+        descOut = L"Disable all throttling (CPU/EPP/cooling/states, EcoQoS, BAM, QoS, MMCSS net, SMB, NVMe, USB/PCIe, mouse, DO/BITS, Edge/Chrome)";
+        groups = {L"nothrottle-cpu", L"nothrottle-io", L"nothrottle-apps",
+                  L"gaming-power", L"anc-latency", L"anc-network", L"io-smb"};
     } else {
         descOut = L"";
         return {};
