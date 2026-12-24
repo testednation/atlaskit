@@ -1243,15 +1243,13 @@ itself; pre-existing journals are snapshotted and left alone. Trace:
 - No code signing, so SmartScreen may warn on first run.
 
 <!-- latest-release:start -->
-## Latest release: AtlasKit 1.27.0 — gaming profile, latency centre, centres round 5, GUI purge+deferred, BSOD-audit mediums
+## Latest release: AtlasKit 1.28.0 — BSOD entry removal, Stage 1 -> post-reboot Stage 2, EventLog/UCRT/deadlock fixes, desktop/power/SMB tweaks
 
-Released 2026-12-23. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.27.0)
+Released 2026-12-23. [Release notes](https://gitlab.com/ibay770/atlaskit/-/releases/v1.28.0)
 
 Downloads:
-- [screenshot-1.27.0.png](https://gitlab.com/-/project/90108178/uploads/083bc6bd402e73097c2fff3f8eb8d03f/screenshot-1.27.0.png)
-- [AtlasKit-1.27.0-x86.exe](https://gitlab.com/-/project/90108178/uploads/0a1188a47a8fea179b2132800b517e3e/AtlasKit-1.27.0-x86.exe)
-- [AtlasKit-1.27.0-x64.exe](https://gitlab.com/-/project/90108178/uploads/b6a1c88402498a2a942d36d4da97c683/AtlasKit-1.27.0-x64.exe)
-- [AtlasKit-1.27.0.zip](https://gitlab.com/-/project/90108178/uploads/7d0ed449f555d13150aa19b3f5b5d647/AtlasKit-1.27.0.zip)
-- [AtlasKit-1.27.0-setup.exe](https://gitlab.com/-/project/90108178/uploads/617b27f5a36decbffb91344b1e7eaaa2/AtlasKit-1.27.0-setup.exe)
+- [AtlasKit-1.28.0.zip](https://gitlab.com/ibay770/atlaskit/uploads/17ce54b358ed5c713aea795533997a69/AtlasKit-1.28.0.zip)
+- [AtlasKit-1.28.0-x64.exe](https://gitlab.com/ibay770/atlaskit/uploads/d57cb3b587148e41808e5abc02a56004/AtlasKit-1.28.0-x64.exe)
+- [AtlasKit-1.28.0-x86.exe](https://gitlab.com/ibay770/atlaskit/uploads/81d0696017dd21b9d6634e5bcf340f75/AtlasKit-1.28.0-x86.exe)
 
 <!-- latest-release:end -->
