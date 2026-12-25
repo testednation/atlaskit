@@ -17,6 +17,7 @@
 #include "centres4.h"
 #include "centres5.h"
 #include "i18n.h"
+#include "v132_features.h"
 #include <gdiplus.h>
 #include <atomic>
 #include <array>
@@ -480,6 +481,7 @@ static bool matchesFilter(const Action& a) {
         else if (g.chip == L"deferred" && deferClass(a) != DEFER_REBOOT) return false;
         else if (g.chip == L"default-on" && !a.defaultOn) return false;
         else if (g.chip == L"favourites" && !favouriteIds().count(lower(a.id))) return false;
+        else if (g.chip == L"curated" && (iStartsWith(a.id, L"elev.") || iStartsWith(a.id, L"dr."))) return false;
     }
     if (g.filterText.empty()) return true;
     // 1.25 search: multi-term AND over id/title/group/target/why.
@@ -1552,6 +1554,7 @@ static void applyActions(HWND hwnd, const std::vector<const Action*>& selIn,
                                 L"running drivers untouched until then (Undo cancels staging "
                                 L"before reboot)", (int)pending.size()));
         }
+        if (g.applied > 0) broadcastShellRefresh(true, nullptr);
         uiLog(1, format(L"done: applied=%d failed=%d skipped=%d verified=%d verifyFailed=%d%s",
                         g.applied, g.failed, skipped, verified, verifiedFail,
                         cancelled ? L" (CANCELLED - partial run)" : L""));
@@ -2342,6 +2345,10 @@ static const int TL_C_PURGE = 2170, TL_C_DEFERRED = 2171, TL_C_DRVSTORE = 2172;
 static const int TL_C_COMPONENT = 2173, TL_C_ACCOUNTS = 2174, TL_C_LANGUAGE = 2175;
 static const int TL_C_EVENTLOG = 2176, TL_C_MAINT = 2177, TL_C_WIM = 2178;
 static const int TL_UNATTENDED = 2179, TL_C_LATENCY = 2180, TL_TAB = 2181, TL_PNOTHROTTLE = 2182, TL_PANNOY = 2183;
+static const int TL_ADDITIVE = 2184, TL_PBROWSERS = 2185, TL_POFFICE = 2186, TL_PGPUCLEAN = 2187;
+static const int TL_CURATED_ONLY = 2188, TL_RESTART_EXP = 2189, TL_EDGE_REDIR = 2190;
+static const int TL_GUARD_ON = 2191, TL_GUARD_OFF = 2192, TL_GUARD_RUN = 2193, TL_PERF_OPT = 2194;
+static const int TL_AUTOUNATTEND = 2195, TL_BUNDLE_EXP = 2196, TL_BUNDLE_IMP = 2197;
 
 // ---- AtlasKit 1.18.0 Suites modal dialog (Latency, Autoruns, Power, Caches, Network, GPU, Export/Import, Backup) ----
 static const int ST_LOG = 2401, ST_LAT = 2402, ST_AUTO = 2403, ST_PWR = 2404, ST_UNPARK = 2405, ST_PWR_RST = 2406;
@@ -5094,7 +5101,7 @@ static void openAboutDialog(HWND parent) {
 struct ToolsDlgState {
     HWND mainHwnd = nullptr, dlgHwnd = nullptr;
     HWND edText = nullptr, tab = nullptr, bRefresh = nullptr, bClose = nullptr;
-    HWND chkApplyNow = nullptr, edDriftTime = nullptr;
+    HWND chkApplyNow = nullptr, chkAdditive = nullptr, edDriftTime = nullptr;
     HWND chkKeepFiles = nullptr, chkNoReboot = nullptr, cbHist = nullptr;
     HWND cbLang = nullptr, chkUpdate = nullptr;
     std::vector<HWND> tabCtls[4];
@@ -5176,6 +5183,8 @@ static void refreshToolsHistory(ToolsDlgState* st) {
 static void applyPresetSelection(HWND dlg, const wchar_t* name, bool runNow) {
     std::wstring pname = name;
     bool red = g.includeRed;
+    bool additive = (gTl && gTl->chkAdditive &&
+                     SendMessageW(gTl->chkAdditive, BM_GETCHECK, 0, 0) == BST_CHECKED);
     auto sel = std::make_shared<std::vector<const Action*>>();
     auto desc = std::make_shared<std::wstring>();
     runWorker(dlg, [pname, red, sel, desc]() {
@@ -5184,10 +5193,12 @@ static void applyPresetSelection(HWND dlg, const wchar_t* name, bool runNow) {
         Engine eng(cap); std::wstring why;
         *sel = selectPreset(g.m, pname.c_str(), hw, red, *desc,
                             eng.winReAvailable(why));
-    }, [dlg, pname, runNow, sel, desc]() {
-        g.checkedOn.clear();
-        g.checkedOff.clear();
-        for (const auto& a : g.m.actions) g.checkedOff.insert(a.id);
+    }, [dlg, pname, runNow, additive, sel, desc]() {
+        if (!additive) {
+            g.checkedOn.clear();
+            g.checkedOff.clear();
+            for (const auto& a : g.m.actions) g.checkedOff.insert(a.id);
+        }
         for (const Action* a : *sel) {
             g.checkedOn.insert(a->id);
             g.checkedOff.erase(a->id);
@@ -5197,12 +5208,14 @@ static void applyPresetSelection(HWND dlg, const wchar_t* name, bool runNow) {
         if (g.groups) SendMessageW(g.groups, LB_SETCURSEL, 0, 0);
         if (g.filter) SetWindowTextW(g.filter, L"");
         populate();
-        uiLog(1, format(L"preset '%s' loaded: %d actions ticked (%s)", pname.c_str(),
+        uiLog(1, format(L"preset '%s' %s: %d actions (%s)", pname.c_str(),
+                        additive ? L"added" : L"loaded",
                         (int)sel->size(), desc->c_str()));
-        setStatus(format(L"preset '%s' loaded (%d actions ticked)", pname.c_str(),
+        setStatus(format(L"preset '%s' %s (%d actions)", pname.c_str(),
+                         additive ? L"added to checklist" : L"loaded",
                          (int)sel->size()));
         if (gTl) gTl->applyAfterClose = runNow;
-        DestroyWindow(dlg);
+        if (!additive || runNow) DestroyWindow(dlg);
     });
 }
 
@@ -5241,40 +5254,51 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         // ---- Tab 0: Presets & Quick Actions ----
         st->chkApplyNow = add(0, CreateWindowExW(0, L"BUTTON",
             L"Apply preset immediately (otherwise load into checklist)",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, tx, ty, 440, 22,
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, tx, ty, 368, 22,
             hwnd, (HMENU)TL_APPLY_NOW, nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Starter",          WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx,       ty + 30, 121, 30, hwnd, (HMENU)TL_PSTARTER,     nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Gaming / FPS",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 127, ty + 30, 121, 30, hwnd, (HMENU)TL_PGAMING,      nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Privacy / AI",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 254, ty + 30, 121, 30, hwnd, (HMENU)TL_PPRIV,        nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Debloat",          WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 381, ty + 30, 121, 30, hwnd, (HMENU)TL_PDEBLOAT,     nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"No Throttle",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 508, ty + 30, 121, 30, hwnd, (HMENU)TL_PNOTHROTTLE,  nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Win11 Annoyances", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 635, ty + 30, 121, 30, hwnd, (HMENU)TL_PANNOY,       nullptr, nullptr));
+        st->chkAdditive = add(0, CreateWindowExW(0, L"BUTTON",
+            L"Add to current checklist (combine multiple presets)",
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, tx + 376, ty, 380, 22,
+            hwnd, (HMENU)TL_ADDITIVE, nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Starter",          WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx,       ty + 28, 121, 28, hwnd, (HMENU)TL_PSTARTER,     nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Gaming / FPS",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 127, ty + 28, 121, 28, hwnd, (HMENU)TL_PGAMING,      nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Privacy / AI",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 254, ty + 28, 121, 28, hwnd, (HMENU)TL_PPRIV,        nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Debloat",          WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 381, ty + 28, 121, 28, hwnd, (HMENU)TL_PDEBLOAT,     nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"No Throttle",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 508, ty + 28, 121, 28, hwnd, (HMENU)TL_PNOTHROTTLE,  nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Win11 Annoyances", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 635, ty + 28, 121, 28, hwnd, (HMENU)TL_PANNOY,       nullptr, nullptr));
 
-        add(0, CreateWindowExW(0, L"BUTTON", L"Remove UCPD.sys",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx,       ty + 72, 184, 30, hwnd, (HMENU)TL_UCPD,    nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Diagnose System",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 190, ty + 72, 184, 30, hwnd, (HMENU)TL_DIAG,    nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Snapshot Verify",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 380, ty + 72, 184, 30, hwnd, (HMENU)TL_SNAP,    nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Cleanup Dead Records", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 570, ty + 72, 186, 30, hwnd, (HMENU)TL_DEADREC, nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Browsers",         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx,       ty + 62, 121, 28, hwnd, (HMENU)TL_PBROWSERS,    nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Office / M365",    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 127, ty + 62, 121, 28, hwnd, (HMENU)TL_POFFICE,      nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"GPU Clean",        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 254, ty + 62, 121, 28, hwnd, (HMENU)TL_PGPUCLEAN,    nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Curated Only",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 381, ty + 62, 121, 28, hwnd, (HMENU)TL_CURATED_ONLY, nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Restart Explorer", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 508, ty + 62, 121, 28, hwnd, (HMENU)TL_RESTART_EXP,  nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Edge Redirect",    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 635, ty + 62, 121, 28, hwnd, (HMENU)TL_EDGE_REDIR,   nullptr, nullptr));
 
-        add(0, CreateWindowExW(0, L"BUTTON", L"Disable WRP",            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx,       ty + 112, 184, 30, hwnd, (HMENU)TL_WRP,      nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Disable WFP",            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 190, ty + 112, 184, 30, hwnd, (HMENU)TL_WFP,      nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Disable Firewall",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 380, ty + 112, 184, 30, hwnd, (HMENU)TL_FW,       nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Disable WRP + WFP + FW", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 570, ty + 112, 186, 30, hwnd, (HMENU)TL_ALL_PROT, nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Remove UCPD.sys",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx,       ty + 100, 184, 28, hwnd, (HMENU)TL_UCPD,    nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Diagnose System",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 190, ty + 100, 184, 28, hwnd, (HMENU)TL_DIAG,    nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Snapshot Verify",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 380, ty + 100, 184, 28, hwnd, (HMENU)TL_SNAP,    nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Cleanup Dead Records", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 570, ty + 100, 186, 28, hwnd, (HMENU)TL_DEADREC, nullptr, nullptr));
+
+        add(0, CreateWindowExW(0, L"BUTTON", L"Disable WRP",            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx,       ty + 136, 184, 28, hwnd, (HMENU)TL_WRP,      nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Disable WFP",            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 190, ty + 136, 184, 28, hwnd, (HMENU)TL_WFP,      nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Disable Firewall",       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 380, ty + 136, 184, 28, hwnd, (HMENU)TL_FW,       nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Disable WRP + WFP + FW", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 570, ty + 136, 186, 28, hwnd, (HMENU)TL_ALL_PROT, nullptr, nullptr));
 
         add(0, CreateWindowExW(0, L"BUTTON",
             L"Remove all scanning & logging (Windows + browsers) - tick full set",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx, ty + 154, 756, 30, hwnd,
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx, ty + 174, 756, 28, hwnd,
             (HMENU)TL_NOSCAN, nullptr, nullptr));
         add(0, CreateWindowExW(0, L"BUTTON",
             L"Disable Open File Warning & Mark of the Web - tick set",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx, ty + 194, 374, 30, hwnd,
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx, ty + 210, 374, 28, hwnd,
             (HMENU)TL_MOTW, nullptr, nullptr));
         add(0, CreateWindowExW(0, L"BUTTON",
             L"Strip Mark of the Web from a folder...",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 382, ty + 194, 374, 30, hwnd,
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 382, ty + 210, 374, 28, hwnd,
             (HMENU)TL_STRIPMOTW, nullptr, nullptr));
         add(0, CreateWindowExW(0, L"STATIC",
-            L"Tip: Safe tweaks apply immediately in Stage 1. Drivers, filters & locked removals finish automatically in Stage 2 after reboot.",
-            WS_CHILD | WS_VISIBLE, tx, ty + 236, 756, 22, hwnd, nullptr, nullptr, nullptr));
+            L"Tip: Safe tweaks apply immediately in Stage 1 (with shell refresh). Drivers, filters & locked removals finish in Stage 2 after reboot.",
+            WS_CHILD | WS_VISIBLE, tx, ty + 246, 756, 22, hwnd, nullptr, nullptr, nullptr));
 
         // ---- Tab 1: System Centres (compact 5-row x 6-col grid) ----
         const int cw1 = 121, ch1 = 30, cgx = 6, cgy = 38;
@@ -5358,6 +5382,11 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         add(2, CreateWindowExW(0, L"BUTTON", L"Direct I/O Opt...",   WS_CHILD | BS_PUSHBUTTON, tx + 380, ty + 132, 184, 30, hwnd, (HMENU)TL_DIRECTIO,   nullptr, nullptr));
         add(2, CreateWindowExW(0, L"BUTTON", L"System Suites...",    WS_CHILD | BS_PUSHBUTTON, tx + 570, ty + 132, 186, 30, hwnd, (HMENU)TL_SUITES,     nullptr, nullptr));
 
+        add(2, CreateWindowExW(0, L"BUTTON", L"Update Guard: On",    WS_CHILD | BS_PUSHBUTTON, tx,       ty + 172, 184, 30, hwnd, (HMENU)TL_GUARD_ON,   nullptr, nullptr));
+        add(2, CreateWindowExW(0, L"BUTTON", L"Update Guard: Off",   WS_CHILD | BS_PUSHBUTTON, tx + 190, ty + 172, 184, 30, hwnd, (HMENU)TL_GUARD_OFF,  nullptr, nullptr));
+        add(2, CreateWindowExW(0, L"BUTTON", L"Update Guard: Check", WS_CHILD | BS_PUSHBUTTON, tx + 380, ty + 172, 184, 30, hwnd, (HMENU)TL_GUARD_RUN,  nullptr, nullptr));
+        add(2, CreateWindowExW(0, L"BUTTON", L"Process Priority...", WS_CHILD | BS_PUSHBUTTON, tx + 570, ty + 172, 186, 30, hwnd, (HMENU)TL_PERF_OPT,   nullptr, nullptr));
+
         // ---- Tab 3: Profiles & Settings ----
         add(3, CreateWindowExW(0, L"BUTTON", L"Save checked as custom profile (+ bundle)",     WS_CHILD | BS_PUSHBUTTON, tx,       ty + 4,  374, 30, hwnd, (HMENU)TL_SAVE_CUSTOM,   nullptr, nullptr));
         add(3, CreateWindowExW(0, L"BUTTON", L"Import custom profile (.akprofile / .conf)...", WS_CHILD | BS_PUSHBUTTON, tx + 382, ty + 4,  374, 30, hwnd, (HMENU)TL_IMPORT_CUSTOM, nullptr, nullptr));
@@ -5391,8 +5420,9 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
         add(3, CreateWindowExW(0, L"BUTTON", L"Keyboard shortcuts (F1)", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, tx, ty + 168, 374, 30, hwnd, (HMENU)TL_SHORTCUTS, nullptr, nullptr));
         add(3, CreateWindowExW(0, L"BUTTON", L"Welcome wizard (Simple/log/theme)...", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, tx + 382, ty + 168, 374, 30, hwnd, (HMENU)TL_WELCOME, nullptr, nullptr));
-        add(3, CreateWindowExW(0, L"STATIC", L"Shternware by Merkosoft - Software that shines.",
-                               WS_CHILD, tx, ty + 210, 420, 22, hwnd, nullptr, nullptr, nullptr));
+        add(3, CreateWindowExW(0, L"BUTTON", L"Win11 AutoUnattend / USB...", WS_CHILD | BS_PUSHBUTTON, tx,       ty + 206, 248, 30, hwnd, (HMENU)TL_AUTOUNATTEND, nullptr, nullptr));
+        add(3, CreateWindowExW(0, L"BUTTON", L"Export Backup (.akbackup)...", WS_CHILD | BS_PUSHBUTTON, tx + 254, ty + 206, 248, 30, hwnd, (HMENU)TL_BUNDLE_EXP,  nullptr, nullptr));
+        add(3, CreateWindowExW(0, L"BUTTON", L"Import Backup (.akbackup)...", WS_CHILD | BS_PUSHBUTTON, tx + 508, ty + 206, 248, 30, hwnd, (HMENU)TL_BUNDLE_IMP,  nullptr, nullptr));
 
         // Footer buttons (always visible)
         st->bRefresh = CreateWindowExW(0, L"BUTTON", L"Refresh HW / Score", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
@@ -5440,6 +5470,127 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (id == TL_PDEBLOAT)    { applyPresetSelection(hwnd, L"debloat",    runNow); return 0; }
         if (id == TL_PNOTHROTTLE) { applyPresetSelection(hwnd, L"nothrottle",       runNow); return 0; }
         if (id == TL_PANNOY)      { applyPresetSelection(hwnd, L"win11-annoyances", runNow); return 0; }
+        if (id == TL_PBROWSERS)   { applyPresetSelection(hwnd, L"browsers",         runNow); return 0; }
+        if (id == TL_POFFICE)     { applyPresetSelection(hwnd, L"office",           runNow); return 0; }
+        if (id == TL_PGPUCLEAN)   { applyPresetSelection(hwnd, L"gpu-clean",        runNow); return 0; }
+        if (id == TL_CURATED_ONLY) {
+            g.chip = (g.chip == L"curated") ? L"" : L"curated";
+            populate();
+            uiLog(1, g.chip == L"curated"
+                ? L"filter: showing curated actions only (raw Elevate/DR imports hidden)"
+                : L"filter: showing all manifest actions (curated + imports)");
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (id == TL_RESTART_EXP) {
+            if (MessageBoxW(hwnd, L"Restart Windows Explorer (explorer.exe) now to apply shell/taskbar tweaks immediately?",
+                            L"AtlasKit - Restart Explorer", MB_ICONQUESTION | MB_YESNO) != IDYES)
+                return 0;
+            runWorker(hwnd, []() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                restartExplorerShell(cap);
+            }, [hwnd]() {
+                MessageBoxW(hwnd, L"Explorer restarted and shell settings refreshed.", L"AtlasKit", MB_ICONINFORMATION);
+            });
+            return 0;
+        }
+        if (id == TL_EDGE_REDIR) {
+            bool inst = isEdgeRedirectInstalled();
+            std::wstring q = inst
+                ? L"microsoft-edge: protocol redirect is currently INSTALLED.\nRemove it and restore Windows default?"
+                : L"Install native microsoft-edge: protocol redirector?\n\nStart Search / Widgets / Help links will open in your real default browser instead of forcing Edge (journalled & reversible).";
+            if (MessageBoxW(hwnd, q.c_str(), L"AtlasKit - Edge Protocol Redirect", MB_ICONQUESTION | MB_YESNO) != IDYES)
+                return 0;
+            runWorker(hwnd, [inst]() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                if (inst) removeEdgeRedirect(false, cap);
+                else installEdgeRedirect(false, cap);
+            }, [hwnd, inst]() {
+                MessageBoxW(hwnd, inst ? L"microsoft-edge: redirect removed." : L"microsoft-edge: redirect installed.",
+                            L"AtlasKit", MB_ICONINFORMATION);
+            });
+            return 0;
+        }
+        if (id == TL_GUARD_ON || id == TL_GUARD_OFF || id == TL_GUARD_RUN) {
+            std::wstring sub = (id == TL_GUARD_ON) ? L"on" : (id == TL_GUARD_OFF ? L"off" : L"run-now");
+            bool heal = (id == TL_GUARD_ON) &&
+                        (MessageBoxW(hwnd, L"Enable automatic self-healing of drifted green/amber curated tweaks after Windows Updates?\n\nYes = Detect + Auto-Heal (green/amber only)\nNo = Detect & log only",
+                                     L"AtlasKit - Post-Update Drift Guard", MB_ICONQUESTION | MB_YESNO) == IDYES);
+            runWorker(hwnd, [sub, heal]() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                runUpdateGuard(g.m, sub, heal, false, cap);
+            }, [hwnd, sub]() {
+                MessageBoxW(hwnd, format(L"Post-Update Drift Guard (%s) finished. See log for details.", sub.c_str()).c_str(),
+                            L"AtlasKit", MB_ICONINFORMATION);
+            });
+            return 0;
+        }
+        if (id == TL_PERF_OPT) {
+            auto rows = listPerfOptions();
+            std::wstring body = format(L"Configured IFEO PerfOptions (%d executable(s)):\n\n", (int)rows.size());
+            if (rows.empty()) body += L"  (none configured yet)\n";
+            for (const auto& r : rows)
+                body += format(L"  - %-26s CPU=%-14s IO=%-12s Page=%d\n",
+                               r.exeName.c_str(), cpuPriorityLabel(r.cpuPriority),
+                               ioPriorityLabel(r.ioPriority), r.pagePriority);
+            body += L"\nCLI usage (persistent, zero resident daemon, journalled):\n"
+                    L"  AtlasKit.exe --perf-options set --app game.exe --cpu-prio 3 --io-prio 3\n"
+                    L"  AtlasKit.exe --perf-options set --app updater.exe --cpu-prio 1 --io-prio 0\n"
+                    L"  AtlasKit.exe --perf-options remove --app game.exe";
+            showScrollDialog(hwnd, L"AtlasKit - Persistent Process Priority (IFEO PerfOptions)",
+                             L"IFEO PerfOptions (CPU / I/O / Page Priority)", body,
+                             L"Close", nullptr, false, false);
+            return 0;
+        }
+        if (id == TL_AUTOUNATTEND) {
+            std::wstring dir = pickFolderDialog(hwnd, L"Choose folder or Windows 11 USB drive root to write autounattend.xml:");
+            if (dir.empty()) return 0;
+            bool stageUsb = (dir.size() <= 3 && dir.size() >= 2 && dir[1] == L':') &&
+                            (MessageBoxW(hwnd, L"Also stage AtlasKit.exe + all 31 profiles into sources\\$OEM$\\$1\\AtlasKit on this USB drive?",
+                                         L"AtlasKit - Stage Windows 11 USB", MB_ICONQUESTION | MB_YESNO) == IDYES);
+            runWorker(hwnd, [dir, stageUsb]() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                AutoUnattendOptions opt;
+                opt.outPath = dir + (dir.back() == L'\\' ? L"" : L"\\") + L"autounattend.xml";
+                opt.preset = L"win11-annoyances";
+                if (stageUsb) opt.stageUsbDrive = dir;
+                writeAutoUnattendAndStage(opt, false, cap);
+            }, [hwnd, dir]() {
+                MessageBoxW(hwnd, (L"Wrote zero-bloat Windows 11 autounattend.xml to " + dir).c_str(),
+                            L"AtlasKit", MB_ICONINFORMATION);
+            });
+            return 0;
+        }
+        if (id == TL_BUNDLE_EXP) {
+            std::wstring dir = pickFolderDialog(hwnd, L"Choose folder to export portable .akbackup migration bundle:");
+            if (dir.empty()) return 0;
+            std::wstring outDir = dir + (dir.back() == L'\\' ? L"" : L"\\") + L"AtlasKit-Migration.akbackup";
+            runWorker(hwnd, [outDir]() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                exportMigrationBundle(g.m, outDir, false, cap);
+            }, [hwnd, outDir]() {
+                MessageBoxW(hwnd, (L"Migration bundle exported to:\n" + outDir).c_str(),
+                            L"AtlasKit", MB_ICONINFORMATION);
+            });
+            return 0;
+        }
+        if (id == TL_BUNDLE_IMP) {
+            std::wstring dir = pickFolderDialog(hwnd, L"Choose .akbackup migration bundle folder to import:");
+            if (dir.empty()) return 0;
+            bool applyNow = (MessageBoxW(hwnd,
+                L"Import this .akbackup bundle?\n\nYes = Restore settings & apply holding.conf now (journalled)\nNo = Preview (dry-run) only",
+                L"AtlasKit - Import Migration Bundle", MB_ICONQUESTION | MB_YESNO) == IDYES);
+            bool red = g.includeRed;
+            runWorker(hwnd, [dir, applyNow, red]() {
+                LogFn cap; cap.sink = [](int lvl, const std::wstring& m) { uiLog(lvl, m); };
+                importMigrationBundle(g.m, dir, applyNow, red, cap);
+            }, [hwnd, applyNow]() {
+                MessageBoxW(hwnd, applyNow ? L"Migration bundle restored. See log for details."
+                                           : L"Migration bundle preview written to log.",
+                            L"AtlasKit", MB_ICONINFORMATION);
+            });
+            return 0;
+        }
         if (id == TL_STANDBY)  { doStandbyFlush(hwnd); return 0; }
         if (id == TL_DIRECTIO) { openDirectIoDialog(hwnd); refreshToolsSummary(st); return 0; }
         if (id == TL_SUITES)   { openSuitesDialog(hwnd); refreshToolsSummary(st); return 0; }
@@ -6936,7 +7087,7 @@ int runGui(HINSTANCE inst, const Manifest& m, const LogFn* sharedLog) {
     // hosts that strip manifests (WinPE shells). Failure is harmless.
     if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
         using PFN = BOOL(WINAPI*)(HANDLE);
-        if (auto fn = (PFN)GetProcAddress(user32, "SetProcessDpiAwarenessContext"))
+        if (auto fn = (PFN)(void*)GetProcAddress(user32, "SetProcessDpiAwarenessContext"))
             fn((HANDLE)-4);  // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
     }
     // High contrast: respect the system theme instead of the dark palette.

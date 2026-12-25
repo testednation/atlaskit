@@ -251,11 +251,11 @@ struct Dism {
         if (lib) return true;
         lib = LoadLibraryW(L"DismApi.dll");
         if (!lib) return false;
-        init = (FnDismInit)GetProcAddress(lib, "DismInitialize");
-        open = (FnDismOpen)GetProcAddress(lib, "DismOpenSession");
-        removeProv = (FnDismRemoveProv)GetProcAddress(lib, "DismRemoveProvisionedAppxPackage");
-        close = (FnDismClose)GetProcAddress(lib, "DismCloseSession");
-        shutdown = (FnDismShutdown)GetProcAddress(lib, "DismShutdown");
+        init = (FnDismInit)(void*)GetProcAddress(lib, "DismInitialize");
+        open = (FnDismOpen)(void*)GetProcAddress(lib, "DismOpenSession");
+        removeProv = (FnDismRemoveProv)(void*)GetProcAddress(lib, "DismRemoveProvisionedAppxPackage");
+        close = (FnDismClose)(void*)GetProcAddress(lib, "DismCloseSession");
+        shutdown = (FnDismShutdown)(void*)GetProcAddress(lib, "DismShutdown");
         return init && open && removeProv && close;
     }
 };

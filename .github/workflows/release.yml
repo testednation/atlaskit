@@ -2,8 +2,13 @@ name: Release Binaries
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       tag:
@@ -19,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install MinGW-w64 toolchain
         run: |
@@ -75,7 +80,7 @@ jobs:
           (cd "$STAGE" && zip -r9 "../AtlasKit-$VER.zip" .)
 
       - name: Upload built binaries and staged tree
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: atlaskit-binaries
           path: |
@@ -91,10 +96,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Download built binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           name: atlaskit-binaries
           path: build
@@ -116,8 +121,27 @@ jobs:
           $plan = .\build\AtlasKit.exe --ui-plan | Out-String
           Write-Host $plan
           if ($plan -notmatch "curatedLost=0") { throw "curatedLost != 0!" }
-          .\build\AtlasKit.exe --preset win11-annoyances --dry-run | Select-Object -First 20
-          .\build\AtlasKit.exe --preset openfile --dry-run | Select-Object -First 20
+
+          $checks = @(
+            @("--preset", "win11-annoyances", "--dry-run"),
+            @("--preset", "openfile", "--dry-run"),
+            @("--preset", "browsers", "--dry-run"),
+            @("--preset", "office", "--dry-run"),
+            @("--preset", "gpu-clean", "--dry-run"),
+            @("--edge-redirect-status"),
+            @("--update-guard", "status"),
+            @("--perf-options", "list"),
+            @("--autounattend", "$env:TEMP\ak-ci-unattend.xml", "--dry-run"),
+            @("--bundle-export", "$env:TEMP\ak-ci-bundle", "--dry-run")
+          )
+          foreach ($args in $checks) {
+            Write-Host "RUN: AtlasKit.exe $($args -join ' ')"
+            $out = & .\build\AtlasKit.exe @args 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host $out
+              throw "Smoke check failed (exit $LASTEXITCODE): $($args -join ' ')"
+            }
+          }
 
           $stage = Resolve-Path "build\dist\AtlasKit-$ver"
           $setup = "build\dist\AtlasKit-$ver-setup.exe"
@@ -149,6 +173,7 @@ jobs:
           Get-Content "build\dist\SHA256SUMS.txt"
 
       - name: Publish binaries to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh

@@ -17,7 +17,7 @@ void lowerThreadPriority() {
     using SetThreadInfoFn = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
     static SetThreadInfoFn fn = []() -> SetThreadInfoFn {
         HMODULE k = GetModuleHandleW(L"kernel32.dll");
-        return k ? (SetThreadInfoFn)GetProcAddress(k, "SetThreadInformation") : nullptr;
+        return k ? (SetThreadInfoFn)(void*)GetProcAddress(k, "SetThreadInformation") : nullptr;
     }();
     if (fn) {
         int ioPriority = 0; // very low / background

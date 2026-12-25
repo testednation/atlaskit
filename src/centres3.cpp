@@ -120,7 +120,7 @@ std::wstring fileSigner(const std::wstring& path) {
     td.revocation = 0; td.unionChoice = 1 /*WTD_CHOICE_FILE*/; td.file = &fi;
     td.stateAction = 1 /*WTD_STATEACTION_VERIFY*/;
     typedef LONG (WINAPI* WVT)(HWND, Guid*, TrustData*);
-    auto fn = (WVT)GetProcAddress(wt, "WinVerifyTrust");
+    auto fn = (WVT)(void*)GetProcAddress(wt, "WinVerifyTrust");
     std::wstring out = L"unknown";
     if (fn) {
         LONG rc = fn(nullptr, &action, &td);
@@ -798,8 +798,8 @@ bool jumpToAutorunLocation(const std::wstring& id, std::wstring& status) {
 // ---- 4. Driver & filter centre ----------------------------------------------
 namespace {
 std::map<std::wstring, std::wstring> filterAltitudes() {
-    // Minifilter instances: HKLM\SYSTEM\CurrentControlSet\Services\<svc>\
-    // Instances\<instance>\Altitude. Also fltlib when available is overkill;
+    // Minifilter instances: HKLM\SYSTEM\CurrentControlSet\Services\<svc>
+    // \Instances\<instance>\Altitude. Also fltlib when available is overkill;
     // the registry is the documented source of altitude assignments.
     std::map<std::wstring, std::wstring> out;
     const std::wstring base = L"HKLM\\SYSTEM\\CurrentControlSet\\Services";

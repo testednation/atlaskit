@@ -479,7 +479,7 @@ bool Engine::createRestorePoint(const std::wstring& desc) {
         log_.warn(L"srclient.dll unavailable — no restore point created");
         return false;
     }
-    auto fn = (PFN_SRSetRestorePointW)GetProcAddress(lib, "SRSetRestorePointW");
+    auto fn = (PFN_SRSetRestorePointW)(void*)GetProcAddress(lib, "SRSetRestorePointW");
     if (!fn) {
         FreeLibrary(lib);
         log_.warn(L"SRSetRestorePointW missing — no restore point created");

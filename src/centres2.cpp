@@ -883,42 +883,87 @@ std::wstring findShaNear(const std::wstring& text, const std::wstring& fileName)
 
 UpdateInfo checkForUpdate(const LogFn& log) {
     UpdateInfo info;
-    log.info(L"update check: asking gitlab.com for the latest AtlasKit release...");
     std::wstring err;
-    std::wstring json = httpsGet(
-        L"gitlab.com",
-        L"/api/v4/projects/90108178/releases?per_page=1&order_by=released_at&sort=desc",
-        err);
-    if (json.empty()) {
-        info.error = err.empty() ? L"update check failed (no response)" : err;
-        log.warn(L"update check: " + info.error);
-        return info;
+
+    // 1. Try GitHub Releases API first (testednation/atlaskit — hosts native x64/x86/zip/setup + SHA256SUMS.txt).
+    log.info(L"update check: querying GitHub Releases (testednation/atlaskit)...");
+    std::wstring ghJson = httpsGet(L"api.github.com", L"/repos/testednation/atlaskit/releases/latest", err);
+    if (!ghJson.empty()) {
+        std::wstring tag = jsonString(ghJson, L"tag_name");
+        if (!tag.empty()) {
+            info.reachable = true;
+            info.latestTag = tag;
+            info.releaseName = jsonString(ghJson, L"name");
+            info.notes = jsonString(ghJson, L"body");
+            std::wstring shaUrl;
+            size_t pos = 0;
+            for (;;) {
+                std::wstring url = jsonString(ghJson, L"browser_download_url", pos);
+                if (url.empty()) break;
+                pos = ghJson.find(url, pos);
+                if (pos == std::wstring::npos) break;
+                pos += url.size();
+                std::wstring lu = lower(url);
+                if (lu.find(L"setup.exe") != std::wstring::npos) info.setupUrl = url;
+                else if (iEndsWith(lu, L".zip")) info.zipUrl = url;
+                else if (lu.find(L"sha256sums") != std::wstring::npos) shaUrl = url;
+            }
+            info.setupSha256 = findShaNear(info.notes, L"setup.exe");
+            info.zipSha256 = findShaNear(info.notes, L".zip");
+            if ((info.setupSha256.empty() || info.zipSha256.empty()) && !shaUrl.empty()) {
+                // Parse https://<host><path> for SHA256SUMS.txt
+                std::wstring rest = iStartsWith(shaUrl, L"https://") ? shaUrl.substr(8) : L"";
+                size_t sl = rest.find(L'/');
+                if (sl != std::wstring::npos) {
+                    std::wstring serr;
+                    std::wstring sums = httpsGet(rest.substr(0, sl).c_str(), rest.substr(sl), serr);
+                    if (!sums.empty()) {
+                        if (info.setupSha256.empty()) info.setupSha256 = findShaNear(sums, L"setup.exe");
+                        if (info.zipSha256.empty()) info.zipSha256 = findShaNear(sums, L".zip");
+                    }
+                }
+            }
+        }
     }
-    info.reachable = true;
-    info.latestTag = jsonString(json, L"tag_name");
-    info.releaseName = jsonString(json, L"name");
-    info.notes = jsonString(json, L"description");
-    // Asset links: walk every "url":"..." and keep setup/zip by file name.
-    size_t pos = 0;
-    for (;;) {
-        std::wstring url = jsonString(json, L"url", pos);
-        if (url.empty()) break;
-        pos = json.find(url, pos);
-        if (pos == std::wstring::npos) break;
-        pos += url.size();
-        std::wstring lu = lower(url);
-        if (lu.find(L"setup.exe") != std::wstring::npos) info.setupUrl = url;
-        else if (iEndsWith(lu, L".zip")) info.zipUrl = url;
+
+    // 2. Fallback to GitLab Releases API (ibay770/atlaskit) if GitHub was unreachable or empty.
+    if (!info.reachable) {
+        log.info(L"update check: falling back to gitlab.com (ibay770/atlaskit)...");
+        std::wstring glErr;
+        std::wstring json = httpsGet(
+            L"gitlab.com",
+            L"/api/v4/projects/90108178/releases?per_page=1&order_by=released_at&sort=desc",
+            glErr);
+        if (json.empty()) {
+            info.error = !glErr.empty() ? glErr : (err.empty() ? L"update check failed (no response)" : err);
+            log.warn(L"update check: " + info.error);
+            return info;
+        }
+        info.reachable = true;
+        info.latestTag = jsonString(json, L"tag_name");
+        info.releaseName = jsonString(json, L"name");
+        info.notes = jsonString(json, L"description");
+        size_t pos = 0;
+        for (;;) {
+            std::wstring url = jsonString(json, L"url", pos);
+            if (url.empty()) break;
+            pos = json.find(url, pos);
+            if (pos == std::wstring::npos) break;
+            pos += url.size();
+            std::wstring lu = lower(url);
+            if (lu.find(L"setup.exe") != std::wstring::npos) info.setupUrl = url;
+            else if (iEndsWith(lu, L".zip")) info.zipUrl = url;
+        }
+        info.setupSha256 = findShaNear(info.notes, L"setup.exe");
+        info.zipSha256 = findShaNear(info.notes, L".zip");
     }
-    info.setupSha256 = findShaNear(info.notes, L"setup.exe");
-    info.zipSha256 = findShaNear(info.notes, L".zip");
+
     info.newer = !info.latestTag.empty() &&
                  compareVersions(info.latestTag, AK_VERSION) > 0;
     log.info(format(L"update check: current %s, latest %s%s", AK_VERSION,
                     info.latestTag.empty() ? L"(unknown)" : info.latestTag.c_str(),
                     info.newer ? L" - UPDATE AVAILABLE" : L" - up to date"));
     if (info.newer) {
-        // Changelog summary: first lines of the release notes.
         int shown = 0;
         for (const auto& line : linesOf(info.notes)) {
             if (++shown > 8) break;
@@ -1770,7 +1815,9 @@ bool isMotwToggleAction(const Action& a) {
     if (iStartsWith(a.id, L"shellpolicy.openfile.")) return true;
     if (iStartsWith(a.id, L"shellpolicy.motw.")) return true;
     if (iStartsWith(a.id, L"win11.openfile.")) return true;
-    if (lower(a.group) == L"win11-openfile-warning") return true;
+    if (iStartsWith(a.id, L"office.openfile.")) return true;
+    if (lower(a.group) == L"win11-openfile-warning" || lower(a.group) == L"office-openfile")
+        return true;
     // elevate.conf equivalents (diffed, referenced not duplicated):
     if (a.group == L"elev.set-up-low-risk-files") return true;
     // Zones\3 1806 in elevate.conf: match by target, id is generated.

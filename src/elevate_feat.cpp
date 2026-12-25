@@ -287,17 +287,29 @@ std::vector<const Action*> selectPreset(const Manifest& m, const std::wstring& p
                   L"telemetry-etw", L"telemetry-hosts", L"telemetry-log",
                   L"anc-privacy", L"ucpd", L"elev.core.privacy"};
     } else if (p == L"debloat") {
-        descOut = L"Debloat & Cleanup preset (Preinstalled bloatware AppX + temp/update cache)";
-        groups = {L"ai-apps", L"system", L"elev.core.debloat"};
+        descOut = L"Debloat & Cleanup preset (Preinstalled bloatware AppX, Office/Browser/GPU vendor bloat + temp/update cache)";
+        groups = {L"ai-apps", L"system", L"elev.core.debloat", L"office-debloat",
+                  L"browser-chrome-debloat", L"browser-brave-debloat", L"browser-firefox-debloat",
+                  L"gpu-vendor-bloat"};
     } else if (p == L"nothrottle" || p == L"no-throttle") {
         descOut = L"Disable all throttling (CPU/EPP/cooling/states, EcoQoS, BAM, QoS, MMCSS net, SMB, NVMe, USB/PCIe, mouse, DO/BITS, Edge/Chrome)";
         groups = {L"nothrottle-cpu", L"nothrottle-io", L"nothrottle-apps",
                   L"gaming-power", L"anc-latency", L"anc-network", L"io-smb"};
     } else if (p == L"win11-annoyances" || p == L"annoyances" || p == L"win11") {
-        descOut = L"Disable all Windows 11 annoyances (ads/SCOOBE/Spotlight, Start/Taskbar/Explorer clutter, Edge/Paint AI, popups/hotkeys/audio ducking, + Open File Warning when red tier enabled)";
+        descOut = L"Disable all Windows 11 annoyances (ads/SCOOBE/Spotlight, Start/Taskbar/Explorer clutter, Edge/Paint AI, popups/hotkeys/audio ducking, + Open File Warning & Office Protected View when red tier enabled)";
         groups = {L"win11-ads-nags", L"win11-explorer-ui", L"win11-apps-edge-ai",
-                  L"win11-popups-input", L"win11-openfile-warning",
+                  L"win11-popups-input", L"win11-openfile-warning", L"office-openfile",
                   L"win11-ai-shell", L"ai-copilot", L"ai-recall", L"ai-search"};
+    } else if (p == L"browsers" || p == L"browser-debloat") {
+        descOut = L"Browser Policy Debloat (Chrome AI/Privacy Sandbox, Brave Rewards/Wallet/Leo/P3A, Firefox AI/Sponsored/Nags + Edge ads/bloat)";
+        groups = {L"browser-chrome-debloat", L"browser-brave-debloat", L"browser-firefox-debloat",
+                  L"win11-apps-edge-ai", L"win11-ai-shell"};
+    } else if (p == L"office" || p == L"office-debloat") {
+        descOut = L"Microsoft 365 / Office Debloat (Copilot, Connected Experiences, Telemetry, Start Screen/First-Run nags, + Protected View off with --include-red)";
+        groups = {L"office-debloat", L"office-openfile"};
+    } else if (p == L"gpu-clean" || p == L"gpu-vendor") {
+        descOut = L"GPU Vendor Telemetry & Overlay Cleanup (NVIDIA FTS/Driver/Tray/ShadowPlay, AMD Adrenalin/ReLive, Intel SUR/DSA)";
+        groups = {L"gpu-vendor-bloat", L"gpu-display"};
     } else {
         descOut = L"";
         return {};
@@ -309,8 +321,6 @@ std::vector<const Action*> selectPreset(const Manifest& m, const std::wstring& p
         if (!a.usable()) continue;
         bool match = groups.count(lower(a.group)) != 0;
         if (!match && wantWin11Extras) {
-            // Also pull in existing curated Open File Warning & MOTW tweaks plus the two
-            // already-curated annoyance entries that were deduped out of win11-annoyances.conf.
             if (iStartsWith(a.id, L"shellpolicy.openfile.") ||
                 iStartsWith(a.id, L"shellpolicy.motw.") ||
                 lower(a.id) == L"anc.privacy.softlanding" ||
@@ -341,7 +351,7 @@ bool clearStandbyMemory(ULONGLONG& freedMB, std::wstring& status) {
         return false;
     }
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    auto fn = ntdll ? (PFN_NtSetSystemInformation)GetProcAddress(ntdll, "NtSetSystemInformation")
+    auto fn = ntdll ? (PFN_NtSetSystemInformation)(void*)GetProcAddress(ntdll, "NtSetSystemInformation")
                     : nullptr;
     if (!fn) {
         status = L"NtSetSystemInformation unavailable";

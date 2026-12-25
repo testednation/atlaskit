@@ -16,6 +16,8 @@
 #include "centres4.h"
 #include "centres5.h"
 #include "i18n.h"
+#include "v132_features.h"
+#include <shellapi.h>
 
 namespace {
 using namespace ak;
@@ -580,6 +582,7 @@ int runApply(const std::vector<const Action*>& selIn, bool dry, bool expert, boo
                             L"--deferred cancel to undo staging)",
                             (int)pending.size()));
     }
+    if (okCount > 0) broadcastShellRefresh(true, &log);
     log.info(format(L"applied=%d failed=%d skipped=%d%s", okCount, failCount, skipCount,
                     cancelled ? L" (CANCELLED - partial run, journal is undoable)" : L""));
     if (notUndoableDone)
@@ -894,6 +897,9 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--wim", L"--driverstore", L"--component", L"--accounts", L"--language",
             L"--eventlog", L"--unattended", L"--unattended-write", L"--maintenance", L"--latency",
             L"--recursive",
+            L"--restart-explorer", L"--edge-redirect-install", L"--edge-redirect-remove",
+            L"--edge-redirect-status", L"--auto-heal", L"--skip-tpm", L"--no-skip-tpm",
+            L"--self-update",
             L"-h", L"-v", L"-y",
         };
         static const wchar_t* kValued[] = {
@@ -934,6 +940,9 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             L"--wim", L"--driverstore", L"--component", L"--accounts", L"--language",
             L"--eventlog", L"--unattended", L"--unattended-write", L"--reboot-policy",
             L"--maintenance", L"--latency",
+            L"--edge-redirect", L"--autounattend", L"--local-user", L"--stage-usb",
+            L"--update-guard", L"--perf-options", L"--cpu-prio", L"--io-prio", L"--page-prio",
+            L"--bundle-export", L"--bundle-import",
         };
         for (int i = 1; i < argc; ++i) {
             std::wstring t = argv[i];
@@ -1072,11 +1081,19 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"  --hwscan                     hardware & OS snapshot (CPU, RAM, GPU, SSD, VBS/HAGS/UCPD)");
         log.info(L"  --score                      0-100 optimization score across 5 categories");
         log.info(L"  --recommend                  hardware-aware tweak recommendations");
-        log.info(L"  --preset NAME                starter | gaming | privacy | debloat | nothrottle | win11-annoyances | openfile | noscan | motw");
+        log.info(L"  --preset NAME                starter | gaming | privacy | debloat | nothrottle | win11-annoyances | browsers | office | gpu-clean | openfile | noscan | motw");
         log.info(L"                               win11-annoyances = disable Win11 ads/nags/Explorer/Edge/AI/popup annoyances (+ openfile with --include-red),");
-        log.info(L"                               openfile / motw = Disable Open File Security Warning & Mark of the Web blocking (Winaero-style),");
+        log.info(L"                               browsers = Chrome/Brave/Firefox/Edge policy debloat, office = M365 Copilot/telemetry/nags, gpu-clean = NV/AMD/Intel bloat,");
+        log.info(L"                               openfile / motw = Disable Open File Security Warning, Office Protected View & MOTW blocking,");
         log.info(L"                               noscan = Remove all scanning & logging (Windows + browsers);");
         log.info(L"                               noscan and openfile/motw dry-run unless --apply --include-red --yes");
+        log.info(L"  --restart-explorer           restart explorer.exe and broadcast WM_SETTINGCHANGE/SHChangeNotify");
+        log.info(L"  --edge-redirect-install|remove|status  redirect microsoft-edge: links to your real default browser");
+        log.info(L"  --autounattend PATH [--preset P] [--local-user U] [--stage-usb E:]  generate Win11 zero-bloat autounattend.xml (+ USB $OEM$)");
+        log.info(L"  --update-guard status|on|off|run-now [--auto-heal]  post-Windows-Update build/UBR drift guard");
+        log.info(L"  --perf-options list|set|remove [--app X.exe --cpu-prio 3 --io-prio 3]  persistent IFEO PerfOptions");
+        log.info(L"  --bundle-export DIR / --bundle-import DIR [--apply]  portable .akbackup machine migration bundle");
+        log.info(L"  --self-update [--apply]      check GitHub/GitLab latest release, verify SHA-256 & launch update");
         log.info(L"  --clear-standby              flush standby memory list natively (NtSetSystemInformation)");
         log.info(L"  --history                    list all active and undone change journals");
         log.info(L"  --extract-profiles DIR       dump all embedded .conf profile files to DIR");
@@ -1502,7 +1519,7 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         auto sel = selectPreset(m, pname, hw, expert, desc,
                                 e.winReAvailable(winreWhy));
         if (desc.empty()) {
-            log.err(L"unknown preset: " + pname + L" (use starter | gaming | privacy | debloat | nothrottle | win11-annoyances | openfile | noscan | motw)");
+            log.err(L"unknown preset: " + pname + L" (use starter | gaming | privacy | debloat | nothrottle | win11-annoyances | browsers | office | gpu-clean | openfile | noscan | motw)");
             return 2;
         }
         log.info(format(L"preset '%s': %s (%d action(s))", pname.c_str(), desc.c_str(),
@@ -2174,22 +2191,103 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         if (opened) { j.close(); if (!dropEmptyJournal(jp)) log.info(L"journal: " + jp); }
         return rc;
     }
-    if (hasFlag(argc, argv, L"--check-update") || hasFlag(argc, argv, L"--download-update")) {
+    if (hasFlag(argc, argv, L"--check-update") || hasFlag(argc, argv, L"--download-update") ||
+        hasFlag(argc, argv, L"--self-update")) {
         UpdateInfo info = checkForUpdate(log);
         if (!info.reachable) return 3;
-        if (hasFlag(argc, argv, L"--download-update")) {
+        bool wantDl = hasFlag(argc, argv, L"--download-update") || hasFlag(argc, argv, L"--self-update");
+        if (wantDl) {
             if (!info.newer && !assumeYes) {
                 log.info(L"update download: already up to date (add --yes to download anyway)");
+                return 0;
+            }
+            if (hasFlag(argc, argv, L"--self-update") && (dry || !hasFlag(argc, argv, L"--apply"))) {
+                log.info(L"self-update [dry-run]: verified newer release " + info.latestTag +
+                         L" - add --apply to download, SHA-256 verify, and launch installer");
                 return 0;
             }
             std::wstring destDir = trim(flagValue(argc, argv, L"--download-dir"));
             if (destDir.empty()) destDir = dataDir() + L"\\updates";
             std::wstring got = downloadUpdate(info, true, destDir, log);
             if (got.empty()) return 3;
-            log.info(L"update download: ready at " + got +
-                     L" - run it yourself when ready (never auto-installed)");
+            if (hasFlag(argc, argv, L"--self-update") && hasFlag(argc, argv, L"--apply")) {
+                log.info(L"self-update: launching verified installer " + got);
+                ShellExecuteW(nullptr, L"open", got.c_str(), L"/SILENT", nullptr, SW_SHOWNORMAL);
+            } else {
+                log.info(L"update download: ready at " + got +
+                         L" - run it yourself when ready (never auto-installed)");
+            }
         }
         return 0;
+    }
+    if (hasFlag(argc, argv, L"--restart-explorer")) {
+        if (dry) { log.info(L"restart-explorer [dry-run]: would restart explorer.exe and broadcast WM_SETTINGCHANGE"); return 0; }
+        return restartExplorerShell(log) ? 0 : 1;
+    }
+    if (hasFlag(argc, argv, L"--edge-redirect")) {
+        return handleEdgeRedirectUrl(flagValue(argc, argv, L"--edge-redirect"), log);
+    }
+    if (hasFlag(argc, argv, L"--edge-redirect-status")) {
+        log.info(std::wstring(L"edge-redirect: ") + (isEdgeRedirectInstalled() ? L"INSTALLED (HKCU microsoft-edge -> default browser)" : L"not installed"));
+        return 0;
+    }
+    if (hasFlag(argc, argv, L"--edge-redirect-install")) {
+        return installEdgeRedirect(dry, log);
+    }
+    if (hasFlag(argc, argv, L"--edge-redirect-remove")) {
+        return removeEdgeRedirect(dry, log);
+    }
+    if (hasFlag(argc, argv, L"--autounattend")) {
+        AutoUnattendOptions opt;
+        opt.outPath = trim(flagValue(argc, argv, L"--autounattend"));
+        std::wstring pr = trim(flagValue(argc, argv, L"--preset"));
+        if (!pr.empty()) opt.preset = pr;
+        opt.localUser = trim(flagValue(argc, argv, L"--local-user"));
+        opt.stageUsbDrive = trim(flagValue(argc, argv, L"--stage-usb"));
+        opt.skipTpm = !hasFlag(argc, argv, L"--no-skip-tpm");
+        return writeAutoUnattendAndStage(opt, dry, log);
+    }
+    if (hasFlag(argc, argv, L"--update-guard")) {
+        std::wstring sub = trim(flagValue(argc, argv, L"--update-guard"));
+        return runUpdateGuard(m, sub, hasFlag(argc, argv, L"--auto-heal"), dry, log);
+    }
+    if (hasFlag(argc, argv, L"--perf-options")) {
+        std::wstring mode = lower(trim(flagValue(argc, argv, L"--perf-options")));
+        if (mode.empty() || mode == L"list") {
+            auto rows = listPerfOptions();
+            log.info(format(L"perf-options: %d configured executable(s)", (int)rows.size()));
+            for (const auto& r : rows)
+                log.info(format(L"  %-28s CPU=%-16s IO=%-12s Page=%d",
+                                r.exeName.c_str(), cpuPriorityLabel(r.cpuPriority),
+                                ioPriorityLabel(r.ioPriority), r.pagePriority));
+            return 0;
+        }
+        if (mode == L"set") {
+            std::wstring exe = trim(flagValue(argc, argv, L"--app"));
+            if (exe.empty()) { log.err(L"--perf-options set requires --app NAME.exe"); return 2; }
+            int cpu = 3, io = -1, page = 0;
+            std::wstring sc = trim(flagValue(argc, argv, L"--cpu-prio"));
+            std::wstring si = trim(flagValue(argc, argv, L"--io-prio"));
+            std::wstring sp = trim(flagValue(argc, argv, L"--page-prio"));
+            if (!sc.empty()) cpu = (int)wcstol(sc.c_str(), nullptr, 10);
+            if (!si.empty()) io = (int)wcstol(si.c_str(), nullptr, 10);
+            if (!sp.empty()) page = (int)wcstol(sp.c_str(), nullptr, 10);
+            return setPerfOptions(exe, cpu, io, page, dry, log);
+        }
+        if (mode == L"remove") {
+            std::wstring exe = trim(flagValue(argc, argv, L"--app"));
+            if (exe.empty()) { log.err(L"--perf-options remove requires --app NAME.exe"); return 2; }
+            return removePerfOptions(exe, dry, log);
+        }
+        log.err(L"--perf-options: use list | set --app X.exe [--cpu-prio 3] [--io-prio 3] | remove --app X.exe");
+        return 2;
+    }
+    if (hasFlag(argc, argv, L"--bundle-export")) {
+        return exportMigrationBundle(m, flagValue(argc, argv, L"--bundle-export"), dry, log);
+    }
+    if (hasFlag(argc, argv, L"--bundle-import")) {
+        return importMigrationBundle(m, flagValue(argc, argv, L"--bundle-import"),
+                                     hasFlag(argc, argv, L"--apply") && !dry, expert, log);
     }
     if (hasFlag(argc, argv, L"--restore-points")) {
         std::wstring mode = lower(trim(flagValue(argc, argv, L"--restore-points")));
@@ -2880,6 +2978,7 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
     // safe in a scheduled task or during a slow-morning investigation.
     if (hasFlag(argc, argv, L"--diagnose")) {
         int findings = runDiagnose(m, log);
+        (void)findings;
         return 0; // a report, not a verdict: findings are for reading
     }
 

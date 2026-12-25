@@ -14,15 +14,77 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.31.0-x64.exe        # 64-bit
-build\AtlasKit-1.31.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.32.0-x64.exe        # 64-bit
+build\AtlasKit-1.32.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.31.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.31.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.32.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.32.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.32.0
+
+Mega feature & polish release — Office/Browser/GPU vendor debloat profiles, native
+`microsoft-edge:` protocol redirector, Zero-Bloat Windows 11 `autounattend.xml` + USB
+`$OEM$` builder, Post-Windows-Update Self-Healing Drift Guard, Persistent IFEO Process
+Priority (`PerfOptions`), Portable `.akbackup` Machine Migration Bundles, Instant Shell
+Refresh + Explorer Restart, Composable Presets, Curated-Only filter, Dual-Remote Update
+Checker (GitHub + GitLab), and zero-warning `-Wall -Wextra` builds.
+Manifest: **31 profiles, 316 groups, 3,051 actions** (was 28/310/2,972 — **79 new
+curated, verified, reversible actions across 6 groups**, 0 duplicate curated targets,
+`curatedLost=0`):
+
+- **`profiles/office-debloat.conf`** (2 groups, 28 actions):
+  - `office-debloat` (16 actions): disables Microsoft 365 / Office Copilot, Connected
+    Experiences, Content Analysis, Online Content Downloads, ClientTelemetry, OSM
+    Telemetry Agent logging/upload, First-Run / Start Screen / Opt-In nags, Feedback /
+    Surveys / Screenshots, and LinkedIn prompts.
+  - `office-openfile` (12 actions, RED tier, integrated into `--preset openfile`):
+    disables Word / Excel / PowerPoint Protected View for Internet files, Outlook
+    attachments, unsafe locations, and hard Internet macro blocks.
+- **`profiles/browser-debloat.conf`** (3 groups, 39 actions):
+  - `browser-chrome-debloat` (18 actions): disables Chrome GenAI (`GenAiDefaultSettings`,
+    Help Me Write, Tab Compare, History AI, DevTools GenAI, AI Themes), Privacy Sandbox
+    (Prompts, Topics, Ad Measurement, FLEDGE), Background Mode, Software Reporter,
+    Shopping List, Lens Overlay, Promotions, Feedback, and Default Browser nagging.
+  - `browser-brave-debloat` (11 actions): disables Brave Rewards, Crypto Wallet, VPN,
+    Leo AI, News, Speedreader, Stats Ping, P3A analytics, Tor, Background Mode & promos.
+  - `browser-firefox-debloat` (10 actions): disables Firefox Generative AI chatbot,
+    Sponsored Top Sites / Pocket, WhatsNew / Extension / Feature / MoreFromMozilla nags,
+    Onboarding, and Default Bookmarks via official `HKLM\SOFTWARE\Policies\Mozilla\Firefox`.
+- **`profiles/gpu-vendor-clean.conf`** (1 group, 12 actions): disables NVIDIA FTS
+  telemetry (`RID44231`/`64640`/`66610`), `nvlddmkm` startup telemetry, NVIDIA Tray
+  auto-start, ShadowPlay overlay hook, AMD Adrenalin auto-update / telemetry / Issue
+  Detection / ReLive auto-start, and Intel SUR / DSA telemetry.
+- **Instant Shell Refresh & Explorer Restart**: live applies automatically broadcast
+  `WM_SETTINGCHANGE` (`Environment`, `Policy`, `ShellState`) + `SHChangeNotify`; added
+  `--restart-explorer` and one-click **Restart Explorer** button in *Tools & Presets*.
+- **Native `microsoft-edge:` Protocol Redirector**: `--edge-redirect-install|remove|status`
+  (+ **Edge Redirect** button in Tools) redirects `microsoft-edge:` links from Start
+  Search / Widgets / Help to your real default browser with strict `http://`/`https://`
+  validation.
+- **Zero-Bloat Windows 11 `autounattend.xml` & USB Stager**: `--autounattend PATH
+  [--preset P] [--local-user U] [--stage-usb E:]` (+ **Win11 AutoUnattend / USB...** in
+  Tools) generates TPM/SecureBoot/RAM/CPU + MSA/OOBE bypass XML and optionally stages
+  `AtlasKit.exe` + all 31 profiles into `sources\$OEM$\$1\AtlasKit\` for hands-free
+  debloated installs.
+- **Post-Windows-Update Self-Healing Drift Guard**: `--update-guard
+  status|on|off|run-now [--auto-heal]` tracks `CurrentBuild.UBR`, detects tweaks
+  reverted by Windows Updates, logs drift, and optionally auto-heals drifted green/amber
+  curated actions (never auto-touches red tier).
+- **Persistent Process Priority (`IFEO PerfOptions`)**: `--perf-options
+  list|set|remove [--app X.exe --cpu-prio 3 --io-prio 3]` sets persistent CPU/I/O/Page
+  priorities per executable with zero background daemon and critical-OS-process guards.
+- **Portable Migration Bundles (`.akbackup`)**: `--bundle-export DIR` / `--bundle-import
+  DIR [--apply]` packages `settings.ini`, currently holding curated profile, `hosts`,
+  active power plan `.pow`, BCD store, and `winget` app list for fast machine migration.
+- **GUI & Updater Polish**: added **Add to current checklist (combine multiple presets)**
+  composable preset checkbox, **`Browsers`** / **`Office / M365`** / **`GPU Clean`**
+  preset buttons, **`Curated Only`** import-hiding filter (`g.chip = "curated"`),
+  dual-remote update checker (GitHub Releases + `SHA256SUMS.txt` first, GitLab fallback)
+  + `--self-update`, and fixed all pre-existing `-Wall -Wextra` compiler warnings.
 
 ### 1.31.0
 

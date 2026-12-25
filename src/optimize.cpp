@@ -523,7 +523,7 @@ ULONGLONG standbyListMB() {
     } info{};
     using NtQueryFn = LONG(WINAPI*)(int, PVOID, ULONG, PULONG);
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    auto fn = ntdll ? (NtQueryFn)GetProcAddress(ntdll, "NtQuerySystemInformation") : nullptr;
+    auto fn = ntdll ? (NtQueryFn)(void*)GetProcAddress(ntdll, "NtQuerySystemInformation") : nullptr;
     if (!fn || fn(80, &info, sizeof(info), nullptr) < 0) return 0;
     SYSTEM_INFO si{};
     GetSystemInfo(&si);

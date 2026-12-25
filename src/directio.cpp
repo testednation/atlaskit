@@ -2025,7 +2025,8 @@ DirectIoBenchResult runDirectIoBenchmark(const std::wstring& driveOrDir, int siz
     res.seqWriteMBs = (double)sizeMB / dtSeqW;
 
     // 2. Sequential Unbuffered Read
-    SetFilePointerEx(h, LARGE_INTEGER{0}, nullptr, FILE_BEGIN);
+    LARGE_INTEGER zero{};
+    SetFilePointerEx(h, zero, nullptr, FILE_BEGIN);
     t0 = nowSec();
     for (int i = 0; i < sizeMB; ++i) {
         DWORD rd = 0;

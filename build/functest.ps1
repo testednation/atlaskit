@@ -12,8 +12,8 @@ $exe32 = Join-Path $root "build\AtlasKit32.exe"
 # The shipped manifest, asserted exactly so a half-parsed profile cannot slip through. Counted
 # before any test profile is written: this used to expect 232/1770, which only matched when a
 # leftover throwaway profile from an interrupted run was still in the build profiles folder.
-$ExpectGroups = 310
-$ExpectActions = 2972
+$ExpectGroups = 316
+$ExpectActions = 3051
 $prof = Join-Path $root "build\profiles"
 
 # ProgramData is normally in the environment, but a stripped service shell can leave it
@@ -257,7 +257,7 @@ try {
     $h125 = Run $exe @("--help")
     Check "help lists 1.25.0 flags" ($h125 -match "--drivers" -and $h125 -match "--crashes" -and $h125 -match "--reg-snapshot" -and $h125 -match "--search" -and $h125 -match "--save-custom" -and $h125 -match "--diff") $h125
     $ver125 = Run $exe @("--version")
-    Check "version is 1.31.0" ($ver125 -match "AtlasKit 1\.31\.0") $ver125
+    Check "version is 1.32.0" ($ver125 -match "AtlasKit 1\.32\.0") $ver125
     $winDry = Run $exe @("--apply", "--dry-run", "--group", "winaero-context")
     Check "winaero-context dry-runs default-off" ($winDry -match "winaero-context") $winDry
     $winDry2 = Run $exe @("--apply", "--dry-run", "--group", "winaero-boot-login")
@@ -433,8 +433,30 @@ try {
     Check "1.31.0 --preset openfile previews complete Open File Security Warning + MOTW set" (
         $ofDry -match "shellpolicy\.openfile\.savezone" -and $ofDry -match "win11\.openfile\.lowrisk\.hklm" -and
         $ofDry -match "win11\.openfile\.zone1\.1806\.hkcu" -and $ofDry -match "win11\.openfile\.nozonechecks\.hklm" -and
-        $ofDry -match "win11\.openfile\.sig\.check\.hkcu"
+        $ofDry -match "win11\.openfile\.sig\.check\.hkcu" -and $ofDry -match "office\.openfile\.word\.pv\.internet"
     ) $ofDry
+    $brDry = Run $exe @("--preset", "browsers", "--dry-run")
+    Check "1.32.0 --preset browsers previews Chrome/Brave/Firefox/Edge debloat" (
+        $brDry -match "browser\.chrome\.genai\.off" -and $brDry -match "browser\.brave\.leo\.off" -and
+        $brDry -match "browser\.firefox\.genai\.off"
+    ) $brDry
+    $offDry = Run $exe @("--preset", "office", "--dry-run")
+    Check "1.32.0 --preset office previews M365 Copilot & telemetry removal" (
+        $offDry -match "office\.copilot\.off" -and $offDry -match "office\.privacy\.disconnected"
+    ) $offDry
+    $gpuDry = Run $exe @("--preset", "gpu-clean", "--dry-run")
+    Check "1.32.0 --preset gpu-clean previews NVIDIA/AMD/Intel bloat cleanup" (
+        $gpuDry -match "gpu\.vendor\.nv\.fts\.44231" -and $gpuDry -match "gpu\.vendor\.amd\.telemetry\.off" -and
+        $gpuDry -match "gpu\.vendor\.intel\.sur\.off"
+    ) $gpuDry
+    $auDry = Run $exe @("--autounattend", (Join-Path $env:TEMP "zz-ak-unattend.xml"), "--dry-run")
+    Check "1.32.0 --autounattend dry-runs cleanly" ($auDry -match "autounattend \[dry-run\]") $auDry
+    $ugSt = Run $exe @("--update-guard", "status")
+    Check "1.32.0 --update-guard status reports build stamp" ($ugSt -match "update-guard:.*liveBuild=") $ugSt
+    $poLs = Run $exe @("--perf-options", "list")
+    Check "1.32.0 --perf-options list runs cleanly" ($poLs -match "perf-options:") $poLs
+    $beDry = Run $exe @("--bundle-export", (Join-Path $env:TEMP "zz-ak-bundle"), "--dry-run")
+    Check "1.32.0 --bundle-export dry-runs cleanly" ($beDry -match "bundle-export \[dry-run\]") $beDry
 
     # ---------------------------------------------------------------- 2. release identity
     Step "release identity"
@@ -1341,7 +1363,7 @@ boot=safe
     Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
     $ep = Run $exe @("--extract-profiles", $epDir)
     $epCnt = @(Get-ChildItem (Join-Path $epDir "*.conf") -ErrorAction SilentlyContinue).Count
-    Check "extract-profiles dumps all embedded .conf files" ($ep -match "extracted 28 profile" -and $epCnt -eq 28) $ep
+    Check "extract-profiles dumps all embedded .conf files" ($ep -match "extracted 31 profile" -and $epCnt -eq 31) $ep
     Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
 
     # ------------------------------------------------- 12c. Windows.old scan / fix-acl / extract / Soldier Mode restore

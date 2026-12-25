@@ -1,4 +1,6 @@
 // See centres4.h. Clean-room documented Windows behaviour only.
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include "centres4.h"
 #include "centres2.h"
 #include "centres3.h"
@@ -7,8 +9,6 @@
 #include "runner.h"
 #include <algorithm>
 #include <cstdio>
-#include <winsock2.h>
-#include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <shellapi.h>
 #include <wbemidl.h>
