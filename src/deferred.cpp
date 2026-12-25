@@ -95,9 +95,10 @@ bool ci(const std::wstring& hay, const wchar_t* needle) {
 // touching these live is the 0x7E class. Shared spirit with bsodRiskyAction.
 const wchar_t* kFilterSvc[] = {
     L"wdfilter", L"wdboot", L"wdnisdrv", L"wdnis", L"windefend", L"sense",
-    L"securityhealthservice", L"bfe", L"mpssvc", L"eventlog", L"ucpd",
-    L"cldflt", L"bindflt", L"wcifs", L"wof", L"fileinfo", L"storqosflt",
-    L"luafv", L"npsvctrig", L"trkwks", L"wfp", L"mpsdrv", L"tdx", L"netbt",
+    L"mssecflt", L"mssecwfp", L"securityhealthservice", L"bfe", L"mpssvc",
+    L"mpsdrv", L"eventlog", L"wfp", L"ucpd", L"cldflt", L"bindflt",
+    L"wcifs", L"wof", L"fileinfo", L"storqosflt", L"luafv", L"npsvctrig",
+    L"trkwks", L"tdx", L"netbt", L"lltdio", L"rspndr", L"gpuenergydrv",
     L"rdyboost", L"usbstor", L"storahci", L"stornvme",
 };
 bool isFilterSvc(const std::wstring& name) {
@@ -299,7 +300,7 @@ std::wstring driverImagePath(const std::wstring& svcName) {
 }
 
 
-// ---- 1.26.0/1.28.0 audit fixes: classify by TARGET, boot-critical denylist ----
+// ---- 1.26.0/1.28.0/1.32.1 audit fixes: classify by TARGET, boot-critical & 0x7E denylist ----
 const wchar_t* kBootCritical[] = {
     L"disk", L"partmgr", L"volmgr", L"volmgrx", L"volsnap", L"storport",
     L"storahci", L"stornvme", L"pci", L"acpi", L"clfs", L"ksecdd", L"cng",
@@ -309,6 +310,12 @@ const wchar_t* kBootCritical[] = {
     L"ntfs", L"fastfat", L"exfat", L"refs", L"mup", L"dfsc", L"csc",
     L"tdx", L"tcpip", L"netio", L"fwpkclnt", L"wfplwfs", L"vmbus",
     L"intelppm", L"amdkmpfd", L"processor", L"pdc", L"msisadrv",
+    // 1.32.1: 0x7E kernel/ACPI/Pluton/Hyper-V/filter drivers never safe to disable
+    L"prm", L"acpipagr", L"acpipmi", L"acpitime", L"bam", L"dam", L"wmiacpi",
+    L"umbus", L"storflt", L"bttflt", L"ndisvirtualbus", L"vid", L"hvservice",
+    L"vpci", L"sgrmagent", L"hsp", L"plutonheci", L"plutonhsp2", L"wtd",
+    L"msseccore", L"amdfendr", L"intelpmt", L"rdyboost", L"mpsdrv", L"netbt",
+    L"ndu", L"telemetry", L"gpuenergydrv",
 };
 bool bootCriticalName(const std::wstring& name) {
     std::wstring n = lower(name);

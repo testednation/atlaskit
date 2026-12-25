@@ -131,6 +131,7 @@ jobs:
             @("--edge-redirect-status"),
             @("--update-guard", "status"),
             @("--perf-options", "list"),
+            @("--disable-wfp", "--dry-run", "--include-red"),
             @("--autounattend", "$env:TEMP\ak-ci-unattend.xml", "--dry-run"),
             @("--bundle-export", "$env:TEMP\ak-ci-bundle", "--dry-run")
           )
@@ -140,6 +141,12 @@ jobs:
             if ($LASTEXITCODE -ne 0) {
               Write-Host $out
               throw "Smoke check failed (exit $LASTEXITCODE): $($args -join ' ')"
+            }
+          }
+          $listOut = .\build\AtlasKit.exe --list | Out-String
+          foreach ($banned in @("elev.desktop-exc.1273", "elev.power-savings.9", "io.svc.rdyboost", "io.mem.largepagedrivers", "wfp.svc.mpsdrv", "anc.latency.gpuenergydrv", "dr.removeservices.7")) {
+            if ($listOut -match [regex]::Escape($banned)) {
+              throw "Removed 0x7E BSOD action still present in manifest: $banned"
             }
           }
 

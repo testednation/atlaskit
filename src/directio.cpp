@@ -2,6 +2,7 @@
 // PCI MSI-X audits, manual ReTrim, and Win32 FILE_FLAG_NO_BUFFERING micro-benchmark).
 // Compiles cleanly under MinGW-w64 with -fno-exceptions -fno-rtti on both x64 and x86.
 #include "directio.h"
+#include "deferred.h"
 #include "engine.h"
 
 #include <ntsecapi.h>
@@ -83,7 +84,7 @@ DirectIoOptions DirectIoOptions::Maximum() {
     DirectIoOptions o = Recommended();
     o.disableVssService = true;
     o.disableDefenderRealtime = true;
-    o.disableCloudFilters = true;
+    o.disableCloudFilters = false; // 1.32.1: cldflt/bindflt are boot-critical minifilters (0x7E guard)
     o.disableMemCompression = true;
     return o;
 }
@@ -355,6 +356,10 @@ const wchar_t* svcStartStr(DWORD startType) {
 
 bool stopAndDisableSvc(const wchar_t* serviceName, bool stopFirst, std::wstring& noteOut,
                        std::wstring& errOut) {
+    if (serviceName && isBootCriticalService(serviceName)) {
+        errOut = L"REFUSED: boot-critical / 0x7E BSOD-guarded driver/filter";
+        return false;
+    }
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) { errOut = L"OpenSCManager failed: " + strerr(GetLastError()); return false; }
 
@@ -1582,17 +1587,20 @@ DirectIoSummary applyDirectIo(const DirectIoOptions& opts, const LogFn& log) {
         log.info(L"=== 6. PCI MSI-X, IRQ Affinity & USB Power ===");
         auto pciDevs = enumeratePciIoDevices();
         if (opts.enableMsiMode) {
+            int msiEligible = 0;
+            for (const auto& d : pciDevs) if (d.hasMsiKey) ++msiEligible;
             if (dry) {
-                log.info(format(L"[DRY-RUN] Would enable MSISupported=1 on %d PCI I/O device(s) (Storage/GPU/NIC/USB).", (int)pciDevs.size()));
+                log.info(format(L"[DRY-RUN] Would enable MSISupported=1 on %d/%d MSI-capable PCI I/O device(s) (skipping non-MSI hardware to avoid 0x7E/0xD1).", msiEligible, (int)pciDevs.size()));
                 sum.succeeded++; sum.rebootRecommended = true;
             } else {
                 int okCnt = 0;
                 for (const auto& d : pciDevs) {
+                    if (!d.hasMsiKey) continue; // 0x7E/0xD1 guard: only enable on driver-declared MSI hardware
                     std::wstring p = d.regPath + L"\\Device Parameters\\Interrupt Management\\MessageSignaledInterruptProperties";
                     std::wstring err;
                     if (regWriteDword(HKEY_LOCAL_MACHINE, p.c_str(), L"MSISupported", 1, err)) ++okCnt;
                 }
-                log.info(format(L"OK  Enabled MSI/MSI-X (MSISupported=1) on %d/%d PCI I/O device(s).", okCnt, (int)pciDevs.size()));
+                log.info(format(L"OK  Enabled MSI/MSI-X (MSISupported=1) on %d/%d MSI-capable PCI I/O device(s).", okCnt, msiEligible));
                 sum.succeeded++; sum.rebootRecommended = true;
             }
         }

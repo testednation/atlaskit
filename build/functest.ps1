@@ -12,8 +12,8 @@ $exe32 = Join-Path $root "build\AtlasKit32.exe"
 # The shipped manifest, asserted exactly so a half-parsed profile cannot slip through. Counted
 # before any test profile is written: this used to expect 232/1770, which only matched when a
 # leftover throwaway profile from an interrupted run was still in the build profiles folder.
-$ExpectGroups = 316
-$ExpectActions = 3051
+$ExpectGroups = 313
+$ExpectActions = 2996
 $prof = Join-Path $root "build\profiles"
 
 # ProgramData is normally in the environment, but a stripped service shell can leave it
@@ -1296,8 +1296,8 @@ boot=safe
         ($wrpDry -match "wrp\.svc\.trustedinstaller" -and $wrpDry -match "wrp\.sfc\.disable" -and $wrpDry -match "wrp\.policy\.sfcdisable" -and $wrpDry -match "wrp\.task\.componentcleanup") $wrpDry
 
     $wfpDry = Run $exe @("--disable-wfp", "--dry-run", "--include-red")
-    Check "disable-wfp previews WFP netevents, mpsdrv, IKEEXT, PolicyAgent, SharedAccess, and BFE without touching boot WFPLWFS" `
-        ($wfpDry -match "wfp\.netevents\.off" -and $wfpDry -match "wfp\.svc\.mpsdrv" -and $wfpDry -match "wfp\.svc\.ikeext" -and $wfpDry -match "wfp\.svc\.policyagent" -and $wfpDry -match "wfp\.svc\.sharedaccess" -and $wfpDry -match "firewall\.svc\.bfe" -and $wfpDry -notmatch "WFPLWFS") $wfpDry
+    Check "disable-wfp previews WFP netevents, IKEEXT, PolicyAgent, SharedAccess, and BFE without touching kernel WFPLWFS/mpsdrv" `
+        ($wfpDry -match "wfp\.netevents\.off" -and $wfpDry -notmatch "wfp\.svc\.mpsdrv" -and $wfpDry -match "wfp\.svc\.ikeext" -and $wfpDry -match "wfp\.svc\.policyagent" -and $wfpDry -match "wfp\.svc\.sharedaccess" -and $wfpDry -match "firewall\.svc\.bfe" -and $wfpDry -notmatch "WFPLWFS") $wfpDry
 
     $fwDry = Run $exe @("--disable-firewall", "--dry-run", "--include-red")
     Check "disable-firewall previews netsh, mpssvc, BFE, policy keys, and direct SharedAccess profile keys" `
@@ -1305,7 +1305,7 @@ boot=safe
 
     $comboDry = Run $exe @("--disable-wrp", "--disable-wfp", "--disable-firewall", "--dry-run", "--include-red")
     $bfeHits = ([regex]::Matches($comboDry, "firewall\.svc\.bfe\s+\[red/safe\]")).Count
-    Check "combined WRP+WFP+Firewall flags deduplicate firewall.svc.bfe cleanly" ($bfeHits -eq 1 -and $comboDry -match "dry-run: 22 previewed" -and $comboDry -match "wrp\.svc\.trustedinstaller" -and $comboDry -match "wfp\.svc\.mpsdrv" -and $comboDry -match "firewall\.svc\.mpssvc") "bfeHits=$bfeHits"
+    Check "combined WRP+WFP+Firewall flags deduplicate firewall.svc.bfe cleanly" ($bfeHits -eq 1 -and $comboDry -match "dry-run: 21 previewed" -and $comboDry -match "wrp\.svc\.trustedinstaller" -and $comboDry -notmatch "wfp\.svc\.mpsdrv" -and $comboDry -match "firewall\.svc\.mpssvc") "bfeHits=$bfeHits"
 
     # Elevate Tweaks 1.1.39 completeness checks: (default) reg writes, GPU scripts, core C# tweaks,
     # and shell-wrapped cmd.exe / powershell.exe actions must all load and preview cleanly.

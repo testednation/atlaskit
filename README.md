@@ -14,15 +14,60 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.32.0-x64.exe        # 64-bit
-build\AtlasKit-1.32.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.32.1-x64.exe        # 64-bit
+build\AtlasKit-1.32.1-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.32.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.32.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.32.1.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.32.1-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.32.1
+
+**0x7E BSOD Removal & Kernel-Safety Hardening** — full audit of all 31 profiles and native
+executors to remove every un-avoidable `0x0000007E` (`SYSTEM_THREAD_EXCEPTION_NOT_HANDLED`)
+/ `0x7B` BSOD trigger and harden every keepable tweak with safe avoidance guards.
+Manifest: **31 profiles, 313 groups, 2,996 actions** (removed 3 pure-BSOD groups and 55
+un-avoidable 0x7E actions):
+
+- **Removed un-avoidable 0x7E / 0x7B BSOD tweaks**:
+  - `profiles/elevate.conf`: removed `[group elev.desktop-exc]` (PowerShell `Disable-PnpDevice`
+    on PCI standard ISA bridge / WmiAcpi + `Set-Service msisadrv/WmiAcpi Disabled` which
+    bypassed `kBootCritical`), `[group elev.disable-useless-devices]` (live `Disable-PnpDevice`
+    on ACPI Processor Aggregator / Thermal Zone / Wake Alarm / Intel PMT), `[group elev.power-savings]`
+    (all 7 ACPI/power/system-start kernel drivers: `acpipagr`, `GpuEnergyDrv`, `AcpiPmi`, `PRM`,
+    `acpitime`, `bam`, `dam`), Hyper-V kernel drivers & live root-bus `Disable-PnpDevice`
+    (`vmbushid`, `storflt`, `Vid`, `hvservice`, `HyperVideo`, `gencounter`, `hyperkbd`, `bttflt`,
+    `vmgid`, `vpci`, `umbus`, `ndisvirtualbus`, `elev.hyperv.51-54`), telemetry kernel drivers
+    (`Telemetry`, `intelpmt`, `kdnic`, `ndu`), AMD kernel driver `amdfendr`, Defender live
+    process kills (`elev.defender.1311-1314,1316,1318`) and kernel/PPL service deletions
+    (`MsSecCore`, `wtd`).
+  - `profiles/defender-remover.conf`: removed kernel/PPL/Pluton drivers (`MsSecCore`,
+    `SgrmAgent`, `PlutonHsp2`, `PlutonHeci`, `hsp`).
+  - `profiles/ancels.conf`: removed `anc.latency.gpuenergydrv` (`SYSTEM_START` kernel driver).
+  - `profiles/io.conf`: removed `io.mem.largepagedrivers` (wrong type / driver fault risk),
+    `io.svc.rdyboost` (`BOOT_START` volume upper filter; safe user-mode `EMDMgmt` kept), and
+    `io.svc.usbstor.manual`.
+  - `profiles/win10tweaker.conf`: removed `netbt` (`SYSTEM_START`), `lltdio`, and `rspndr`
+    NDIS kernel drivers.
+  - `profiles/wrp-wfp.conf`: removed `wfp.svc.mpsdrv` (`mpsdrv.sys` kernel callout driver;
+    firewall disable works cleanly via user-mode `mpssvc`/`IKEEXT`/`PolicyAgent`/`SharedAccess`).
+  - `profiles/telemetry.conf`: removed `telemetry.etw.eventlog.disabled` (`EventLog Start=4`;
+    safe `Start=manual` + ETW AutoLogger tweaks kept).
+- **Hardened & safely avoided 0x7E BSODs (kept tweaks + engine guards)**:
+  - `src/act_svc.cpp`: `execSvc` now enforces `isBootCriticalService()` and **never** calls
+    `ControlService(SERVICE_CONTROL_STOP)` live on `SERVICE_KERNEL_DRIVER` or
+    `SERVICE_FILE_SYSTEM_DRIVER` (start-type staged for next boot only).
+  - `src/deferred.cpp` & `src/runner.cpp`: synced `kFilterSvc`, expanded `kBootCritical` with
+    all 29 newly audited kernel/ACPI/Pluton/Hyper-V/filter drivers, and added `Disable-PnpDevice`,
+    `Set-Service`, and `LargePageDrivers` to `bsodRiskyAction()`.
+  - `profiles/io.conf` (`io.msi.storage`) & `src/directio.cpp`: MSI mode now only sets
+    `MSISupported=1` on PCI devices whose driver already exposes `MessageSignaledInterruptProperties`
+    (never forces MSI onto non-MSI hardware, avoiding 0x7E/0xD1); DirectIO `stopAndDisableSvc()`
+    now refuses `isBootCriticalService()` (`cldflt`/`bindflt`) and `DirectIoOptions::Maximum()`
+    keeps `disableCloudFilters = false`.
 
 ### 1.32.0
 

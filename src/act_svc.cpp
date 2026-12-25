@@ -4,6 +4,7 @@
 // SYSTEM_START is refused outright (that is the class of change that yields
 // 0x7B INACCESSIBLE_BOOT_DEVICE). This is enforced in code, not just in the profile.
 #include "atlas.h"
+#include "deferred.h"
 #include "engine.h"
 #include <taskschd.h>
 
@@ -62,6 +63,13 @@ bool queryService(const std::wstring& name, std::wstring& startOut, std::wstring
 }
 
 bool execSvc(const Action& a, Journal& j, std::wstring& status) {
+    bool wantDisableOrStop = (lower(a.svcStart) == L"disabled" || lower(a.svcState) == L"stopped");
+    if (wantDisableOrStop && isBootCriticalService(a.svcName)) {
+        status = format(L"REFUSED: '%s' is boot-critical / 0x7E BSOD-guarded — not touched",
+                        a.svcName.c_str());
+        return false;
+    }
+
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) {
         status = L"OpenSCManagerW failed: " + strerr(GetLastError());
@@ -86,6 +94,9 @@ bool execSvc(const Action& a, Journal& j, std::wstring& status) {
     auto* cfg = (QUERY_SERVICE_CONFIGW*)buf.data();
     bool haveCfg = QueryServiceConfigW(svc, cfg, (DWORD)buf.size(), &bytesNeeded) != FALSE;
     DWORD oldStart = haveCfg ? cfg->dwStartType : (DWORD)-1;
+    bool isKernelDriver = haveCfg &&
+        (cfg->dwServiceType == SERVICE_KERNEL_DRIVER ||
+         cfg->dwServiceType == SERVICE_FILE_SYSTEM_DRIVER);
 
     SERVICE_STATUS st{};
     bool haveState = QueryServiceStatus(svc, &st) != FALSE;
@@ -131,12 +142,18 @@ bool execSvc(const Action& a, Journal& j, std::wstring& status) {
                 }
             }
         } else if (a.svcState == L"stopped" && oldState == SERVICE_RUNNING) {
-            SERVICE_STATUS st{};
-            if (QueryServiceStatus(svc, &st) && !(st.dwControlsAccepted & SERVICE_ACCEPT_STOP)) {
-                // EventLog and friends cannot be stopped; asking would only produce a failure
-                // for a state the service itself refuses to leave.
-            } else if (!ControlService(svc, SERVICE_CONTROL_STOP, &st))
-                status = L"ControlService(STOP) failed: " + strerr(GetLastError());
+            if (isKernelDriver) {
+                // 0x7E BSOD guard: NEVER unload/stop a kernel or filesystem driver live.
+                // Start type was staged above and takes effect cleanly at next reboot.
+                status = L"driver/filter start staged only (not stopped live — 0x7E guard)";
+            } else {
+                SERVICE_STATUS st2{};
+                if (QueryServiceStatus(svc, &st2) && !(st2.dwControlsAccepted & SERVICE_ACCEPT_STOP)) {
+                    // EventLog and friends cannot be stopped; asking would only produce a failure
+                    // for a state the service itself refuses to leave.
+                } else if (!ControlService(svc, SERVICE_CONTROL_STOP, &st2))
+                    status = L"ControlService(STOP) failed: " + strerr(GetLastError());
+            }
         }
     }
     CloseServiceHandle(svc);

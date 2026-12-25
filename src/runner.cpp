@@ -172,7 +172,7 @@ bool bsodRiskyAction(const Action& a, std::wstring* why) {
             return hit(L"HVCI / core isolation / VBS");
         if (containsCI(path, L"memory management") &&
             (val == L"disablepagingexecutive" || val == L"clearpagefileatshutdown" ||
-             val == L"largesystemcache" || containsCI(val, L"paging")))
+             val == L"largesystemcache" || val == L"largepagedrivers" || containsCI(val, L"paging")))
             return hit(L"kernel memory-management value");
         if (containsCI(path, L"wmi\\autologger") || containsCI(path, L"winevt\\channels") ||
             (containsCI(path, L"eventlog") && !(a.kind == K_REGKEY && !isKeyDel)))
@@ -193,9 +193,11 @@ bool bsodRiskyAction(const Action& a, std::wstring* why) {
             c.find(L"dism") != std::wstring::npos ||
             c.find(L"msisupported") != std::wstring::npos ||
             c.find(L"fltmc") != std::wstring::npos ||
+            c.find(L"disable-pnpdevice") != std::wstring::npos ||
+            c.find(L"set-service") != std::wstring::npos ||
             c.find(L"sc.exe config") != std::wstring::npos ||
             c.find(L"sc config") != std::wstring::npos)
-            return hit(L"boot/DISM/filter command");
+            return hit(L"boot/DISM/filter/PnP command");
     }
     if (a.kind == K_FEATURE) return hit(L"optional-feature servicing (DISM)");
     if (a.kind == K_RESTORE) return hit(L"System Restore policy");
