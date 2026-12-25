@@ -1072,10 +1072,11 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"  --hwscan                     hardware & OS snapshot (CPU, RAM, GPU, SSD, VBS/HAGS/UCPD)");
         log.info(L"  --score                      0-100 optimization score across 5 categories");
         log.info(L"  --recommend                  hardware-aware tweak recommendations");
-        log.info(L"  --preset NAME                starter | gaming | privacy | debloat | nothrottle | noscan | motw");
-        log.info(L"                               noscan = Remove all scanning & logging (Windows + browsers),");
-        log.info(L"                               motw = Disable Mark of the Web blocking (Winaero-style);");
-        log.info(L"                               both dry-run unless --apply --include-red --yes");
+        log.info(L"  --preset NAME                starter | gaming | privacy | debloat | nothrottle | win11-annoyances | openfile | noscan | motw");
+        log.info(L"                               win11-annoyances = disable Win11 ads/nags/Explorer/Edge/AI/popup annoyances (+ openfile with --include-red),");
+        log.info(L"                               openfile / motw = Disable Open File Security Warning & Mark of the Web blocking (Winaero-style),");
+        log.info(L"                               noscan = Remove all scanning & logging (Windows + browsers);");
+        log.info(L"                               noscan and openfile/motw dry-run unless --apply --include-red --yes");
         log.info(L"  --clear-standby              flush standby memory list natively (NtSetSystemInformation)");
         log.info(L"  --history                    list all active and undone change journals");
         log.info(L"  --extract-profiles DIR       dump all embedded .conf profile files to DIR");
@@ -1461,8 +1462,9 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
     }
     if (hasFlag(argc, argv, L"--preset")) {
         std::wstring pname = trim(flagValue(argc, argv, L"--preset"));
-        if (lower(pname) == L"noscan" || lower(pname) == L"motw") {
-            bool motw = lower(pname) == L"motw";
+        std::wstring pl = lower(pname);
+        if (pl == L"noscan" || pl == L"motw" || pl == L"openfile" || pl == L"open-file") {
+            bool motw = (pl != L"noscan");
             std::vector<const Action*> raw;
             for (const auto& a : m.actions)
                 if (motw ? isMotwToggleAction(a) : isNoscanPresetAction(a))
@@ -1476,7 +1478,7 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             for (const auto& h : held) log.warn(conflictLine(h));
             log.info(format(L"preset '%s': %s (%d action(s), %d held back)",
                             pname.c_str(),
-                            motw ? L"Disable Mark of the Web blocking (Winaero-style)"
+                            motw ? L"Disable Open File Security Warning & Mark of the Web blocking (Winaero-style)"
                                  : L"Remove all scanning & logging (Windows + browsers)",
                             (int)sel.size(), (int)held.size()));
             bool runDry = dry || !hasFlag(argc, argv, L"--apply");
@@ -1500,7 +1502,7 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         auto sel = selectPreset(m, pname, hw, expert, desc,
                                 e.winReAvailable(winreWhy));
         if (desc.empty()) {
-            log.err(L"unknown preset: " + pname + L" (use starter | gaming | privacy | debloat | noscan | motw)");
+            log.err(L"unknown preset: " + pname + L" (use starter | gaming | privacy | debloat | nothrottle | win11-annoyances | openfile | noscan | motw)");
             return 2;
         }
         log.info(format(L"preset '%s': %s (%d action(s))", pname.c_str(), desc.c_str(),

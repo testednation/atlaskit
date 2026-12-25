@@ -1769,6 +1769,8 @@ bool isMotwToggleAction(const Action& a) {
     if (!a.usable()) return false;
     if (iStartsWith(a.id, L"shellpolicy.openfile.")) return true;
     if (iStartsWith(a.id, L"shellpolicy.motw.")) return true;
+    if (iStartsWith(a.id, L"win11.openfile.")) return true;
+    if (lower(a.group) == L"win11-openfile-warning") return true;
     // elevate.conf equivalents (diffed, referenced not duplicated):
     if (a.group == L"elev.set-up-low-risk-files") return true;
     // Zones\3 1806 in elevate.conf: match by target, id is generated.

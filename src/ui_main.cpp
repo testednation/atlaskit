@@ -2341,7 +2341,7 @@ static const int TL_SHORTCUTS = 2168, TL_WELCOME = 2169;
 static const int TL_C_PURGE = 2170, TL_C_DEFERRED = 2171, TL_C_DRVSTORE = 2172;
 static const int TL_C_COMPONENT = 2173, TL_C_ACCOUNTS = 2174, TL_C_LANGUAGE = 2175;
 static const int TL_C_EVENTLOG = 2176, TL_C_MAINT = 2177, TL_C_WIM = 2178;
-static const int TL_UNATTENDED = 2179, TL_C_LATENCY = 2180, TL_TAB = 2181, TL_PNOTHROTTLE = 2182;
+static const int TL_UNATTENDED = 2179, TL_C_LATENCY = 2180, TL_TAB = 2181, TL_PNOTHROTTLE = 2182, TL_PANNOY = 2183;
 
 // ---- AtlasKit 1.18.0 Suites modal dialog (Latency, Autoruns, Power, Caches, Network, GPU, Export/Import, Backup) ----
 static const int ST_LOG = 2401, ST_LAT = 2402, ST_AUTO = 2403, ST_PWR = 2404, ST_UNPARK = 2405, ST_PWR_RST = 2406;
@@ -5243,11 +5243,12 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             L"Apply preset immediately (otherwise load into checklist)",
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, tx, ty, 440, 22,
             hwnd, (HMENU)TL_APPLY_NOW, nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Preset: Starter",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx,       ty + 30, 146, 30, hwnd, (HMENU)TL_PSTARTER,     nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Preset: Gaming/FPS",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 152, ty + 30, 146, 30, hwnd, (HMENU)TL_PGAMING,      nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Preset: Privacy/AI",  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 304, ty + 30, 146, 30, hwnd, (HMENU)TL_PPRIV,        nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Preset: Debloat",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 456, ty + 30, 146, 30, hwnd, (HMENU)TL_PDEBLOAT,     nullptr, nullptr));
-        add(0, CreateWindowExW(0, L"BUTTON", L"Preset: No Throttle", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 608, ty + 30, 148, 30, hwnd, (HMENU)TL_PNOTHROTTLE,  nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Starter",          WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx,       ty + 30, 121, 30, hwnd, (HMENU)TL_PSTARTER,     nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Gaming / FPS",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 127, ty + 30, 121, 30, hwnd, (HMENU)TL_PGAMING,      nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Privacy / AI",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 254, ty + 30, 121, 30, hwnd, (HMENU)TL_PPRIV,        nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Debloat",          WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 381, ty + 30, 121, 30, hwnd, (HMENU)TL_PDEBLOAT,     nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"No Throttle",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 508, ty + 30, 121, 30, hwnd, (HMENU)TL_PNOTHROTTLE,  nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON", L"Win11 Annoyances", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 635, ty + 30, 121, 30, hwnd, (HMENU)TL_PANNOY,       nullptr, nullptr));
 
         add(0, CreateWindowExW(0, L"BUTTON", L"Remove UCPD.sys",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx,       ty + 72, 184, 30, hwnd, (HMENU)TL_UCPD,    nullptr, nullptr));
         add(0, CreateWindowExW(0, L"BUTTON", L"Diagnose System",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 190, ty + 72, 184, 30, hwnd, (HMENU)TL_DIAG,    nullptr, nullptr));
@@ -5264,7 +5265,7 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx, ty + 154, 756, 30, hwnd,
             (HMENU)TL_NOSCAN, nullptr, nullptr));
         add(0, CreateWindowExW(0, L"BUTTON",
-            L"Disable Mark of the Web blocking (Winaero-style) - tick set",
+            L"Disable Open File Warning & Mark of the Web - tick set",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx, ty + 194, 374, 30, hwnd,
             (HMENU)TL_MOTW, nullptr, nullptr));
         add(0, CreateWindowExW(0, L"BUTTON",
@@ -5437,7 +5438,8 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (id == TL_PGAMING)     { applyPresetSelection(hwnd, L"gaming",     runNow); return 0; }
         if (id == TL_PPRIV)       { applyPresetSelection(hwnd, L"privacy",    runNow); return 0; }
         if (id == TL_PDEBLOAT)    { applyPresetSelection(hwnd, L"debloat",    runNow); return 0; }
-        if (id == TL_PNOTHROTTLE) { applyPresetSelection(hwnd, L"nothrottle", runNow); return 0; }
+        if (id == TL_PNOTHROTTLE) { applyPresetSelection(hwnd, L"nothrottle",       runNow); return 0; }
+        if (id == TL_PANNOY)      { applyPresetSelection(hwnd, L"win11-annoyances", runNow); return 0; }
         if (id == TL_STANDBY)  { doStandbyFlush(hwnd); return 0; }
         if (id == TL_DIRECTIO) { openDirectIoDialog(hwnd); refreshToolsSummary(st); return 0; }
         if (id == TL_SUITES)   { openSuitesDialog(hwnd); refreshToolsSummary(st); return 0; }
@@ -5482,16 +5484,21 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         }
         if (id == TL_MOTW) {
-            if (MessageBoxW(hwnd,
-                    L"Tick the Mark of the Web blocking-off set (Winaero-style)?\n\n"
-                    L"Downloaded files stop being tagged with their zone of origin "
-                    L"and the Open File security warning goes away. RED tier: "
-                    L"SmartScreen and Office Protected View lose the origin "
-                    L"signal. Nothing runs until you Apply checked in the main "
-                    L"window (Preview first). Files already tagged need "
-                    L"Strip Mark of the Web / the Unblock context-menu verb.",
-                    L"AtlasKit - Disable Mark of the Web blocking",
-                    MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+            if (showScrollDialog(hwnd,
+                    L"AtlasKit - Disable Open File Security Warning & Mark of the Web",
+                    L"Warning: Disables Open File security prompts & MOTW (RED tier)",
+                    L"Tick the complete Open File Security Warning & Mark of the Web disable set?\n\n"
+                    L"This disables \"Open File - Security Warning\" (\"The publisher could not be verified\" / "
+                    L"\"Do you want to run this file?\" / \"These files might be harmful\") across:\n"
+                    L"  - Attachment Manager & Associations (HKCU + HKLM SaveZoneInformation, DefaultFileTypeRisk, LowRiskFileTypes)\n"
+                    L"  - Internet, Local Intranet (NAS/SMB/UNC shares), Trusted & Local Machine zones (1806/1800 = 0)\n"
+                    L"  - UNC network share Intranet trust (ZoneMap UNCAsIntranet=1)\n"
+                    L"  - Downloaded executable signature prompts (CheckExeSignatures=no, RunInvalidSignatures=1)\n"
+                    L"  - ShellExecuteEx zone-check bypass (SEE_MASK_NOZONECHECKS=1)\n\n"
+                    L"RED tier: SmartScreen and Office Protected View lose the origin signal. "
+                    L"Nothing runs until you Preview and Apply checked in the main window. "
+                    L"Files already tagged need Strip Mark of the Web / the Unblock context-menu verb.",
+                    L"Tick Set", L"Cancel", true, true) != IDOK)
                 return 0;
             int ticked = 0;
             for (const auto& a : g.m.actions) {
@@ -5504,7 +5511,7 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g.includeRed = true;
             if (g.chkRed) SendMessageW(g.chkRed, BM_SETCHECK, BST_CHECKED, 0);
             populate();
-            uiLog(2, format(L"motw toggle: %d action(s) ticked (incl. red tier) "
+            uiLog(2, format(L"openfile/motw toggle: %d action(s) ticked (incl. red tier) "
                             L"- Preview, then Apply checked", ticked));
             MessageBoxW(hwnd, format(L"%d actions ticked in the main window.\n\n"
                                      L"Close Tools, Preview, then Apply checked.",

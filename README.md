@@ -12,15 +12,67 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.30.0-x64.exe        # 64-bit
-build\AtlasKit-1.30.0-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.31.0-x64.exe        # 64-bit
+build\AtlasKit-1.31.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.30.0.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.30.0-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.31.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.31.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.31.0
+
+Complete Windows 11 Annoyances & Open File Security Warning disable profile
+(`profiles/win11-annoyances.conf`) + `--preset win11-annoyances` + `--preset openfile`.
+Manifest: **28 profiles, 310 groups, 2,972 actions** (was 27/305/2,824 — **148 new
+curated, verified, reversible actions across 5 groups**, 0 duplicate curated targets,
+`curatedLost=0`):
+
+- **`win11-ads-nags`** (39 actions): disables "Let's finish setting up your device"
+  (SCOOBE), post-update Welcome Experience, Settings/Start/Task View/Lock Screen tips &
+  suggested content, silent promoted Store app installs, Windows Consumer Features,
+  Cloud-Optimized Content, Consumer Account State nags, Windows Spotlight overlays, lock
+  screen Weather/Finance/Sports cards & lock screen app/toast notifications, Settings
+  Online Tips & Account notifications, Feedback Hub prompts, Windows Backup nags,
+  OneDrive KFM / sync nags, and promotional system toast channels.
+- **`win11-explorer-ui`** (43 actions): stops Edge tabs from flooding Alt+Tab
+  (`MultiTaskingAltTabFilter=3`), disables Snap Bar/Snap Fill/Joint Resize/Aero Shake,
+  hides Taskbar Chat/Widgets/Feeds/Task View/Share/badges/flashing/Store pin & aligns
+  left, hides Start Phone Link companion/Recent/Most Used/Web Search, removes File
+  Explorer Gallery, Home, Recommended carousel, Graph cloud items, OneDrive sync ads,
+  automatic Folder Type switching (`NotSpecified`), "Look in Microsoft Store" / "New app
+  installed" / "Use Web service" / Low Disk Space prompts, "- Shortcut" suffix, auto-hiding
+  scrollbars (`DynamicScrollbars=0`), logon startup delay, and post-reboot app relaunch
+  (`DisableAutomaticRestartSignOn=1`, `RestartApps=0`).
+- **`win11-apps-edge-ai`** (21 actions): stops Edge desktop shortcut re-creation,
+  First-Run wizard, default-browser nagging, promotional tabs/recommendations, Discover,
+  standalone sidebar, Spotlight, sponsored top sites, Split Screen & Web Widget; disables
+  Paint Cocreator/Generative Fill/Image Creator AI, Recall snapshot saving, Suggested
+  Actions clipboard popups, and Connected Devices / Phone Link / Nearby Share prompts.
+- **`win11-popups-input`** (20 actions): disables Sticky Keys (5x Shift), Filter Keys
+  (8s Right Shift), and Toggle Keys (5s NumLock) popups, Windows Audio Ducking (80%
+  volume drop on calls/mic), Program Compatibility Assistant popups, USB error popups,
+  Touch Keyboard auto-popup & Pen icon, AutoPlay toasts, Windows Update restart/latest
+  nags, Store auto-downloads, Security enhanced nags, and "Get an app to open
+  ms-gamingoverlay" Store popups.
+- **`win11-openfile-warning`** (25 actions): completes full "Open File - Security
+  Warning" disable alongside `shell-policy.conf` — machine-wide HKLM Attachment Manager
+  & Associations (`HideZoneInfoOnProperties=1`, `DefaultFileTypeRisk=6152`, extended
+  `LowRiskFileTypes`), verified Internet Zone (`Zones\3\1806=0`), Local Intranet /
+  NAS / SMB network share zones (`Zones\1\1806=0` HKCU/HKLM + policy hives), Trusted &
+  Local Machine zones (`Zones\2`, `Zones\0`), IFRAME launch (`1800=0`), UNC network share
+  Intranet trust (`ZoneMap\UNCAsIntranet=1`, `AutoDetect=0`, `IntranetName=1`,
+  `ProxyBypass=1`), downloaded executable signature verification off
+  (`CheckExeSignatures=no`, `RunInvalidSignatures=1` HKCU/HKLM), ShellExecuteEx global
+  zone-check bypass (`SEE_MASK_NOZONECHECKS=1` HKLM/HKCU), and suppressing the yellow
+  security-settings warning banner (`DisableSecuritySettingsCheck=1`).
+- **Presets & GUI**: added `--preset win11-annoyances` (aliases `annoyances`, `win11`)
+  and `--preset openfile` (alias `open-file` / `motw`), expanded `isMotwToggleAction()` to
+  cover all `win11-openfile-warning` actions, added the one-click **`Win11 Annoyances`**
+  preset button in `Tools & Presets` (Tab 0), and updated the Open File Warning / Mark of
+  the Web toggle button and scrollable warning dialog.
 
 ### 1.30.0
 

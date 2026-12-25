@@ -12,8 +12,8 @@ $exe32 = Join-Path $root "build\AtlasKit32.exe"
 # The shipped manifest, asserted exactly so a half-parsed profile cannot slip through. Counted
 # before any test profile is written: this used to expect 232/1770, which only matched when a
 # leftover throwaway profile from an interrupted run was still in the build profiles folder.
-$ExpectGroups = 305
-$ExpectActions = 2824
+$ExpectGroups = 310
+$ExpectActions = 2972
 $prof = Join-Path $root "build\profiles"
 
 # ProgramData is normally in the environment, but a stripped service shell can leave it
@@ -257,7 +257,7 @@ try {
     $h125 = Run $exe @("--help")
     Check "help lists 1.25.0 flags" ($h125 -match "--drivers" -and $h125 -match "--crashes" -and $h125 -match "--reg-snapshot" -and $h125 -match "--search" -and $h125 -match "--save-custom" -and $h125 -match "--diff") $h125
     $ver125 = Run $exe @("--version")
-    Check "version is 1.29.0" ($ver125 -match "AtlasKit 1\.29\.0") $ver125
+    Check "version is 1.31.0" ($ver125 -match "AtlasKit 1\.31\.0") $ver125
     $winDry = Run $exe @("--apply", "--dry-run", "--group", "winaero-context")
     Check "winaero-context dry-runs default-off" ($winDry -match "winaero-context") $winDry
     $winDry2 = Run $exe @("--apply", "--dry-run", "--group", "winaero-boot-login")
@@ -423,6 +423,18 @@ try {
         $ntDry -match "nothrottle\.edge\.timers\.off" -and $ntDry -match "nothrottle\.chrome\.timers\.off" -and
         $ntDry -match "anc\.latency\.throttleoff" -and $ntDry -match "io\.smb\.throttle\.off"
     ) $ntDry
+    $annDry = Run $exe @("--preset", "win11-annoyances", "--dry-run")
+    Check "1.31.0 --preset win11-annoyances previews all Win11 annoyance groups cleanly" (
+        $annDry -match "win11\.annoy\.scoobe" -and $annDry -match "win11\.annoy\.alttab\.noedge" -and
+        $annDry -match "win11\.annoy\.paint\.cocreator\.off" -and $annDry -match "win11\.annoy\.stickykeys\.off" -and
+        $annDry -match "win11\.annoy\.audio\.noducking" -and $annDry -match "win11\.openfile\.zonemap\.unc"
+    ) $annDry
+    $ofDry = Run $exe @("--preset", "openfile", "--dry-run")
+    Check "1.31.0 --preset openfile previews complete Open File Security Warning + MOTW set" (
+        $ofDry -match "shellpolicy\.openfile\.savezone" -and $ofDry -match "win11\.openfile\.lowrisk\.hklm" -and
+        $ofDry -match "win11\.openfile\.zone1\.1806\.hkcu" -and $ofDry -match "win11\.openfile\.nozonechecks\.hklm" -and
+        $ofDry -match "win11\.openfile\.sig\.check\.hkcu"
+    ) $ofDry
 
     # ---------------------------------------------------------------- 2. release identity
     Step "release identity"
@@ -1329,7 +1341,7 @@ boot=safe
     Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
     $ep = Run $exe @("--extract-profiles", $epDir)
     $epCnt = @(Get-ChildItem (Join-Path $epDir "*.conf") -ErrorAction SilentlyContinue).Count
-    Check "extract-profiles dumps all embedded .conf files" ($ep -match "extracted 27 profile" -and $epCnt -eq 27) $ep
+    Check "extract-profiles dumps all embedded .conf files" ($ep -match "extracted 28 profile" -and $epCnt -eq 28) $ep
     Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
 
     # ------------------------------------------------- 12c. Windows.old scan / fix-acl / extract / Soldier Mode restore

@@ -293,15 +293,31 @@ std::vector<const Action*> selectPreset(const Manifest& m, const std::wstring& p
         descOut = L"Disable all throttling (CPU/EPP/cooling/states, EcoQoS, BAM, QoS, MMCSS net, SMB, NVMe, USB/PCIe, mouse, DO/BITS, Edge/Chrome)";
         groups = {L"nothrottle-cpu", L"nothrottle-io", L"nothrottle-apps",
                   L"gaming-power", L"anc-latency", L"anc-network", L"io-smb"};
+    } else if (p == L"win11-annoyances" || p == L"annoyances" || p == L"win11") {
+        descOut = L"Disable all Windows 11 annoyances (ads/SCOOBE/Spotlight, Start/Taskbar/Explorer clutter, Edge/Paint AI, popups/hotkeys/audio ducking, + Open File Warning when red tier enabled)";
+        groups = {L"win11-ads-nags", L"win11-explorer-ui", L"win11-apps-edge-ai",
+                  L"win11-popups-input", L"win11-openfile-warning",
+                  L"win11-ai-shell", L"ai-copilot", L"ai-recall", L"ai-search"};
     } else {
         descOut = L"";
         return {};
     }
 
+    bool wantWin11Extras = (p == L"win11-annoyances" || p == L"annoyances" || p == L"win11");
     std::vector<const Action*> raw;
     for (const auto& a : m.actions) {
         if (!a.usable()) continue;
-        if (!groups.count(lower(a.group))) continue;
+        bool match = groups.count(lower(a.group)) != 0;
+        if (!match && wantWin11Extras) {
+            // Also pull in existing curated Open File Warning & MOTW tweaks plus the two
+            // already-curated annoyance entries that were deduped out of win11-annoyances.conf.
+            if (iStartsWith(a.id, L"shellpolicy.openfile.") ||
+                iStartsWith(a.id, L"shellpolicy.motw.") ||
+                lower(a.id) == L"anc.privacy.softlanding" ||
+                lower(a.id) == L"atlasos.privacy.disable.privacy.experience.1")
+                match = true;
+        }
+        if (!match) continue;
         if (a.tier == TIER_RED && !includeRed) continue;
         raw.push_back(&a);
     }
