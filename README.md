@@ -1,3 +1,5 @@
+<p align="left"><img src="res/shternware-logo.png" width="96" alt="atlaskit icon"></p>
+
 # AtlasKit
 
 **by Shternware by Merkosoft — Software that shines.**
@@ -1359,3 +1361,5 @@ Downloads:
 - [AtlasKit-1.30.0-x86.exe](https://gitlab.com/-/project/90108178/uploads/7cf55ccf52e7df9702f1bb47f0f575e1/AtlasKit-1.30.0-x86.exe)
 
 <!-- latest-release:end -->
+
+**Mirrors:** [GitHub](https://github.com/testednation/atlaskit) · [GitLab](https://gitlab.com/ibay770/atlaskit) · [GitFlic](https://gitflic.ru/project/ibay770/atlaskit)
