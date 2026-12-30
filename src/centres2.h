@@ -131,6 +131,9 @@ bool isMotwToggleAction(const Action& a);
 // diffed out of noscan.conf as duplicates (Defender/SmartScreen/telemetry/
 // Edge equivalents already living in other profiles).
 bool isNoscanPresetAction(const Action& a);
+// Preset "Relax Code Signing Policies": codesign-driver + codesign-user plus
+// curated PowerShell/signature-prompt/BCD signing actions (referenced, not duplicated).
+bool isCodesignPresetAction(const Action& a);
 // Remove Zone.Identifier ADS (Mark of the Web) from a file, or a folder
 // (recursive optional). Dry-run reports first. NOT undoable: the stream
 // contents are gone; journal records what was stripped for audit only.

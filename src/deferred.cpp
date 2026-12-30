@@ -592,6 +592,8 @@ DeferClass deferClass(const Action& a, std::wstring* effect) {
             c.find(L"sc.exe delete") != std::wstring::npos ||
             c.find(L"sc delete") != std::wstring::npos ||
             c.find(L"disable-pnpdevice") != std::wstring::npos ||
+            c.find(L"dmaremappingcompatible") != std::wstring::npos ||
+            c.find(L"deletejournal") != std::wstring::npos ||
             c.find(L"disable-netadapterbinding") != std::wstring::npos ||
             (c.find(L"netsh") != std::wstring::npos && c.find(L"reset") != std::wstring::npos) ||
             c.find(L"netsh wfp") != std::wstring::npos ||
@@ -662,9 +664,9 @@ DeferClass deferClass(const Action& a, std::wstring* effect) {
         }
         if (ci(a.regPath, L"hypervisorenforcedcodeintegrity") ||
             ci(a.regValue, L"hypervisorenforcedcodeintegrity") ||
-            ci(a.regPath, L"deviceguard") || ci(a.id, L"hvci") ||
-            ci(a.id, L"core-isolation") || ci(a.id, L"disablevbs")) {
-            set(L"HVCI/core-isolation change - only takes effect at next boot");
+            ci(a.regPath, L"deviceguard") || ci(a.regPath, L"\\control\\ci\\") ||
+            ci(a.id, L"hvci") || ci(a.id, L"core-isolation") || ci(a.id, L"disablevbs")) {
+            set(L"HVCI/VBS/code-integrity policy change - takes effect at next boot");
             return DEFER_REBOOT;
         }
         if (ci(a.regPath, L"memory management") &&

@@ -12,8 +12,8 @@ $exe32 = Join-Path $root "build\AtlasKit32.exe"
 # The shipped manifest, asserted exactly so a half-parsed profile cannot slip through. Counted
 # before any test profile is written: this used to expect 232/1770, which only matched when a
 # leftover throwaway profile from an interrupted run was still in the build profiles folder.
-$ExpectGroups = 313
-$ExpectActions = 2996
+$ExpectGroups = 312
+$ExpectActions = 2965
 $prof = Join-Path $root "build\profiles"
 
 # ProgramData is normally in the environment, but a stripped service shell can leave it
@@ -257,7 +257,7 @@ try {
     $h125 = Run $exe @("--help")
     Check "help lists 1.25.0 flags" ($h125 -match "--drivers" -and $h125 -match "--crashes" -and $h125 -match "--reg-snapshot" -and $h125 -match "--search" -and $h125 -match "--save-custom" -and $h125 -match "--diff") $h125
     $ver125 = Run $exe @("--version")
-    Check "version is 1.32.0" ($ver125 -match "AtlasKit 1\.32\.0") $ver125
+    Check "version is 1.33.0" ($ver125 -match "AtlasKit 1\.33\.0") $ver125
     $winDry = Run $exe @("--apply", "--dry-run", "--group", "winaero-context")
     Check "winaero-context dry-runs default-off" ($winDry -match "winaero-context") $winDry
     $winDry2 = Run $exe @("--apply", "--dry-run", "--group", "winaero-boot-login")
@@ -449,6 +449,11 @@ try {
         $gpuDry -match "gpu\.vendor\.nv\.fts\.44231" -and $gpuDry -match "gpu\.vendor\.amd\.telemetry\.off" -and
         $gpuDry -match "gpu\.vendor\.intel\.sur\.off"
     ) $gpuDry
+    $csDry = Run $exe @("--preset", "codesign", "--dry-run")
+    Check "1.33.0 --preset codesign previews Relax Code Signing Policies set" (
+        $csDry -match "codesign\.ci\.blocklist\.off" -and $csDry -match "codesign\.wintrust\.softpub\.state" -and
+        $csDry -match "codesign\.driver\.policy\.ignore" -and $csDry -match "bcd\.flightsigning"
+    ) $csDry
     $auDry = Run $exe @("--autounattend", (Join-Path $env:TEMP "zz-ak-unattend.xml"), "--dry-run")
     Check "1.32.0 --autounattend dry-runs cleanly" ($auDry -match "autounattend \[dry-run\]") $auDry
     $ugSt = Run $exe @("--update-guard", "status")
@@ -1363,7 +1368,7 @@ boot=safe
     Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
     $ep = Run $exe @("--extract-profiles", $epDir)
     $epCnt = @(Get-ChildItem (Join-Path $epDir "*.conf") -ErrorAction SilentlyContinue).Count
-    Check "extract-profiles dumps all embedded .conf files" ($ep -match "extracted 31 profile" -and $epCnt -eq 31) $ep
+    Check "extract-profiles dumps all embedded .conf files" ($ep -match "extracted 32 profile" -and $epCnt -eq 32) $ep
     Remove-Item $epDir -Recurse -Force -ErrorAction SilentlyContinue
 
     # ------------------------------------------------- 12c. Windows.old scan / fix-acl / extract / Soldier Mode restore

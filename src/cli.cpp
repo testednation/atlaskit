@@ -1081,12 +1081,13 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         log.info(L"  --hwscan                     hardware & OS snapshot (CPU, RAM, GPU, SSD, VBS/HAGS/UCPD)");
         log.info(L"  --score                      0-100 optimization score across 5 categories");
         log.info(L"  --recommend                  hardware-aware tweak recommendations");
-        log.info(L"  --preset NAME                starter | gaming | privacy | debloat | nothrottle | win11-annoyances | browsers | office | gpu-clean | openfile | noscan | motw");
+        log.info(L"  --preset NAME                starter | gaming | privacy | debloat | nothrottle | win11-annoyances | browsers | office | gpu-clean | openfile | noscan | motw | codesign");
         log.info(L"                               win11-annoyances = disable Win11 ads/nags/Explorer/Edge/AI/popup annoyances (+ openfile with --include-red),");
         log.info(L"                               browsers = Chrome/Brave/Firefox/Edge policy debloat, office = M365 Copilot/telemetry/nags, gpu-clean = NV/AMD/Intel bloat,");
         log.info(L"                               openfile / motw = Disable Open File Security Warning, Office Protected View & MOTW blocking,");
-        log.info(L"                               noscan = Remove all scanning & logging (Windows + browsers);");
-        log.info(L"                               noscan and openfile/motw dry-run unless --apply --include-red --yes");
+        log.info(L"                               noscan = Remove all scanning & logging (Windows + browsers),");
+        log.info(L"                               codesign = Relax Code Signing Policies (driver CI/HVCI/VBS/SetupAPI, Authenticode/SRP/AppX/WSH/PS, BCD signing);");
+        log.info(L"                               noscan, openfile/motw, and codesign dry-run unless --apply --include-red --yes");
         log.info(L"  --restart-explorer           restart explorer.exe and broadcast WM_SETTINGCHANGE/SHChangeNotify");
         log.info(L"  --edge-redirect-install|remove|status  redirect microsoft-edge: links to your real default browser");
         log.info(L"  --autounattend PATH [--preset P] [--local-user U] [--stage-usb E:]  generate Win11 zero-bloat autounattend.xml (+ USB $OEM$)");
@@ -1480,12 +1481,17 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
     if (hasFlag(argc, argv, L"--preset")) {
         std::wstring pname = trim(flagValue(argc, argv, L"--preset"));
         std::wstring pl = lower(pname);
-        if (pl == L"noscan" || pl == L"motw" || pl == L"openfile" || pl == L"open-file") {
-            bool motw = (pl != L"noscan");
+        if (pl == L"noscan" || pl == L"motw" || pl == L"openfile" || pl == L"open-file" ||
+            pl == L"codesign" || pl == L"code-signing" || pl == L"signing") {
+            bool isNoscan = (pl == L"noscan");
+            bool isCodesign = (pl == L"codesign" || pl == L"code-signing" || pl == L"signing");
             std::vector<const Action*> raw;
-            for (const auto& a : m.actions)
-                if (motw ? isMotwToggleAction(a) : isNoscanPresetAction(a))
-                    raw.push_back(&a);
+            for (const auto& a : m.actions) {
+                bool hit = isNoscan ? isNoscanPresetAction(a)
+                         : isCodesign ? isCodesignPresetAction(a)
+                         : isMotwToggleAction(a);
+                if (hit) raw.push_back(&a);
+            }
             RunGates gates;
             gates.redAllowed = true;
             gates.assumeYes = assumeYes;
@@ -1493,10 +1499,13 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
             std::vector<HeldBack> held;
             auto sel = arbitrateByTarget(raw, held, gates);
             for (const auto& h : held) log.warn(conflictLine(h));
+            const wchar_t* pdesc = isNoscan
+                ? L"Remove all scanning & logging (Windows + browsers)"
+                : isCodesign
+                    ? L"Relax Code Signing Policies (kernel/driver CI, HVCI/VBS, SetupAPI, Authenticode/SRP/AppX/WSH/PowerShell & BCD signing)"
+                    : L"Disable Open File Security Warning & Mark of the Web blocking (Winaero-style)";
             log.info(format(L"preset '%s': %s (%d action(s), %d held back)",
-                            pname.c_str(),
-                            motw ? L"Disable Open File Security Warning & Mark of the Web blocking (Winaero-style)"
-                                 : L"Remove all scanning & logging (Windows + browsers)",
+                            pname.c_str(), pdesc,
                             (int)sel.size(), (int)held.size()));
             bool runDry = dry || !hasFlag(argc, argv, L"--apply");
             {
@@ -1519,7 +1528,7 @@ int runCli(int argc, wchar_t** argv, const Manifest& m, const LogFn& log) {
         auto sel = selectPreset(m, pname, hw, expert, desc,
                                 e.winReAvailable(winreWhy));
         if (desc.empty()) {
-            log.err(L"unknown preset: " + pname + L" (use starter | gaming | privacy | debloat | nothrottle | win11-annoyances | browsers | office | gpu-clean | openfile | noscan | motw)");
+            log.err(L"unknown preset: " + pname + L" (use starter | gaming | privacy | debloat | nothrottle | win11-annoyances | browsers | office | gpu-clean | openfile | noscan | motw | codesign)");
             return 2;
         }
         log.info(format(L"preset '%s': %s (%d action(s))", pname.c_str(), desc.c_str(),

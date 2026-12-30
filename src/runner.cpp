@@ -172,8 +172,15 @@ bool bsodRiskyAction(const Action& a, std::wstring* why) {
             return hit(L"HVCI / core isolation / VBS");
         if (containsCI(path, L"memory management") &&
             (val == L"disablepagingexecutive" || val == L"clearpagefileatshutdown" ||
-             val == L"largesystemcache" || val == L"largepagedrivers" || containsCI(val, L"paging")))
+             val == L"largesystemcache" || val == L"largepagedrivers" ||
+             val == L"iopagelocklimit" || containsCI(val, L"paging")))
             return hit(L"kernel memory-management value");
+        if (containsCI(path, L"graphicsdrivers") &&
+            (val == L"tdrlevel" || val == L"dpimapiommucontiguous"))
+            return hit(L"GPU TDR/IOMMU kernel value");
+        if (val == L"mitigationoptions" || val == L"dmaremappingcompatible" ||
+            val == L"selfhealingenabled" || val == L"svchostsplitthresholdinkb")
+            return hit(L"kernel stability/DMA/mitigation value");
         if (containsCI(path, L"wmi\\autologger") || containsCI(path, L"winevt\\channels") ||
             (containsCI(path, L"eventlog") && !(a.kind == K_REGKEY && !isKeyDel)))
             return hit(L"ETW/EventLog teardown");
@@ -194,6 +201,8 @@ bool bsodRiskyAction(const Action& a, std::wstring* why) {
             c.find(L"msisupported") != std::wstring::npos ||
             c.find(L"fltmc") != std::wstring::npos ||
             c.find(L"disable-pnpdevice") != std::wstring::npos ||
+            c.find(L"dmaremappingcompatible") != std::wstring::npos ||
+            c.find(L"deletejournal") != std::wstring::npos ||
             c.find(L"set-service") != std::wstring::npos ||
             c.find(L"sc.exe config") != std::wstring::npos ||
             c.find(L"sc config") != std::wstring::npos)

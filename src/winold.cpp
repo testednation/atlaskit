@@ -1275,13 +1275,28 @@ bool restoreWinOld(const WinOldOptions& origOpt, Journal& j, WinOldStats& stats,
 bool removeMigratedService(const std::wstring& name, std::wstring& status) {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) { status = L"OpenSCManagerW failed"; return false; }
-    SC_HANDLE svc = OpenServiceW(scm, name.c_str(), DELETE | SERVICE_STOP | SERVICE_QUERY_STATUS);
+    SC_HANDLE svc = OpenServiceW(scm, name.c_str(),
+                                 SERVICE_QUERY_CONFIG | DELETE | SERVICE_STOP | SERVICE_QUERY_STATUS);
     if (!svc) {
         DWORD e = GetLastError();
         CloseServiceHandle(scm);
         if (e == ERROR_SERVICE_DOES_NOT_EXIST) { status = L"already absent"; return true; }
         status = strerr(e);
         return false;
+    }
+    DWORD need = 0;
+    QueryServiceConfigW(svc, nullptr, 0, &need);
+    if (need > 0) {
+        std::vector<BYTE> cbuf(need);
+        auto* q = (QUERY_SERVICE_CONFIGW*)cbuf.data();
+        if (QueryServiceConfigW(svc, q, need, &need) &&
+            (q->dwStartType == SERVICE_BOOT_START || q->dwStartType == SERVICE_SYSTEM_START ||
+             q->dwServiceType == SERVICE_KERNEL_DRIVER || q->dwServiceType == SERVICE_FILE_SYSTEM_DRIVER)) {
+            status = L"REFUSED: boot/system-start or kernel driver (0x7E guard)";
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return false;
+        }
     }
     SERVICE_STATUS ss{};
     if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState != SERVICE_STOPPED)

@@ -1474,7 +1474,13 @@ DirectIoSummary applyDirectIo(const DirectIoOptions& opts, const LogFn& log) {
         }
         if (opts.disablePagingExecutive) {
             const wchar_t* key = L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management";
-            if (dry) { log.info(L"[DRY-RUN] Would set DisablePagingExecutive = 1 & ClearPageFileAtShutdown = 0"); sum.succeeded++; sum.rebootRecommended = true; }
+            MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
+            ULONGLONG totalMB = (GlobalMemoryStatusEx(&ms) ? (ms.ullTotalPhys / (1024ULL * 1024ULL)) : 0);
+            if (totalMB > 0 && totalMB < 15360ULL) {
+                log.warn(format(L"SKIP DisablePagingExecutive=1: only %llu MB RAM detected (requires >= 16 GB to avoid non-paged pool BSOD).",
+                                (unsigned long long)totalMB));
+                sum.warnings++;
+            } else if (dry) { log.info(L"[DRY-RUN] Would set DisablePagingExecutive = 1 & ClearPageFileAtShutdown = 0"); sum.succeeded++; sum.rebootRecommended = true; }
             else {
                 std::wstring err, err2;
                 if (regWriteDword(HKEY_LOCAL_MACHINE, key, L"DisablePagingExecutive", 1, err)) {

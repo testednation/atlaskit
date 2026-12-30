@@ -1,6 +1,7 @@
 // Registry executor — the workhorse. Every write snapshots the previous value first so
 // undo can restore it exactly, including "value did not exist" (ABSENT).
 #include "atlas.h"
+#include "deferred.h"
 #include "engine.h"
 #include <sstream>
 
@@ -174,6 +175,108 @@ std::wstring regReadString(const std::wstring& fullPath, const std::wstring& val
     return o.present ? o.data : L"";
 }
 
+// Runtime BSOD-avoidance guard for forward registry writes (skipped on --undo when j == nullptr).
+// Catches dangerous kernel/driver/power/memory writes even when loaded from custom profiles.
+static bool bsodGuardReg(HKEY root, const std::wstring& sub, const std::wstring& value,
+                         const std::wstring& type, const std::wstring& data, std::wstring& status) {
+    if (root != HKEY_LOCAL_MACHINE) return true;
+    std::wstring p = lower(sub);
+    std::wstring v = lower(value);
+    std::wstring t = lower(type);
+    if (t == L"delete") return true;
+    unsigned long long num = _wcstoui64(data.c_str(), nullptr, 0);
+
+    // 1. Services\<name>\Start = 4 (Disabled): enforce same boot/system-start & denylist guard as execSvc.
+    const std::wstring svcMark = L"\\services\\";
+    size_t sp = p.find(svcMark);
+    if (sp != std::wstring::npos) {
+        std::wstring rest = p.substr(sp + svcMark.size());
+        size_t sl = rest.find(L'\\');
+        std::wstring svcName = (sl == std::wstring::npos) ? rest : rest.substr(0, sl);
+        if (sl == std::wstring::npos && v == L"start" && num == 4) {
+            if (isBootCriticalService(svcName)) {
+                status = format(L"REFUSED: '%s' is boot-critical / BSOD-guarded — Start=4 blocked", svcName.c_str());
+                return false;
+            }
+            RegOld cur;
+            snapshot(root, sub, L"Start", cur);
+            if (cur.present) {
+                DWORD curStart = (DWORD)wcstoul(cur.data.c_str(), nullptr, 0);
+                if (curStart == SERVICE_BOOT_START || curStart == SERVICE_SYSTEM_START) {
+                    status = format(L"REFUSED: '%s' is a boot/system-start driver (Start=%lu) — disabling risks 0x7B/0x7E BSOD",
+                                    svcName.c_str(), (unsigned long)curStart);
+                    return false;
+                }
+            }
+        }
+        if (v == L"dmaremappingcompatible" && num == 0) {
+            status = L"REFUSED: DmaRemappingCompatible=0 under Services risks 0xE6/0x1C8 DMA violation BSOD";
+            return false;
+        }
+    }
+
+    // 2. RAM-floor avoidance guard for DisablePagingExecutive=1 & IoPageLockLimit (>0):
+    //    Safe on >= 16 GB systems; on < 16 GB RAM it can exhaust non-paged pool (0x41/0x19/0x1A/0x7E).
+    if (p.find(L"memory management") != std::wstring::npos) {
+        if ((v == L"disablepagingexecutive" && num == 1) || (v == L"iopagelocklimit" && num > 0)) {
+            MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
+            if (GlobalMemoryStatusEx(&ms)) {
+                ULONGLONG totalMB = ms.ullTotalPhys / (1024ULL * 1024ULL);
+                if (totalMB > 0 && totalMB < 15360ULL) {
+                    status = format(L"REFUSED: %s requires >= 16 GB RAM (detected %llu MB) to avoid pool exhaustion BSOD",
+                                    value.c_str(), (unsigned long long)totalMB);
+                    return false;
+                }
+            }
+        }
+        if (v == L"largepagedrivers" && num != 0) {
+            status = L"REFUSED: LargePageDrivers risks 0x7E/0x50 driver fault BSOD";
+            return false;
+        }
+    }
+
+    // 3. GraphicsDrivers known BSOD triggers (use TdrDelay=10 instead of TdrLevel=0).
+    if (p.find(L"control\\graphicsdrivers") != std::wstring::npos) {
+        if (v == L"tdrlevel" && num == 0) {
+            status = L"REFUSED: TdrLevel=0 disables GPU TDR (causes 0x116/0x133 BSOD/hard-lock; use TdrDelay=10 instead)";
+            return false;
+        }
+        if (v == L"dpimapiommucontiguous" && num != 0) {
+            status = L"REFUSED: DpiMapIommuContiguous=1 causes 0x119/0x50 IOMMU/WDDM BSOD";
+            return false;
+        }
+    }
+
+    // 4. Kernel MitigationOptions blanket-disable (0x22) causes Win11 0x139/0xEF boot-loop BSOD.
+    if (p.find(L"session manager\\kernel") != std::wstring::npos && v == L"mitigationoptions") {
+        std::wstring dl = lower(data);
+        if (dl.find(L"22,22") != std::wstring::npos || dl.find(L"2222") != std::wstring::npos) {
+            status = L"REFUSED: blanket MitigationOptions 0x22 bitmap causes 0x139/0xEF BSOD on Windows 11";
+            return false;
+        }
+    }
+
+    // 5. Registry hive self-healing / bugcheck recovery must stay enabled (prevents 0x51 unbootable OS).
+    if (p.find(L"configuration manager") != std::wstring::npos &&
+        (v == L"selfhealingenabled" || v == L"bugcheckrecoveryenabled") && num == 0) {
+        status = L"REFUSED: disabling Configuration Manager self-healing/bugcheck recovery risks 0x51 unbootable OS";
+        return false;
+    }
+
+    // 6. Kernel power / 0ms watchdog overrides cause 0x9F/0xA0/0x124 BSODs.
+    if (p.find(L"control\\power") != std::wstring::npos || p.find(L"session manager\\power") != std::wstring::npos) {
+        if ((v == L"skiphibernatememorymapvalidation" && num != 0) ||
+            (v == L"disableinboxpepgeneratedconstraints" && num != 0) ||
+            (v == L"ignorecscompliancecheck" && num != 0) ||
+            (v.find(L"powerwatchdog") != std::wstring::npos && num == 0) ||
+            ((v == L"watchdogresumetimeout" || v == L"watchdogsleeptimeout") && num == 0)) {
+            status = format(L"REFUSED: %s kernel power/watchdog override causes 0x9F/0xA0/0x124 BSOD", value.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
 // Write one value, journaling the previous state. `j` may be null for undo replay.
 bool regWrite(const std::wstring& fullPath, const std::wstring& value, const std::wstring& type,
               const std::wstring& data, Journal* j, std::wstring& status) {
@@ -183,6 +286,7 @@ bool regWrite(const std::wstring& fullPath, const std::wstring& value, const std
         status = L"unknown hive in: " + fullPath;
         return false;
     }
+    if (j && !bsodGuardReg(root, sub, value, type, data, status)) return false;
     std::wstring rootName = fullPath.substr(0, fullPath.find(L'\\'));
     RegOld old;
     snapshot(root, sub, value, old);
@@ -202,6 +306,31 @@ bool execReg(const Action& a, Journal& j, std::wstring& status) {
         std::wstring rootName = a.regPath.substr(0, a.regPath.find(L'\\'));
         bool del = (lower(a.regData) == L"delete" || lower(a.regType) == L"delete");
         if (del) {
+            // Boot-critical / boot-start service key deletion guard
+            if (root == HKEY_LOCAL_MACHINE) {
+                std::wstring lp = lower(sub);
+                const std::wstring svcMark = L"\\services\\";
+                size_t sp = lp.find(svcMark);
+                if (sp != std::wstring::npos) {
+                    std::wstring rest = lp.substr(sp + svcMark.size());
+                    if (!rest.empty() && rest.find(L'\\') == std::wstring::npos) {
+                        if (isBootCriticalService(rest)) {
+                            status = format(L"REFUSED: cannot delete boot-critical / BSOD-guarded service key '%s'", rest.c_str());
+                            return false;
+                        }
+                        RegOld cur;
+                        snapshot(root, sub, L"Start", cur);
+                        if (cur.present) {
+                            DWORD curStart = (DWORD)wcstoul(cur.data.c_str(), nullptr, 0);
+                            if (curStart == SERVICE_BOOT_START || curStart == SERVICE_SYSTEM_START) {
+                                status = format(L"REFUSED: cannot delete boot/system-start driver key '%s' (Start=%lu)",
+                                                rest.c_str(), (unsigned long)curStart);
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
             LONG r = deleteTree(root, sub);
             std::wstring acl;
             if (r == ERROR_ACCESS_DENIED) {

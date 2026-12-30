@@ -309,15 +309,24 @@ bool removeDisabledServices(Journal& j, const CleanupOptions& opt, CleanupStats&
             continue;
         }
         // Re-check under the same handle: the scan and the change must not disagree.
-        DWORD need = 0, start = (DWORD)-1;
+        DWORD need = 0, start = (DWORD)-1, svcType = 0;
         QueryServiceConfigW(svc, nullptr, 0, &need);
         std::vector<BYTE> cfg(need ? need : 8192);
         std::wstring imagePath, display;
         if (QueryServiceConfigW(svc, (QUERY_SERVICE_CONFIGW*)cfg.data(), (DWORD)cfg.size(), &need)) {
             auto* q = (QUERY_SERVICE_CONFIGW*)cfg.data();
             start = q->dwStartType;
+            svcType = q->dwServiceType;
             if (q->lpBinaryPathName) imagePath = q->lpBinaryPathName;
             if (q->lpDisplayName) display = q->lpDisplayName;
+        }
+        if (isBootCriticalService(d.name) || svcType == SERVICE_KERNEL_DRIVER ||
+            svcType == SERVICE_FILE_SYSTEM_DRIVER) {
+            log.warn(format(L"cleanup: %s is a kernel/filesystem driver or boot-critical — left alone (0x7E guard)",
+                            d.name.c_str()));
+            CloseServiceHandle(svc);
+            ++stats.skipped;
+            continue;
         }
         if (start != SERVICE_DISABLED) {
             log.warn(format(L"cleanup: %s is %s now — left alone", d.name.c_str(),

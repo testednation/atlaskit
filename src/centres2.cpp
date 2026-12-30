@@ -1827,6 +1827,22 @@ bool isMotwToggleAction(const Action& a) {
     return false;
 }
 
+bool isCodesignPresetAction(const Action& a) {
+    if (!a.usable()) return false;
+    std::wstring g = lower(a.group);
+    if (g == L"codesign-driver" || g == L"codesign-user") return true;
+    // Curated existing signing/script actions referenced (not duplicated):
+    if (iStartsWith(a.id, L"shellpolicy.ps.")) return true;
+    if (iStartsWith(a.id, L"win11.openfile.sig.")) return true;
+    std::wstring id = lower(a.id);
+    if (id == L"shellpolicy.motw.zone2103" ||
+        id == L"bcd.testsigning" ||
+        id == L"bcd.nointegritychecks" ||
+        id == L"bcd.flightsigning")
+        return true;
+    return false;
+}
+
 bool isNoscanPresetAction(const Action& a) {
     if (!a.usable()) return false;
     if (iStartsWith(a.group, L"noscan-")) return true;

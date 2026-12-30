@@ -366,6 +366,48 @@ bool execProc(const Action& a, Journal& j, std::wstring& status) {
 // "run" action reports what happened instead of assuming success.
 bool execRun(const Action& a, Journal& j, std::wstring& status) {
     std::wstring cmdline = expand(a.cmd);
+    std::wstring cl = lower(cmdline);
+
+    // Runtime BSOD & recovery safety guards (protect even custom/third-party profiles).
+    if (cl.find(L"usn") != std::wstring::npos && cl.find(L"deletejournal") != std::wstring::npos) {
+        wchar_t winDir[MAX_PATH] = {0};
+        wchar_t sysDrive = L'c';
+        if (GetWindowsDirectoryW(winDir, MAX_PATH) >= 2) sysDrive = (wchar_t)towlower(winDir[0]);
+        std::wstring osVol = std::wstring(1, sysDrive) + L":";
+        if (cl.find(osVol) != std::wstring::npos) {
+            status = L"REFUSED: deleting the NTFS USN journal on the OS drive risks 0x24/0x7E filter stalls";
+            return false;
+        }
+    }
+    if (cl.find(L"bcdedit") != std::wstring::npos && cl.find(L"recoveryenabled") != std::wstring::npos &&
+        (cl.find(L" no") != std::wstring::npos || cl.find(L" off") != std::wstring::npos)) {
+        status = L"REFUSED: disabling Windows RE (recoveryenabled no) removes the crash recovery safety net";
+        return false;
+    }
+    if (cl.find(L"disable-pnpdevice") != std::wstring::npos) {
+        status = L"REFUSED: live Disable-PnpDevice on system/ACPI/PCI hardware risks 0x7E/0x9F BSOD";
+        return false;
+    }
+    if (cl.find(L"dmaremappingcompatible") != std::wstring::npos) {
+        status = L"REFUSED: blanket DmaRemappingCompatible=0 across Services risks 0xE6/0x1C8 DMA BSOD";
+        return false;
+    }
+    // Secure Boot pre-flight avoidance: Windows rejects testsigning/nointegritychecks/flightsigning
+    // when UEFI Secure Boot is enabled; surface an actionable explanation instead of a cryptic BCD error.
+    if (cl.find(L"bcdedit") != std::wstring::npos &&
+        ((cl.find(L"testsigning") != std::wstring::npos && cl.find(L" on") != std::wstring::npos) ||
+         (cl.find(L"nointegritychecks") != std::wstring::npos && cl.find(L" on") != std::wstring::npos) ||
+         (cl.find(L"flightsigning") != std::wstring::npos && cl.find(L" on") != std::wstring::npos))) {
+        bool sbPresent = false;
+        std::wstring sbVal = regReadString(
+            L"HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State",
+            L"UEFISecureBootEnabled", sbPresent);
+        if (sbPresent && sameRegText(sbVal, L"1")) {
+            status = L"BLOCKED by UEFI Secure Boot: disable Secure Boot in UEFI/BIOS first to enable BCD "
+                     L"testsigning/nointegritychecks/flightsigning (user-mode code signing policies still apply with Secure Boot ON)";
+            return false;
+        }
+    }
 
     // CreateProcessW does not consult PATH for the program name, so resolve the
     // first token here (SearchPathW covers System32 and PATH) and use the full path.

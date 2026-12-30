@@ -14,15 +14,92 @@ zip whose `install.cmd` wraps Windows' own `Copy-Item`, and an Inno Setup
 `-setup.exe` that installs the same staged tree. Neither bundles a runtime.
 
 ```
-build\AtlasKit-1.32.1-x64.exe        # 64-bit
-build\AtlasKit-1.32.1-x86.exe        # 32-bit (same manifest, same behaviour)
+build\AtlasKit-1.33.0-x64.exe        # 64-bit
+build\AtlasKit-1.33.0-x86.exe        # 32-bit (same manifest, same behaviour)
 build\AtlasKit.exe                   # stable alias for the 64-bit build
 build\AtlasKit32.exe                 # stable alias for the 32-bit build
-build\dist\AtlasKit-1.32.1.zip       # portable: both exes, profiles, install/uninstall
-build\dist\AtlasKit-1.32.1-setup.exe # Inno Setup installer for the same staged tree
+build\dist\AtlasKit-1.33.0.zip       # portable: both exes, profiles, install/uninstall
+build\dist\AtlasKit-1.33.0-setup.exe # Inno Setup installer for the same staged tree
 ```
 
 ## Changelog
+
+### 1.33.0
+
+**Relax Code Signing Policies + Full BSOD Removal & Runtime Avoidance Guards** — adds a
+comprehensive curated code-signing relaxation profile (`profiles/codesign.conf`) with CLI
+preset (`--preset codesign`) and GUI button, removes the remaining 51 BSOD-prone tweaks
+across all profiles, and adds runtime BSOD-avoidance guards across the registry, command,
+DirectIO, and service-cleanup executors.
+Manifest: **32 profiles, 312 groups, 2,965 actions** (`curatedLost=0` under both
+`redAllowed=false` and `redAllowed=true`):
+
+- **New Relax Code Signing Policies (`profiles/codesign.conf`, `profiles/bcd.conf`, `--preset codesign`, GUI Tools -> *Relax Code Signing Policies*)**:
+  - `[group codesign-driver]` (7 journalled actions): Microsoft Vulnerable Driver Blocklist
+    off (`VulnerableDriverBlocklistEnable=0`), Smart App Control off
+    (`VerifiedAndReputablePolicyState=0`), Memory Integrity / HVCI off
+    (`HypervisorEnforcedCodeIntegrity\Enabled=0`), DeviceGuard VBS off
+    (`Control\DeviceGuard\EnableVirtualizationBasedSecurity=0`), SetupAPI Driver &
+    Non-Driver Signing policies set to Ignore (`Policy=00`), and Group Policy
+    `BehaviorOnFailedVerify=0`.
+  - `[group codesign-user]` (11 journalled actions — work even with UEFI Secure Boot ON):
+    UAC unsigned admin elevation (`ValidateAdminCodeSignatures=0`), WinVerifyTrust /
+    Authenticode SoftPub state (`0x00023FA0`: `WTPF_TRUSTTEST | WTPF_TESTCANBEVALID |
+    WTPF_IGNOREEXPIRATION | WTPF_IGNOREREVOKATION` + offline OK), Software Restriction
+    Policies (SRP/Safer `DefaultLevel=0x40000`, `AuthenticodeEnabled=0`, `PolicyScope=0`),
+    AppX/MSIX sideloading & Developer Mode (`AllowAllTrustedApps=1`,
+    `AllowDevelopmentWithoutDevLicense=1`), Windows Script Host `TrustPolicy=0` (HKLM/HKCU),
+    and .NET ClickOnce TrustManager `Internet`/`UntrustedSites=Enabled`.
+  - `profiles/bcd.conf`: added `bcd.flightsigning` (`bcdedit /set flightsigning on`) and
+    way-back `bcd.flightsigning.off`.
+  - `--preset codesign` (aliases `code-signing`, `signing`) & GUI *Relax Code Signing
+    Policies* button compose all 30 curated signing actions (referencing existing PowerShell
+    Unrestricted, `CheckExeSignatures=no`, `RunInvalidSignatures=1`, `Zones\3 2103=0`, and
+    BCD `testsigning`/`nointegritychecks`/`flightsigning` with zero target duplication).
+- **Removed remaining un-avoidable BSOD tweaks (51 actions, 3 pure-BSOD groups)**:
+  - `profiles/gaming.conf`: removed `gaming.gpu.tdrlevel` (`TdrLevel=0` disables GPU TDR,
+    turning GPU hangs into hard-locks / `0x116`/`0x133` BSODs; safe `TdrDelay=10` &
+    `TdrDdiDelay=10` kept).
+  - `profiles/ancels.conf`: removed `anc.kernel.dxcontiguous` (`DpiMapIommuContiguous=1`,
+    `0x119`/`0x50` IOMMU BSOD), `anc.nv.contiguous` (`PreferSystemMemoryContiguous=1`
+    hardcoded to `\0000`), `anc.insecure.mitigations` (raw `0x22` `MitigationOptions`
+    Windows 11 `0x139`/`0xEF` boot-loop), `anc.insecure.cfg` (`EnableCfg=0`), and
+    `anc.insecure.aslr` (`MoveImages=0`).
+  - `profiles/defender-remover.conf`: removed `dr.disable-mitigation.2`
+    (`MitigationAuditOptions`), `dr.disable-mitigation.3` (`MitigationOptions`), and
+    `dr.disable-mitigation.5` (`EnableSvchostMitigationPolicy=0`).
+  - `profiles/elevate.conf`: removed `[group elev.disable-dma-remapping]`
+    (`DmaRemappingCompatible=0` blanket loop -> `0xE6`/`0x1C8` DMA BSOD),
+    `[group elev.disable-service-host-split]` (`SvcHostSplitThresholdInKB=4294967295` ->
+    `0xEF`) & `elev.core.performance.svchost-group`, `[group elev.gpu.nvidia-power-features]`
+    + the 65+ NVIDIA RM (`elev.gpu.nvidia-driver.1395`) and 250+ AMD KMD/SMU/thermal-protection-off
+    (`elev.gpu.amd-driver.1400-1404`) undocumented GPU register dumps (`0x116`/`0x7E` BSODs),
+    `elev.ntfs.164` (`fsutil usn deletejournal /d C:`) & `elev.ntfs.163`, `elev.bcd-edit.21`
+    (`recoveryenabled no`, which destroyed WinRE), `elev.hyperv.48` (`bcdedit /set vm no`),
+    0ms kernel power watchdogs (`elev.tweaks.89-93,117-120`), `SkipHibernateMemoryMapValidation=1`,
+    `DisableInboxPepGeneratedConstraints=1`, `IgnoreCsComplianceCheck=1`, undocumented kernel
+    timer/scheduler flags (`elev.tweaks.100,103-108`), `Configuration Manager`
+    `SelfHealingEnabled=0`/`BugcheckRecoveryEnabled=0` (`0x51` unbootable hive risk),
+    `IoAllowLoadCrashDumpDriver=0`, `Beep` (`SYSTEM_START`), `mobsync.exe` rename, and
+    `msiexec` kill.
+- **Runtime BSOD-avoidance guards (protect keepable tweaks & custom profiles)**:
+  - `src/act_reg.cpp` & `src/directio.cpp`: added `>= 16 GB` physical RAM floor guard for
+    `DisablePagingExecutive=1` and `IoPageLockLimit` (safe on >= 16 GB systems; refused on
+    < 16 GB to avoid non-paged pool exhaustion BSODs), plus forward-apply registry guards
+    refusing `Services\*\Start=4` or key deletion on boot/system-start or `kBootCritical`
+    drivers, `TdrLevel=0`, `DpiMapIommuContiguous=1`, blanket `MitigationOptions 0x22`,
+    `SelfHealingEnabled=0`, `DmaRemappingCompatible=0`, and 0ms power watchdogs (never
+    blocking `--undo` replay).
+  - `src/act_misc.cpp`: `execRun()` now refuses OS-drive `fsutil usn deletejournal`,
+    `bcdedit recoveryenabled no`, live `Disable-PnpDevice`, and blanket
+    `DmaRemappingCompatible` loops, and runs a UEFI Secure Boot pre-flight check before
+    `bcdedit` `testsigning`/`nointegritychecks`/`flightsigning` to give actionable guidance
+    when Secure Boot is enabled.
+  - `src/act_cleanup.cpp` & `src/winold.cpp`: hardened `removeDisabledServices()` and
+    `removeMigratedService()` to refuse stopping/deleting kernel or filesystem drivers and
+    boot-critical services.
+  - `src/runner.cpp` & `src/deferred.cpp`: expanded `bsodRiskyAction()` and `deferClass()`
+    to classify `Control\CI\*` as reboot-deferred and catch all newly audited BSOD targets.
 
 ### 1.32.1
 

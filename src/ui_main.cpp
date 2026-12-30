@@ -2348,7 +2348,7 @@ static const int TL_UNATTENDED = 2179, TL_C_LATENCY = 2180, TL_TAB = 2181, TL_PN
 static const int TL_ADDITIVE = 2184, TL_PBROWSERS = 2185, TL_POFFICE = 2186, TL_PGPUCLEAN = 2187;
 static const int TL_CURATED_ONLY = 2188, TL_RESTART_EXP = 2189, TL_EDGE_REDIR = 2190;
 static const int TL_GUARD_ON = 2191, TL_GUARD_OFF = 2192, TL_GUARD_RUN = 2193, TL_PERF_OPT = 2194;
-static const int TL_AUTOUNATTEND = 2195, TL_BUNDLE_EXP = 2196, TL_BUNDLE_IMP = 2197;
+static const int TL_AUTOUNATTEND = 2195, TL_BUNDLE_EXP = 2196, TL_BUNDLE_IMP = 2197, TL_CODESIGN = 2198;
 
 // ---- AtlasKit 1.18.0 Suites modal dialog (Latency, Autoruns, Power, Caches, Network, GPU, Export/Import, Backup) ----
 static const int ST_LOG = 2401, ST_LAT = 2402, ST_AUTO = 2403, ST_PWR = 2404, ST_UNPARK = 2405, ST_PWR_RST = 2406;
@@ -5285,9 +5285,13 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         add(0, CreateWindowExW(0, L"BUTTON", L"Disable WRP + WFP + FW", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 570, ty + 136, 186, 28, hwnd, (HMENU)TL_ALL_PROT, nullptr, nullptr));
 
         add(0, CreateWindowExW(0, L"BUTTON",
-            L"Remove all scanning & logging (Windows + browsers) - tick full set",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx, ty + 174, 756, 28, hwnd,
+            L"Remove all scanning & logging - tick full set",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx, ty + 174, 374, 28, hwnd,
             (HMENU)TL_NOSCAN, nullptr, nullptr));
+        add(0, CreateWindowExW(0, L"BUTTON",
+            L"Relax Code Signing Policies - tick full set",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx + 382, ty + 174, 374, 28, hwnd,
+            (HMENU)TL_CODESIGN, nullptr, nullptr));
         add(0, CreateWindowExW(0, L"BUTTON",
             L"Disable Open File Warning & Mark of the Web - tick set",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, tx, ty + 210, 374, 28, hwnd,
@@ -5665,6 +5669,42 @@ static LRESULT CALLBACK ToolsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             uiLog(2, format(L"openfile/motw toggle: %d action(s) ticked (incl. red tier) "
                             L"- Preview, then Apply checked", ticked));
             MessageBoxW(hwnd, format(L"%d actions ticked in the main window.\n\n"
+                                     L"Close Tools, Preview, then Apply checked.",
+                                     ticked).c_str(),
+                        L"AtlasKit", MB_ICONINFORMATION);
+            return 0;
+        }
+        if (id == TL_CODESIGN) {
+            if (showScrollDialog(hwnd,
+                    L"AtlasKit - Relax Code Signing Policies",
+                    L"Warning: Relaxes kernel, driver & user-mode code signing policies (RED tier)",
+                    L"Tick the complete Relax Code Signing Policies set?\n\n"
+                    L"This relaxes code-signing enforcement across:\n"
+                    L"  - Kernel & Driver CI: Vulnerable Driver Blocklist off, Smart App Control off, HVCI (Memory Integrity) off, DeviceGuard VBS off\n"
+                    L"  - Driver & Non-Driver Signing Policy = Ignore (SetupAPI + Group Policy BehaviorOnFailedVerify=0)\n"
+                    L"  - User-mode Authenticode & UAC: ValidateAdminCodeSignatures=0, WinVerifyTrust SoftPub State=0x00023FA0 (trust test roots, ignore expiry/revocation)\n"
+                    L"  - Software Restriction Policies (SRP/Safer): DefaultLevel=Unrestricted, AuthenticodeEnabled=0, PolicyScope=0\n"
+                    L"  - AppX/MSIX Sideloading & Developer Mode (AllowAllTrustedApps=1, AllowDevelopmentWithoutDevLicense=1)\n"
+                    L"  - Scripting & Downloads: PowerShell 5.1/7 Unrestricted, Windows Script Host TrustPolicy=0, .NET ClickOnce Enabled, CheckExeSignatures=no / RunInvalidSignatures=1\n"
+                    L"  - Boot Store (BCD): testsigning on, nointegritychecks on, flightsigning on (requires UEFI Secure Boot OFF; user-mode policies still apply with Secure Boot ON)\n\n"
+                    L"RED tier: lowers OS signature enforcement so unsigned/test-signed drivers, apps & scripts can run. "
+                    L"Nothing runs until you Preview and Apply checked in the main window.",
+                    L"Tick Set", L"Cancel", true, true) != IDOK)
+                return 0;
+            int ticked = 0;
+            for (const auto& a : g.m.actions) {
+                if (isCodesignPresetAction(a)) {
+                    g.checkedOn.insert(a.id);
+                    g.checkedOff.erase(a.id);
+                    ++ticked;
+                }
+            }
+            g.includeRed = true;
+            if (g.chkRed) SendMessageW(g.chkRed, BM_SETCHECK, BST_CHECKED, 0);
+            populate();
+            uiLog(2, format(L"codesign preset: %d action(s) ticked (incl. red tier) "
+                            L"- Preview, then Apply checked", ticked));
+            MessageBoxW(hwnd, format(L"%d code-signing policy actions ticked in the main window.\n\n"
                                      L"Close Tools, Preview, then Apply checked.",
                                      ticked).c_str(),
                         L"AtlasKit", MB_ICONINFORMATION);
